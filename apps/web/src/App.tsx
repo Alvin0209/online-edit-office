@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DocType, ExcelTemplateMeta, OrgNodeDto, OrgNodeType } from '@online-office/shared-schema';
 import {
   ArrowUpDown,
@@ -39,18 +39,32 @@ import {
   api,
   subscribeWorkspaceEvents,
 } from './api';
-import { type BatchCreatedDoc, BatchUploadModal } from './components/BatchUploadModal';
+import type { BatchCreatedDoc } from './components/BatchUploadModal';
 import { CollaborativeWorkspace } from './components/CollaborativeWorkspace';
-import { CommandPaletteModal } from './components/CommandPaletteModal';
-import { ConfirmModal } from './components/ConfirmModal';
 import { ContextMenu, type ContextMenuItem } from './components/ContextMenu';
-import { CreateDocModal } from './components/CreateDocModal';
-import { ExcelTemplatesModal } from './components/ExcelTemplatesModal';
-import {
-  type MoveConflictState,
-  MoveDocModal,
-  OrgNodeCreateModal,
-} from './components/MoveDocModal';
+import type { MoveConflictState } from './components/MoveDocModal';
+
+const BatchUploadModal = lazy(() =>
+  import('./components/BatchUploadModal').then((m) => ({ default: m.BatchUploadModal })),
+);
+const CommandPaletteModal = lazy(() =>
+  import('./components/CommandPaletteModal').then((m) => ({ default: m.CommandPaletteModal })),
+);
+const ConfirmModal = lazy(() =>
+  import('./components/ConfirmModal').then((m) => ({ default: m.ConfirmModal })),
+);
+const CreateDocModal = lazy(() =>
+  import('./components/CreateDocModal').then((m) => ({ default: m.CreateDocModal })),
+);
+const ExcelTemplatesModal = lazy(() =>
+  import('./components/ExcelTemplatesModal').then((m) => ({ default: m.ExcelTemplatesModal })),
+);
+const MoveDocModal = lazy(() =>
+  import('./components/MoveDocModal').then((m) => ({ default: m.MoveDocModal })),
+);
+const OrgNodeCreateModal = lazy(() =>
+  import('./components/MoveDocModal').then((m) => ({ default: m.OrgNodeCreateModal })),
+);
 import {
   type OrgSelection,
   OrgTreePanel,
@@ -93,6 +107,7 @@ export function App() {
   const [docs, setDocs] = useState<DocListItem[]>([]);
   const [selectedDocId, setSelectedDocId] = useState<string | null>(() => readDocIdFromUrl());
   const [activeSession, setActiveSession] = useState<OpenDocResponse | null>(null);
+  const [demoResetKey, setDemoResetKey] = useState(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [loading, setLoading] = useState(false);
 
@@ -867,6 +882,7 @@ export function App() {
                 title="清空本地浏览器缓存并还原预置示例文档"
                 onClick={async () => {
                   await resetDemoWorkspace();
+                  setDemoResetKey((k) => k + 1);
                   setSelectedOrg('all');
                   setScope('active');
                   setActiveSession(null);
@@ -1461,7 +1477,7 @@ export function App() {
           </div>
         ) : activeSession ? (
           <CollaborativeWorkspace
-            key={`${activeSession.document.id}:${activeSession.document.docEpoch}:${activeSession.document.baseAssetId ?? ''}:${activeSession.user.id}`}
+            key={`${activeSession.document.id}:${activeSession.document.docEpoch}:${activeSession.document.baseAssetId ?? ''}:${activeSession.user.id}:${demoResetKey}`}
             session={activeSession}
             workspaceUsers={users}
             sidebarCollapsed={sidebarCollapsed}
@@ -1523,6 +1539,7 @@ export function App() {
       {/* 右上角非侵入式玻璃态悬浮通知栈 */}
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
 
+      <Suspense fallback={null}>
       {/* Ctrl+K 全局极速命令面板 */}
       {commandPaletteOpen && (
         <CommandPaletteModal
@@ -1652,6 +1669,7 @@ export function App() {
           onConfirm={() => void handleConfirmAction()}
         />
       )}
+      </Suspense>
     </div>
   );
 }

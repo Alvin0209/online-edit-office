@@ -9,7 +9,6 @@ import {
   YDOC_ROOTS,
   extractPlainTextExcerpt,
   initializeUnifiedYDoc,
-  populateYDocFromExcelTemplate,
 } from '@online-office/shared-schema';
 import type {
   AclEntry,
@@ -678,12 +677,6 @@ function writeRawState(state: DemoPersistedState): void {
 async function ensureSeeded(): Promise<DemoPersistedState> {
   const existing = readRawState();
   if (existing) {
-    // Ensure starter PDF asset exists in IndexedDB even if only localStorage survived
-    const hasPdf = await getBlob(assetBlobKey(SEED_IDS.ASSET_DEMO_PDF));
-    if (!hasPdf) {
-      const pdfBytes = await generateStarterDemoPdfBytes();
-      await putBlob(assetBlobKey(SEED_IDS.ASSET_DEMO_PDF), pdfBytes);
-    }
     return existing;
   }
 
@@ -702,11 +695,54 @@ async function ensureSeeded(): Promise<DemoPersistedState> {
         { id: SEED_IDS.TEAM_FIN, parentId: SEED_IDS.DEPT_ADMIN, name: '财务与预算组', nodeType: 'team', sortOrder: 10, createdAt: now, updatedAt: now },
       ];
 
-      // Generate starter 3-page PDF asset
-      const pdfBytes = await generateStarterDemoPdfBytes();
-      await putBlob(assetBlobKey(SEED_IDS.ASSET_DEMO_PDF), pdfBytes);
-
+      // Note: 3-page PDF binary is generated lazily on first click in loadDemoAssetBytes()
+      // so initial page paint never blocks on downloading pdf-lib (~430 KB).
       const docs: StoredDoc[] = [];
+
+      const registerLazyExcelDoc = (params: {
+        id: string;
+        title: string;
+        parentFolderId: string;
+        isStarred: boolean;
+        excerpt: string;
+      }) => {
+        const snapId = `lazy-snap-${params.id}`;
+        docs.push({
+          id: params.id,
+          docType: 'sheet',
+          title: params.title,
+          docEpoch: 1,
+          latestVersionNo: 1,
+          isStarred: params.isStarred,
+          baseAssetId: null,
+          parentFolderId: params.parentFolderId,
+          createdAt: now,
+          updatedAt: now,
+          deletedAt: null,
+          updatedById: DEMO_USERS[0].id,
+          updatedByName: DEMO_USERS[0].name,
+          acl: defaultAcl(),
+          snapshots: [
+            {
+              id: snapId,
+              docId: params.id,
+              docEpoch: 1,
+              versionNo: 1,
+              snapshotKind: 'initial',
+              label: '初始示例版本',
+              description: '系统预置 MIT 企业模板',
+              plainTextExcerpt: params.excerpt,
+              yjsByteSize: 4096,
+              opsCount: 1,
+              isPinned: false,
+              restoredFromSnapshotId: null,
+              createdAt: now,
+              createdByName: DEMO_USERS[0].name,
+              blobKey: `snap:${snapId}`,
+            },
+          ],
+        });
+      };
 
       const registerSeedDoc = async (params: {
         id: string;
@@ -772,22 +808,13 @@ async function ensureSeeded(): Promise<DemoPersistedState> {
         ydoc: buildSeedWordArchYDoc(SEED_IDS.DOC_WORD_ARCH, '云协办公 v0.2 产品架构与协同设计方案'),
       });
 
-      // 2. Excel Budget Dashboard (from built-in MIT template!)
-      const budgetDoc = new Y.Doc();
-      populateYDocFromExcelTemplate({
-        ydoc: budgetDoc,
-        docId: SEED_IDS.DOC_EXCEL_BUDGET,
-        title: '2026 年度部门预算与执行看板',
-        templateId: 'dept-budget',
-      });
-      await registerSeedDoc({
+      // 2. Excel Budget Dashboard (hydrated lazily via dynamic import on first click!)
+      registerLazyExcelDoc({
         id: SEED_IDS.DOC_EXCEL_BUDGET,
-        docType: 'sheet',
         title: '2026 年度部门预算与执行看板',
         parentFolderId: SEED_IDS.TEAM_FIN,
         isStarred: true,
-        baseAssetId: null,
-        ydoc: budgetDoc,
+        excerpt: '2026 年度部门预算与实际支出对比表（含跨表动态公式与超支风控预警）',
       });
 
       // 3. PPT Vector Deck
@@ -816,22 +843,13 @@ async function ensureSeeded(): Promise<DemoPersistedState> {
         ),
       });
 
-      // 5. Excel OEE Report (from built-in MIT template!)
-      const oeeDoc = new Y.Doc();
-      populateYDocFromExcelTemplate({
-        ydoc: oeeDoc,
-        docId: SEED_IDS.DOC_EXCEL_OEE,
-        title: '智能制造产线 OEE 效率日报',
-        templateId: 'factory-oee',
-      });
-      await registerSeedDoc({
+      // 5. Excel OEE Report (hydrated lazily via dynamic import on first click!)
+      registerLazyExcelDoc({
         id: SEED_IDS.DOC_EXCEL_OEE,
-        docType: 'sheet',
         title: '智能制造产线 OEE 效率日报',
         parentFolderId: SEED_IDS.TEAM_OPS,
         isStarred: false,
-        baseAssetId: null,
-        ydoc: oeeDoc,
+        excerpt: '智能制造产线 OEE 综合设备效率日报（时间开动率 / 性能开动率 / 良品率自动计算）',
       });
 
       // 6. Word Meeting Minutes
@@ -864,9 +882,33 @@ async function ensureSeeded(): Promise<DemoPersistedState> {
 // ============================================================================
 // Public Helpers for LocalBroadcastProvider & PdfAnnotatorPane
 // ============================================================================
+async function hydrateLazySeedDocIfNeeded(docId: string, epoch: number): Promise<Uint8Array | null> {
+  const existing = await getBlob(docBlobKey(docId, epoch));
+  if (existing) return existing;
+  if (epoch !== 1) return null;
+  let templateId: string | null = null;
+  let title = '';
+  if (docId === SEED_IDS.DOC_EXCEL_BUDGET) {
+    templateId = 'dept-budget';
+    title = '2026 年度部门预算与执行看板';
+  } else if (docId === SEED_IDS.DOC_EXCEL_OEE) {
+    templateId = 'factory-oee';
+    title = '智能制造产线 OEE 效率日报';
+  }
+  if (!templateId) return null;
+  const { populateYDocFromExcelTemplate } = await import('@online-office/shared-schema/excel-templates');
+  const ydoc = new Y.Doc();
+  populateYDocFromExcelTemplate({ ydoc, docId, title, templateId });
+  const stateV1 = Y.encodeStateAsUpdate(ydoc);
+  const stateV2 = Y.encodeStateAsUpdateV2(ydoc);
+  await putBlob(docBlobKey(docId, 1), stateV1);
+  await putBlob(`snap:lazy-snap-${docId}`, stateV2);
+  return stateV1;
+}
+
 export async function loadDemoDocYjsState(docId: string, epoch: number): Promise<Uint8Array | null> {
   await ensureSeeded();
-  return getBlob(docBlobKey(docId, epoch));
+  return hydrateLazySeedDocIfNeeded(docId, epoch);
 }
 
 export async function saveDemoDocYjsState(
@@ -890,10 +932,18 @@ export async function resetDemoWorkspace(): Promise<void> {
   bootPromise = null;
   localStorage.removeItem(STATE_KEY);
   memBlobs.clear();
-  if (typeof indexedDB !== 'undefined') {
-    try {
-      indexedDB.deleteDatabase(IDB_NAME);
-    } catch {}
+  const db = await openBlobDb();
+  if (db) {
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
   }
   await ensureSeeded();
 }
@@ -1170,6 +1220,7 @@ export const demoApi = {
       await putBlob(assetBlobKey(baseAssetId), pdfBytes);
       initializeUnifiedYDoc(ydoc, { docId: id, docType: 'pdf', title: body.title, baseAssetId });
     } else if (body.docType === 'sheet' && body.templateId) {
+      const { populateYDocFromExcelTemplate } = await import('@online-office/shared-schema/excel-templates');
       const tpl = populateYDocFromExcelTemplate({
         ydoc,
         docId: id,
@@ -1524,7 +1575,7 @@ export const demoApi = {
     requireRole(src, user.id, ['owner', 'editor']);
     const newId = makeUuid();
     const now = new Date().toISOString();
-    const srcBytes = await getBlob(docBlobKey(src.id, src.docEpoch));
+    const srcBytes = await hydrateLazySeedDocIfNeeded(src.id, src.docEpoch);
     const ydoc = new Y.Doc();
     if (srcBytes) Y.applyUpdate(ydoc, srcBytes);
     const stateV1 = Y.encodeStateAsUpdate(ydoc);
@@ -1669,7 +1720,7 @@ export const demoApi = {
     const doc = state.docs.find((d) => d.id === docId && !d.deletedAt);
     if (!doc) throw new ApiError('文档不存在', 404);
     requireRole(doc, user.id, ['owner', 'editor']);
-    const curBytes = await getBlob(docBlobKey(doc.id, doc.docEpoch));
+    const curBytes = await hydrateLazySeedDocIfNeeded(doc.id, doc.docEpoch);
     const ydoc = new Y.Doc();
     if (curBytes) Y.applyUpdate(ydoc, curBytes);
     const stateV2 = Y.encodeStateAsUpdateV2(ydoc);
@@ -1715,7 +1766,12 @@ export const demoApi = {
     const doc = state.docs.find((d) => d.id === docId);
     const snap = doc?.snapshots.find((s) => s.id === snapshotId);
     if (!doc || !snap) throw new ApiError('历史快照不存在', 404);
-    const bytes = (await getBlob(snap.blobKey)) ?? new Uint8Array();
+    let bytes = await getBlob(snap.blobKey);
+    if (!bytes && snap.blobKey.startsWith('snap:lazy-snap-')) {
+      await hydrateLazySeedDocIfNeeded(doc.id, 1);
+      bytes = await getBlob(snap.blobKey);
+    }
+    bytes = bytes ?? new Uint8Array();
     return {
       snapshot: {
         id: snap.id,

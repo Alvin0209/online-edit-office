@@ -46,12 +46,22 @@ import {
   formatByteSize,
   translateServerReason,
 } from '../i18n';
-import { AclModal } from './AclModal';
-import { PerfTelemetryHud } from './PerfTelemetryHud';
-import { CommentsPanel } from './CommentsPanel';
-import { ConfirmModal } from './ConfirmModal';
-import { ShortcutsModal } from './ShortcutsModal';
-import { SnapshotPreviewModal } from './SnapshotPreviewModal';
+const AclModal = lazy(() => import('./AclModal').then((m) => ({ default: m.AclModal })));
+const PerfTelemetryHud = lazy(() =>
+  import('./PerfTelemetryHud').then((m) => ({ default: m.PerfTelemetryHud })),
+);
+const CommentsPanel = lazy(() =>
+  import('./CommentsPanel').then((m) => ({ default: m.CommentsPanel })),
+);
+const ConfirmModal = lazy(() =>
+  import('./ConfirmModal').then((m) => ({ default: m.ConfirmModal })),
+);
+const ShortcutsModal = lazy(() =>
+  import('./ShortcutsModal').then((m) => ({ default: m.ShortcutsModal })),
+);
+const SnapshotPreviewModal = lazy(() =>
+  import('./SnapshotPreviewModal').then((m) => ({ default: m.SnapshotPreviewModal })),
+);
 
 const DocTipTapPane = lazy(() =>
   import('./DocTipTapPane').then((m) => ({ default: m.DocTipTapPane })),
@@ -995,6 +1005,7 @@ function CollaborativeWorkspaceImpl({
                 </div>
               </div>
             ) : (
+              <Suspense fallback={<div className="drawer-empty muted-text">正在加载评论面板...</div>}>
               <CommentsPanel
                 ydoc={ydoc}
                 canComment={canComment}
@@ -1004,11 +1015,13 @@ function CollaborativeWorkspaceImpl({
                 onClearPendingAnchor={() => setPendingAnchorText(null)}
                 onOpenCountChange={setOpenCommentCount}
               />
+              </Suspense>
             )}
           </aside>
         )}
       </div>
 
+      <Suspense fallback={null}>
       {previewData && (
         <SnapshotPreviewModal
           preview={previewData}
@@ -1073,6 +1086,7 @@ function CollaborativeWorkspaceImpl({
             onlineCount={peers.length}
           />
         )}
+      </Suspense>
     </div>
   );
 }
