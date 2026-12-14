@@ -8,7 +8,8 @@
 
 [简体中文](./README.md) · [English](./README.en.md)
 
-[![Release](https://img.shields.io/badge/Release-v0.2.1-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
+[![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-16A34A.svg?style=flat-square&logo=githubpages&logoColor=white)](https://alvin0209.github.io/online-edit-office/)
+[![Release](https://img.shields.io/badge/Release-v0.2.2-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-纯宽松开源协议矩阵与致谢)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -17,6 +18,7 @@
 [![PRs Welcome](https://img.shields.io/badge/PRs-Welcome-F59E0B.svg?style=flat-square)](#-参与贡献)
 
 <p>
+  <a href="https://alvin0209.github.io/online-edit-office/"><strong>🚀 在线免费体验 (Live Demo)</strong></a> •
   <a href="#-界面预览">界面预览</a> •
   <a href="#-核心特性">核心特性</a> •
   <a href="#-系统架构">系统架构</a> •
@@ -192,6 +194,18 @@ flowchart LR
 - **PPT 百页超大型演示文稿**（缩略图快速切页）：切页期主线程长任务 **0 次**，JS 堆 `115.6 MB`
 
 > 💡 **内置实时性能探针**：在任意文档 URL 后拼接 `?perf=1`（如 `http://localhost:4120/?perf=1`），即可在右下角开启实时渲染监控面板，查看 FPS、P95/Max 帧耗时、LongTask 次数、远端同步帧数与 JS 堆内存。
+
+---
+
+## 🌐 在线免部署体验（GitHub Pages）
+
+不想配置本地环境？直接访问依托 GitHub Pages 托管的纯浏览器在线演示版：
+
+👉 **[https://alvin0209.github.io/online-edit-office/](https://alvin0209.github.io/online-edit-office/)**
+
+- **零后端全功能体验**：内置 6 篇四引擎精选示例文档（含 10 套 MIT Excel 公式模板、4 页 PPT 矢量演示、3 页 `pdf-lib` 示例 PDF 与预置批注），完整支持组织架构树、`Ctrl+K` 命令面板、亮/暗主题与导入导出；
+- **同浏览器多标签页实时协同**：打开两个演示标签页并在左侧切换身份（如 `张明` 与 `李华`），即可基于 `BroadcastChannel` + `Yjs` 零服务器实时体验双光标同步、`409` 并发迁移冲突提示与历史版本回滚；
+- **本地自动保存与一键重置**：所有编辑自动落盘至当前浏览器 `IndexedDB`，随时可点击左侧顶部「重置数据」恢复初始状态。（如需跨设备多人联网协同、服务端 RBAC 与 OOXML 全保真解析，请按下方步骤私有化部署完整全栈。）
 
 ---
 

@@ -1,5 +1,11 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HocuspocusProvider } from '@hocuspocus/provider';
+import { LocalBroadcastProvider } from '../demo/LocalBroadcastProvider';
+import {
+  IS_DEMO_MODE,
+  loadDemoDocYjsState,
+  saveDemoDocYjsState,
+} from '../demo/localDemoBackend';
 import {
   STATELESS_EVENTS,
   type StatelessControlMessage,
@@ -160,6 +166,16 @@ function CollaborativeWorkspaceImpl({
   const { ydoc, provider, idbKey } = useMemo(() => {
     const doc = new Y.Doc({ gc: true });
     const key = `online-office:${user.id}:${docMeta.id}:epoch-${docMeta.docEpoch}`;
+    if (IS_DEMO_MODE) {
+      const lp = new LocalBroadcastProvider({
+        docId: docMeta.id,
+        docEpoch: docMeta.docEpoch,
+        document: doc,
+        loadInitialState: () => loadDemoDocYjsState(docMeta.id, docMeta.docEpoch),
+        persistState: (state) => saveDemoDocYjsState(docMeta.id, docMeta.docEpoch, state),
+      }) as unknown as HocuspocusProvider;
+      return { ydoc: doc, provider: lp, idbKey: key };
+    }
     const wsUrl = `${collabWsUrl}?epoch=${docMeta.docEpoch}`;
     const hp = new HocuspocusProvider({
       url: wsUrl,
@@ -177,6 +193,7 @@ function CollaborativeWorkspaceImpl({
   }, [docMeta.title, docMeta.isStarred]);
 
   useEffect(() => {
+    if (IS_DEMO_MODE) return;
     const persistence = new IndexeddbPersistence(idbKey, ydoc);
     persistenceRef.current = persistence;
     return () => {

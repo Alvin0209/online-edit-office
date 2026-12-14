@@ -30,6 +30,7 @@ import {
   Trash2,
   UploadCloud,
 } from 'lucide-react';
+import { IS_DEMO_MODE, resetDemoWorkspace } from './demo/localDemoBackend';
 import {
   ApiError,
   type DocListItem,
@@ -856,6 +857,30 @@ export function App() {
               </button>
             </div>
           </div>
+
+          {IS_DEMO_MODE && (
+            <div className="demo-mode-ribbon">
+              <span>🌐 在线演示版 · 多标签可测协同</span>
+              <button
+                type="button"
+                className="demo-reset-btn"
+                title="清空本地浏览器缓存并还原预置示例文档"
+                onClick={async () => {
+                  await resetDemoWorkspace();
+                  setSelectedOrg('all');
+                  setScope('active');
+                  setActiveSession(null);
+                  setSelectedDocId(null);
+                  writeDocIdToUrl(null, true);
+                  const fresh = await refreshSidebarAll(currentUserId, { scope: 'active', org: 'all' });
+                  if (fresh[0]) await openDocument(currentUserId, fresh[0].id);
+                  pushToast('演示工作区已重置为初始示例数据', 'success');
+                }}
+              >
+                重置数据
+              </button>
+            </div>
+          )}
 
         <div className="user-switcher">
           <label>切换演示协作者身份（多标签可测多人协同）</label>

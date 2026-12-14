@@ -34,6 +34,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { api } from '../api';
+import { IS_DEMO_MODE, loadDemoAssetBytes } from '../demo/localDemoBackend';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -865,19 +866,27 @@ function PdfAnnotatorPaneImpl({
     else pageElsRef.current.delete(pNum);
   }, []);
 
-  // Load PDF via HTTP 206 Range streaming + extract Page 1 geometry & PDF Bookmarks
+  // Load PDF via HTTP 206 Range streaming (or browser IndexedDB bytes in static Demo Mode)
   useEffect(() => {
     if (!baseAssetId) return;
     textCacheRef.current.clear();
     let cancelled = false;
-    const task = pdfjsLib.getDocument({
-      url: `/api/assets/${baseAssetId}`,
-      disableAutoFetch: true,
-      disableStream: false,
-    });
-    task.promise
-      .then(async (doc) => {
+    let activeTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
+
+    const loadDoc = async () => {
+      if (IS_DEMO_MODE) {
+        const bytes = await loadDemoAssetBytes(baseAssetId);
         if (cancelled) return;
+        activeTask = pdfjsLib.getDocument({ data: bytes.slice() });
+      } else {
+        activeTask = pdfjsLib.getDocument({
+          url: `/api/assets/${baseAssetId}`,
+          disableAutoFetch: true,
+          disableStream: false,
+        });
+      }
+      const doc = await activeTask.promise;
+      if (cancelled) return;
         setPdfProxy(doc);
         setNumPages(doc.numPages);
         setPageNumber(1);
@@ -919,13 +928,16 @@ function PdfAnnotatorPaneImpl({
         } catch {
           if (!cancelled) setOutline([]);
         }
-      })
-      .catch((err) => console.error('[pdfjs] load error:', err));
+    };
+
+    void loadDoc().catch((err) => {
+      if (!cancelled) console.error('[pdfjs] load error:', err);
+    });
 
     return () => {
       cancelled = true;
       textCacheRef.current.clear();
-      void task.destroy();
+      if (activeTask) void activeTask.destroy();
     };
   }, [baseAssetId]);
 
@@ -1184,8 +1196,9 @@ function PdfAnnotatorPaneImpl({
     if (!baseAssetId) return;
     setExporting(true);
     try {
-      const res = await fetch(`/api/assets/${baseAssetId}`);
-      const baseBytes = await res.arrayBuffer();
+      const baseBytes = IS_DEMO_MODE
+        ? (await loadDemoAssetBytes(baseAssetId)).slice()
+        : await (await fetch(`/api/assets/${baseAssetId}`)).arrayBuffer();
       const blob = new Blob([baseBytes], { type: 'application/pdf' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -1203,8 +1216,9 @@ function PdfAnnotatorPaneImpl({
     setExporting(true);
     try {
       const { PDFDocument, rgb } = await import('pdf-lib');
-      const res = await fetch(`/api/assets/${baseAssetId}`);
-      const baseBytes = await res.arrayBuffer();
+      const baseBytes = IS_DEMO_MODE
+        ? (await loadDemoAssetBytes(baseAssetId)).slice()
+        : await (await fetch(`/api/assets/${baseAssetId}`)).arrayBuffer();
       const outDoc = await PDFDocument.load(baseBytes);
       const pages = outDoc.getPages();
       const allAnns = pdfModel.listAnnotations();

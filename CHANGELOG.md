@@ -4,6 +4,16 @@ All notable changes to **Online Edit Office** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-14
+
+### Added
+- **Zero-Backend GitHub Pages Interactive Live Demo (`VITE_DEMO_MODE=true`)**: Added browser-local persistence (`apps/web/src/demo/localDemoBackend.ts`) pre-seeded with 6 showcase documents across Word, Excel (MIT templates + Formula Web Worker), PPT, and browser-generated `pdf-lib` PDF, plus one-click demo reset.
+- **Multi-Tab Pure-Browser Real-Time Sync (`LocalBroadcastProvider`)**: Drop-in `HocuspocusProvider`-compatible CRDT + Awareness provider over browser `BroadcastChannel` (`y-protocols/awareness`) enabling live multi-tab colored cursors, Excel cell chips, cross-tab `409 MOVE_CONFLICT` prompts, and epoch rollback with zero server.
+- **Automated GitHub Pages CI/CD Workflow (`.github/workflows/deploy-pages.yml`)**: Automatically runs unit tests, builds the static Demo bundle with subpath `VITE_BASE_PATH=/online-edit-office/`, and deploys to GitHub Pages on every push to `main`.
+
+### Changed
+- Extracted shared API types and `ApiError` into `apps/web/src/apiTypes.ts` to maintain a strict acyclic module graph between live and demo API backends.
+- Added prominent **Live Demo** links and instructions to `README.md` and `README.en.md`.
 ## [0.2.1] - 2026-12-14
 
 ### Added
@@ -47,6 +57,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Initial pure permissive-licensed (MIT / Apache-2.0 / BSD / ISC / PostgreSQL) collaborative office monorepo covering **Word (TipTap OSS)**, **Excel (Univer OSS + Formula Web Worker + 10 MIT Templates)**, **PPT (Custom Yjs Vector Engine)**, and **PDF (PDF.js Virtualized Reader & `pdf-lib` Dual Export)**.
 - Unified `Y.Doc` contract, server-side Yjs binary namespace RBAC guard, L1 micro-batched WAL + L2 Zstd snapshot compaction, Epoch-safe version rollback, user-scoped `y-indexeddb` offline persistence, and 4-engine multi-user stress benchmark suite.
 
+[0.2.2]: https://github.com/Alvin0209/online-edit-office/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Alvin0209/online-edit-office/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Alvin0209/online-edit-office/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Alvin0209/online-edit-office/releases/tag/v0.1.0

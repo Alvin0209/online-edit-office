@@ -8,7 +8,8 @@
 
 [简体中文](./README.md) · [English](./README.en.md)
 
-[![Release](https://img.shields.io/badge/Release-v0.2.1-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
+[![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-16A34A.svg?style=flat-square&logo=githubpages&logoColor=white)](https://alvin0209.github.io/online-edit-office/)
+[![Release](https://img.shields.io/badge/Release-v0.2.2-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-permissive-license-matrix--acknowledgments)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -17,6 +18,7 @@
 [![PRs Welcome](https://img.shields.io/badge/PRs-Welcome-F59E0B.svg?style=flat-square)](#-contributing)
 
 <p>
+  <a href="https://alvin0209.github.io/online-edit-office/"><strong>🚀 Try Live Demo</strong></a> •
   <a href="#-screenshots">Screenshots</a> •
   <a href="#-key-features">Key Features</a> •
   <a href="#-architecture">Architecture</a> •
@@ -191,6 +193,18 @@ With 48 live external WebSocket writers streaming **30,475 concurrent edits** ac
 - **PPT 100-slide deck** (rapid slide switching): **0 LongTasks (>50ms)**, JS Heap `115.6 MB`
 
 > 💡 **Built-in Performance Telemetry HUD**: Append `?perf=1` to any URL (e.g. `http://localhost:4120/?perf=1`) to display real-time FPS, P95/Max frame time, LongTask count, remote Yjs frames, and JS heap usage.
+
+---
+
+## 🌐 Interactive Live Demo (GitHub Pages)
+
+Try all four engines directly in your browser with zero setup:
+
+👉 **[https://alvin0209.github.io/online-edit-office/](https://alvin0209.github.io/online-edit-office/)**
+
+- **Zero-Backend Full Suite**: Pre-seeded with 6 showcase documents across Word, Excel (dedicated Formula Web Worker + 10 MIT templates), PPT (4-slide vector deck with snap guides & F5 presentation), and PDF (browser-generated 3-page vector PDF with highlights, sticky notes & dual export), plus the Organization Tree, `Ctrl+K` Command Palette, and Dark Mode.
+- **Multi-Tab Real-Time Sync Without a Server**: Open two browser tabs to the demo URL and switch identities (`owner` / `editor`) to experience live multi-cursor Yjs editing via `BroadcastChannel`, `HTTP 409` concurrent document-move conflict prompts, and epoch-safe snapshot rollback.
+- **Local Persistence & One-Click Reset**: Edits persist locally in browser `IndexedDB`; click **重置数据** in the sidebar anytime to restore the initial demo dataset. For cross-device collaboration, server-side RBAC, and full OOXML `.docx`/`.pptx` server parsing, follow the self-hosting guide below.
 
 ---
 
