@@ -1,7 +1,13 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { OrgNodeDto, OrgNodeType } from '@online-office/shared-schema';
-import { Building2, Check, Folder, FolderInput, Inbox, Users, X } from 'lucide-react';
+import { AlertTriangle, Building2, Check, Folder, FolderInput, Inbox, Users, X } from 'lucide-react';
 import { ORG_NODE_TYPE_LABELS, buildOrgPathOptions } from './OrgTreePanel';
+
+export interface MoveConflictState {
+  message: string;
+  attemptedTargetId: string | null;
+  currentParentFolderId: string | null;
+}
 
 interface MoveDocModalProps {
   title: string;
@@ -9,8 +15,10 @@ interface MoveDocModalProps {
   nodes: OrgNodeDto[];
   initialNodeId: string | null;
   busy?: boolean;
+  conflict?: MoveConflictState | null;
   onCancel: () => void;
-  onConfirm: (targetNodeId: string | null) => Promise<void>;
+  onConfirm: (targetNodeId: string | null, forceMove?: boolean) => Promise<void>;
+  onAdoptLatest?: () => void;
 }
 
 export function MoveDocModal({
@@ -19,10 +27,20 @@ export function MoveDocModal({
   nodes,
   initialNodeId,
   busy = false,
+  conflict = null,
   onCancel,
   onConfirm,
+  onAdoptLatest,
 }: MoveDocModalProps) {
-  const [selectedId, setSelectedId] = useState<string | null>(initialNodeId);
+  const [selectedId, setSelectedId] = useState<string | null>(
+    conflict ? conflict.attemptedTargetId : initialNodeId,
+  );
+
+  useEffect(() => {
+    if (conflict) {
+      setSelectedId(conflict.attemptedTargetId);
+    }
+  }, [conflict]);
   const options = useMemo(() => buildOrgPathOptions(nodes), [nodes]);
 
   const renderIcon = (type: OrgNodeType) => {
@@ -46,6 +64,19 @@ export function MoveDocModal({
             <X size={16} />
           </button>
         </div>
+
+        {conflict && (
+          <div className="move-conflict-banner" role="alert">
+            <AlertTriangle size={16} className="move-conflict-icon" />
+            <div className="move-conflict-body">
+              <strong>检测到并发迁移冲突</strong>
+              <p>{conflict.message}</p>
+              <span className="move-conflict-hint">
+                你可以选择「保留他人调整」，或确认「仍移至我选的部门」覆盖当前归属。
+              </span>
+            </div>
+          </div>
+        )}
 
         <div className="move-org-list">
           <button
@@ -75,17 +106,40 @@ export function MoveDocModal({
         </div>
 
         <div className="modal-footer">
-          <button type="button" className="btn btn-ghost" onClick={onCancel} disabled={busy}>
-            取消
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={busy}
-            onClick={() => void onConfirm(selectedId)}
-          >
-            {busy ? '正在移动...' : '确认移动到此处'}
-          </button>
+          {conflict ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={onAdoptLatest ?? onCancel}
+                disabled={busy}
+              >
+                保留他人调整（同步最新）
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={() => void onConfirm(selectedId, true)}
+              >
+                {busy ? '正在覆盖移动...' : '仍移至我选的部门（覆盖）'}
+              </button>
+            </>
+          ) : (
+            <>
+              <button type="button" className="btn btn-ghost" onClick={onCancel} disabled={busy}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={() => void onConfirm(selectedId, false)}
+              >
+                {busy ? '正在移动...' : '确认移动到此处'}
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>

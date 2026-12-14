@@ -4,6 +4,15 @@ All notable changes to **Online Edit Office** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-14
+
+### Added
+- **Real-Time Workspace Event Stream (`GET /api/events`)**: Added a zero-dependency Server-Sent Events (SSE) broadcast hub in `apps/api` and live `EventSource` subscription in `apps/web` so document moves, renames, creations, deletions, and organization tree updates synchronize instantaneously across all online tabs without page reloads or disrupting active Yjs editing.
+- **Concurrent Move Conflict Resolution UI**: Upgraded `MoveDocModal` and drag-and-drop filing with an inline amber conflict banner displaying who moved the document and its latest department path, offering **「保留他人调整（同步最新）」** and **「仍移至我选的部门（覆盖）」** (`forceMove: true`) actions.
+
+### Fixed
+- **Silent Overwrite on Concurrent Document Moves**: Added optimistic concurrency checks (`expectedParentFolderId` / `expectedParentFolders`) to `PATCH /api/docs/:docId` and `POST /api/docs/batch-move`, returning structured `HTTP 409 MOVE_CONFLICT` instead of silently overwriting competing moves.
+- **Move-vs-Delete Folder TOCTOU `HTTP 500` & Fallback Leak**: Enforced strict PostgreSQL global lock ordering (`org_nodes ORDER BY id` -> `documents ORDER BY id`) using `FOR KEY SHARE` on target organization nodes during moves and `FOR UPDATE` on subtrees during `DELETE /api/org-nodes/:nodeId`, plus explicit handling of PostgreSQL foreign key error `23503` as `HTTP 409 ORG_NODE_DELETED`. Eliminated 500 errors and prevented documents from falling back to unassigned during concurrent folder deletion.
 ## [0.2.0] - 2026-12-14
 
 ### Added
@@ -38,5 +47,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Initial pure permissive-licensed (MIT / Apache-2.0 / BSD / ISC / PostgreSQL) collaborative office monorepo covering **Word (TipTap OSS)**, **Excel (Univer OSS + Formula Web Worker + 10 MIT Templates)**, **PPT (Custom Yjs Vector Engine)**, and **PDF (PDF.js Virtualized Reader & `pdf-lib` Dual Export)**.
 - Unified `Y.Doc` contract, server-side Yjs binary namespace RBAC guard, L1 micro-batched WAL + L2 Zstd snapshot compaction, Epoch-safe version rollback, user-scoped `y-indexeddb` offline persistence, and 4-engine multi-user stress benchmark suite.
 
+[0.2.1]: https://github.com/Alvin0209/online-edit-office/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Alvin0209/online-edit-office/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Alvin0209/online-edit-office/releases/tag/v0.1.0
