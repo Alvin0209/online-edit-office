@@ -1,7 +1,8 @@
 import { useMemo, useRef, useState } from 'react';
-import type { DocType } from '@online-office/shared-schema';
+import type { DocType, OrgNodeDto } from '@online-office/shared-schema';
 import {
   AlertCircle,
+  Building2,
   CheckCircle2,
   ExternalLink,
   FileSpreadsheet,
@@ -15,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { buildOrgPathOptions } from './OrgTreePanel';
 import {
   ALL_SUPPORTED_ACCEPT,
   MAX_UPLOAD_BYTES,
@@ -44,6 +46,8 @@ interface QueueItem {
 
 interface BatchUploadModalProps {
   userId: string;
+  orgNodes: OrgNodeDto[];
+  defaultOrgNodeId: string | null;
   onClose: () => void;
   onBatchComplete: (createdDocs: BatchCreatedDoc[]) => Promise<void>;
   onOpenDoc: (docId: string) => void;
@@ -53,14 +57,18 @@ const CONCURRENCY = 3;
 
 export function BatchUploadModal({
   userId,
+  orgNodes,
+  defaultOrgNodeId,
   onClose,
   onBatchComplete,
   onOpenDoc,
 }: BatchUploadModalProps) {
   const [items, setItems] = useState<QueueItem[]>([]);
+  const [targetOrgNodeId, setTargetOrgNodeId] = useState<string>(defaultOrgNodeId ?? '');
   const [dragActive, setDragActive] = useState(false);
   const [running, setRunning] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const orgOptions = useMemo(() => buildOrgPathOptions(orgNodes), [orgNodes]);
 
   const appendFiles = (fileList: FileList | File[]) => {
     const incoming = Array.from(fileList);
@@ -160,6 +168,7 @@ export function BatchUploadModal({
             fileBase64: base64,
             title: item.title.trim() || stripExtension(item.file.name),
             docType: item.docType,
+            parentFolderId: targetOrgNodeId || null,
           });
           const created: BatchCreatedDoc = {
             id: res.id,
@@ -238,6 +247,25 @@ export function BatchUploadModal({
         </div>
 
         <div className="modal-body batch-modal-body">
+          <div className="batch-org-target-row">
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13 }}>
+              <Building2 size={14} color="#2563EB" /> 导入归属组织 / 目录：
+            </label>
+            <select
+              className="org-select-input"
+              disabled={running}
+              value={targetOrgNodeId}
+              onChange={(e) => setTargetOrgNodeId(e.target.value)}
+            >
+              <option value="">未归类文档（根目录）</option>
+              {orgOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
           <input
             ref={inputRef}
             type="file"

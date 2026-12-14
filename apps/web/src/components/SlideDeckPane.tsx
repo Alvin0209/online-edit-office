@@ -12,11 +12,14 @@ import {
   AlignCenter,
   AlignLeft,
   AlignRight,
+  ArrowDownToLine,
+  ArrowUpToLine,
   Bold,
   ChevronLeft,
   ChevronRight,
   Copy,
   Download,
+  ImagePlus,
   Maximize2,
   Minus,
   Palette,
@@ -72,10 +75,15 @@ interface SlideThumbProps {
   active: boolean;
   canEdit: boolean;
   canDelete: boolean;
+  isDragOver?: boolean;
   peers?: Array<{ name: string; color: string }>;
   onSelect: (slideId: string) => void;
   onDuplicate: (slideId: string) => void;
   onDelete: (slideId: string) => void;
+  onDragStartThumb?: (idx: number) => void;
+  onDragOverThumb?: (idx: number) => void;
+  onDropThumb?: (idx: number) => void;
+  onDragEndThumb?: () => void;
 }
 
 const SlideThumbItem = memo(function SlideThumbItem({
@@ -84,17 +92,36 @@ const SlideThumbItem = memo(function SlideThumbItem({
   active,
   canEdit,
   canDelete,
+  isDragOver = false,
   peers,
   onSelect,
   onDuplicate,
   onDelete,
+  onDragStartThumb,
+  onDragOverThumb,
+  onDropThumb,
+  onDragEndThumb,
 }: SlideThumbProps) {
   const slideW = page.slideWidth ?? 960;
   const thumbScale = THUMB_PREVIEW_WIDTH / slideW;
   return (
     <div
-      className={`slide-thumb-card ${active ? 'active' : ''}`}
+      draggable={canEdit}
+      onDragStart={() => onDragStartThumb?.(index)}
+      onDragOver={(e) => {
+        if (!canEdit) return;
+        e.preventDefault();
+        onDragOverThumb?.(index);
+      }}
+      onDrop={(e) => {
+        if (!canEdit) return;
+        e.preventDefault();
+        onDropThumb?.(index);
+      }}
+      onDragEnd={() => onDragEndThumb?.()}
+      className={`slide-thumb-card ${active ? 'active' : ''} ${isDragOver ? 'thumb-drag-over' : ''}`}
       onClick={() => onSelect(page.id)}
+      title={canEdit ? '点击切换页面，上下拖拽可调整幻灯片顺序' : undefined}
     >
       <div className="slide-thumb-header">
         <span className="slide-thumb-num">{index + 1}</span>
@@ -158,6 +185,10 @@ function SlideDeckPaneImpl({
   const [presenting, setPresenting] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [importingPpt, setImportingPpt] = useState(false);
+  const [uploadingImage, setUploadingImage] = useState(false);
+  const [snapGuides, setSnapGuides] = useState<{ x?: number; y?: number }>({});
+  const [dragThumbIdx, setDragThumbIdx] = useState<number | null>(null);
+  const [overThumbIdx, setOverThumbIdx] = useState<number | null>(null);
   const [zoomMode, setZoomMode] = useState<'fit' | number>('fit');
   const [stageBoxSize, setStageBoxSize] = useState({ width: 960, height: 600 });
   const [presentViewport, setPresentViewport] = useState(() => ({
@@ -173,12 +204,13 @@ function SlideDeckPaneImpl({
   const undoManagerRef = useRef<Y.UndoManager | null>(null);
   const stageScrollRef = useRef<HTMLDivElement | null>(null);
   const pptFileInputRef = useRef<HTMLInputElement | null>(null);
+  const slideImgInputRef = useRef<HTMLInputElement | null>(null);
   const docTitleRef = useRef(docTitle);
   docTitleRef.current = docTitle;
 
   const textFlushTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
-  // 60FPS zero-rerender GPU drag state
+  // 60FPS zero-rerender GPU drag state + smart magnetic alignment targets
   const dragRef = useRef<{
     slideId: string;
     elId: string;
@@ -187,6 +219,10 @@ function SlideDeckPaneImpl({
     startClientY: number;
     origX: number;
     origY: number;
+    elW: number;
+    elH: number;
+    snapTargetsX: number[];
+    snapTargetsY: number[];
     scale: number;
     slideW: number;
     slideH: number;
@@ -508,6 +544,16 @@ function SlideDeckPaneImpl({
 
       const node = e.currentTarget as HTMLElement;
       node.style.willChange = 'transform';
+
+      // Precompute magnetic alignment snap lines (slide center + margins + sibling edges/centers)
+      const targetsX: number[] = [slideW / 2, 48, slideW - 48];
+      const targetsY: number[] = [slideH / 2, 36, slideH - 36];
+      for (const sib of activeSlide.elements) {
+        if (sib.id === el.id) continue;
+        targetsX.push(sib.x, sib.x + sib.w / 2, sib.x + sib.w);
+        targetsY.push(sib.y, sib.y + sib.h / 2, sib.y + sib.h);
+      }
+
       dragRef.current = {
         slideId: activeSlide.id,
         elId: el.id,
@@ -516,6 +562,10 @@ function SlideDeckPaneImpl({
         startClientY: e.clientY,
         origX: el.x,
         origY: el.y,
+        elW: el.w,
+        elH: el.h,
+        snapTargetsX: targetsX,
+        snapTargetsY: targetsY,
         scale: stageScale,
         slideW,
         slideH,
@@ -535,8 +585,39 @@ function SlideDeckPaneImpl({
     if (!d) return;
     const rawDx = (e.clientX - d.startClientX) / d.scale;
     const rawDy = (e.clientY - d.startClientY) / d.scale;
-    const nextX = Math.max(-40, Math.min(d.slideW - 10, Math.round((d.origX + rawDx) * 10) / 10));
-    const nextY = Math.max(-40, Math.min(d.slideH - 10, Math.round((d.origY + rawDy) * 10) / 10));
+    let nextX = Math.max(-40, Math.min(d.slideW - 10, Math.round((d.origX + rawDx) * 10) / 10));
+    let nextY = Math.max(-40, Math.min(d.slideH - 10, Math.round((d.origY + rawDy) * 10) / 10));
+
+    // Smart magnetic alignment snap (hold Alt to disable snap temporarily)
+    const SNAP_TOL = 6;
+    let guideX: number | undefined;
+    let guideY: number | undefined;
+
+    if (!e.altKey) {
+      let bestDx = SNAP_TOL + 1;
+      for (const tx of d.snapTargetsX) {
+        for (const offset of [0, d.elW / 2, d.elW]) {
+          const diff = tx - (nextX + offset);
+          if (Math.abs(diff) < bestDx) {
+            bestDx = Math.abs(diff);
+            nextX = Math.round((tx - offset) * 10) / 10;
+            guideX = tx;
+          }
+        }
+      }
+      let bestDy = SNAP_TOL + 1;
+      for (const ty of d.snapTargetsY) {
+        for (const offset of [0, d.elH / 2, d.elH]) {
+          const diff = ty - (nextY + offset);
+          if (Math.abs(diff) < bestDy) {
+            bestDy = Math.abs(diff);
+            nextY = Math.round((ty - offset) * 10) / 10;
+            guideY = ty;
+          }
+        }
+      }
+    }
+
     d.finalX = nextX;
     d.finalY = nextY;
     d.dxLogical = nextX - d.origX;
@@ -547,6 +628,9 @@ function SlideDeckPaneImpl({
         if (!dragRef.current) return;
         dragRef.current.rafId = null;
         dragRef.current.node.style.translate = `${dragRef.current.dxLogical}px ${dragRef.current.dyLogical}px`;
+        setSnapGuides((prev) =>
+          prev.x === guideX && prev.y === guideY ? prev : { x: guideX, y: guideY },
+        );
       });
     }
   }, []);
@@ -558,6 +642,7 @@ function SlideDeckPaneImpl({
     if (d.rafId !== null) cancelAnimationFrame(d.rafId);
     d.node.style.translate = '';
     d.node.style.willChange = '';
+    setSnapGuides({});
     if (d.finalX !== d.origX || d.finalY !== d.origY) {
       model.updateElement(d.slideId, d.elId, { x: d.finalX, y: d.finalY });
     }
@@ -831,6 +916,34 @@ function SlideDeckPaneImpl({
     [model],
   );
 
+  const handleInsertImageFile = async (file: File) => {
+    if (!activeSlide || !canEdit) return;
+    setUploadingImage(true);
+    try {
+      const dataBase64 = await fileToBase64(file);
+      const uploaded = await api.uploadImageAsset(userId, {
+        fileName: file.name,
+        mimeType: file.type || 'image/png',
+        dataBase64,
+      });
+      const added = model.addElement(activeSlide.id, {
+        type: 'image',
+        x: Math.round(slideW * 0.25),
+        y: Math.round(slideH * 0.2),
+        w: Math.round(slideW * 0.45),
+        h: Math.round(slideH * 0.45),
+        content: file.name,
+        imageUrl: uploaded.url,
+        borderRadius: 6,
+      });
+      if (added) setSelectedElId(added.id);
+    } catch (err) {
+      window.alert(`插入图片失败：${(err as Error).message}`);
+    } finally {
+      setUploadingImage(false);
+    }
+  };
+
   const applyElementAlign = (align: 'left' | 'center' | 'right') => {
     if (!activeSlide || !selectedEl || !canEdit) return;
     model.updateElement(activeSlide.id, selectedEl.id, {
@@ -926,12 +1039,45 @@ function SlideDeckPaneImpl({
         >
           <Square size={14} /> 卡片
         </button>
+        <input
+          ref={slideImgInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) void handleInsertImageFile(f);
+            e.target.value = '';
+          }}
+        />
+        <button
+          className="btn btn-ghost btn-sm"
+          disabled={!canEdit || !activeSlide || uploadingImage}
+          title="上传本地高清图片并插入到当前幻灯片（自动同步至 S3）"
+          onClick={() => slideImgInputRef.current?.click()}
+        >
+          <ImagePlus size={14} /> {uploadingImage ? '上传中...' : '插图'}
+        </button>
 
-        {/* 选中元素快捷格式条 */}
+        {/* 选中元素快捷格式条 + 图层置顶/置底 */}
         {canEdit && selectedEl && activeSlide && (
           <>
             <div className="toolbar-divider" />
             <div className="toolbar-group">
+              <button
+                className="tool-btn"
+                title="置于顶层"
+                onClick={() => model.reorderElementZ(activeSlide.id, selectedEl.id, 'front')}
+              >
+                <ArrowUpToLine size={14} />
+              </button>
+              <button
+                className="tool-btn"
+                title="置于底层"
+                onClick={() => model.reorderElementZ(activeSlide.id, selectedEl.id, 'back')}
+              >
+                <ArrowDownToLine size={14} />
+              </button>
               <button
                 className={`tool-btn ${selectedEl.bold ? 'active' : ''}`}
                 title="加粗（Ctrl+B）"
@@ -1093,10 +1239,24 @@ function SlideDeckPaneImpl({
               active={activeSlide?.id === page.id}
               canEdit={canEdit}
               canDelete={slides.length > 1}
+              isDragOver={overThumbIdx === idx && dragThumbIdx !== null && dragThumbIdx !== idx}
               peers={peerSlides[page.id]}
               onSelect={handleSelectThumb}
               onDuplicate={handleDuplicateThumb}
               onDelete={handleDeleteThumb}
+              onDragStartThumb={(i) => setDragThumbIdx(i)}
+              onDragOverThumb={(i) => setOverThumbIdx(i)}
+              onDropThumb={(targetIdx) => {
+                if (dragThumbIdx !== null && dragThumbIdx !== targetIdx) {
+                  model.moveSlide(dragThumbIdx, targetIdx);
+                }
+                setDragThumbIdx(null);
+                setOverThumbIdx(null);
+              }}
+              onDragEndThumb={() => {
+                setDragThumbIdx(null);
+                setOverThumbIdx(null);
+              }}
             />
           ))}
         </div>
@@ -1111,7 +1271,7 @@ function SlideDeckPaneImpl({
         >
           {activeSlide && (
             <>
-              <div className="slide-stage-card">
+              <div className="slide-stage-card" style={{ position: 'relative' }}>
                 <SlideSurface
                   page={activeSlide}
                   scale={stageScale}
@@ -1139,6 +1299,19 @@ function SlideDeckPaneImpl({
                     }
                   }}
                 />
+                {/* 智能磁吸对齐激光参考线 */}
+                {snapGuides.x !== undefined && (
+                  <div
+                    className="slide-snap-guide-v"
+                    style={{ left: `${snapGuides.x * stageScale}px` }}
+                  />
+                )}
+                {snapGuides.y !== undefined && (
+                  <div
+                    className="slide-snap-guide-h"
+                    style={{ top: `${snapGuides.y * stageScale}px` }}
+                  />
+                )}
               </div>
 
               <div

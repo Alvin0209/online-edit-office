@@ -8,13 +8,16 @@ import {
 import { IndexeddbPersistence } from 'y-indexeddb';
 import * as Y from 'yjs';
 import {
+  Building2,
   CheckCircle2,
   CloudOff,
   Copy,
   History,
   Keyboard,
+  Link2,
   Loader2,
   MessageSquare,
+  PanelLeft,
   Save,
   Shield,
   Star,
@@ -26,8 +29,10 @@ import {
   type OpenDocResponse,
   type SnapshotListItem,
   type SnapshotPayloadResponse,
+  type WorkspaceUser,
   api,
 } from '../api';
+import type { ToastTone } from './ToastStack';
 import {
   DOC_TYPE_LABELS,
   ROLE_LABELS,
@@ -63,20 +68,32 @@ interface OnlinePeer {
 
 interface CollaborativeWorkspaceProps {
   session: OpenDocResponse;
+  workspaceUsers?: WorkspaceUser[];
+  sidebarCollapsed?: boolean;
+  onToggleSidebar?: () => void;
+  onCopyShareLink?: (docId: string, title: string) => void;
+  onNotify?: (msg: string, tone?: ToastTone) => void;
   onEpochReloadRequired: (notice: string) => void;
   onDocMetaChanged: () => void;
   onDocDeleted: (docId: string) => void;
   onDocDuplicated: (newDocId: string) => void;
   onOpenExcelTemplates?: () => void;
+  onRequestMoveDoc?: (doc: { id: string; title: string; parentFolderId: string | null }) => void;
 }
 
 function CollaborativeWorkspaceImpl({
   session,
+  workspaceUsers = [],
+  sidebarCollapsed = false,
+  onToggleSidebar,
+  onCopyShareLink,
+  onNotify,
   onEpochReloadRequired,
   onDocMetaChanged,
   onDocDeleted,
   onDocDuplicated,
   onOpenExcelTemplates,
+  onRequestMoveDoc,
 }: CollaborativeWorkspaceProps) {
   const { document: docMeta, role, user, collabToken, collabWsUrl } = session;
   const canEditBody = role === 'owner' || role === 'editor';
@@ -104,6 +121,8 @@ function CollaborativeWorkspaceImpl({
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [openCommentCount, setOpenCommentCount] = useState(0);
+  const [pendingAnchorText, setPendingAnchorText] = useState<string | null>(null);
 
   const epochReloadingRef = useRef(false);
   const lastQuickSaveAtRef = useRef(0);
@@ -115,13 +134,28 @@ function CollaborativeWorkspaceImpl({
   statusRef.current = status;
   simulatedOfflineRef.current = simulatedOffline;
 
-  const showToast = useCallback((msg: string, autoHideMs = 4500) => {
-    setNotice(msg);
-    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
-    if (autoHideMs > 0) {
-      noticeTimerRef.current = setTimeout(() => setNotice(null), autoHideMs);
-    }
-  }, []);
+  const showToast = useCallback(
+    (msg: string, autoHideMs = 4500) => {
+      if (onNotify) {
+        const tone: ToastTone =
+          msg.includes('失败') || msg.includes('拦截')
+            ? 'error'
+            : msg.includes('离线') || msg.includes('回滚')
+              ? 'warning'
+              : msg.includes('已保存') || msg.includes('成功') || msg.includes('恢复') || msg.includes('已创建')
+                ? 'success'
+                : 'info';
+        onNotify(msg, tone);
+        return;
+      }
+      setNotice(msg);
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+      if (autoHideMs > 0) {
+        noticeTimerRef.current = setTimeout(() => setNotice(null), autoHideMs);
+      }
+    },
+    [onNotify],
+  );
 
   const { ydoc, provider, idbKey } = useMemo(() => {
     const doc = new Y.Doc({ gc: true });
@@ -150,6 +184,34 @@ function CollaborativeWorkspaceImpl({
       void persistence.destroy();
     };
   }, [idbKey, ydoc]);
+
+  // Keep live open comment count in sync even when the Comments drawer is closed,
+  // and listen for anchored comment triggers from Word BubbleMenu / PDF text selection!
+  useEffect(() => {
+    const commentsMap = ydoc.getMap<{ status?: string }>('comments');
+    const recount = () => {
+      let c = 0;
+      commentsMap.forEach((v) => {
+        if (v && typeof v === 'object' && v.status === 'open') c++;
+      });
+      setOpenCommentCount(c);
+    };
+    recount();
+    commentsMap.observe(recount);
+
+    const onAnchorEvent = (e: Event) => {
+      const detail = (e as CustomEvent<{ text?: string }>).detail;
+      if (detail?.text) {
+        setPendingAnchorText(detail.text.slice(0, 120));
+        setActiveDrawer('comments');
+      }
+    };
+    window.addEventListener('office:anchor-comment', onAnchorEvent);
+    return () => {
+      commentsMap.unobserve(recount);
+      window.removeEventListener('office:anchor-comment', onAnchorEvent);
+    };
+  }, [ydoc]);
 
   // Warn user if closing tab during active cloud save window
   useEffect(() => {
@@ -546,6 +608,16 @@ function CollaborativeWorkspaceImpl({
       {/* 统一顶部协同状态栏 */}
       <header className="doc-topbar">
         <div className="doc-title-group">
+          {onToggleSidebar && (
+            <button
+              type="button"
+              className={`tool-btn sidebar-collapse-btn ${sidebarCollapsed ? 'active' : ''}`}
+              onClick={onToggleSidebar}
+              title={sidebarCollapsed ? '展开左侧组织导航（Ctrl+\\）' : '收起左侧导航进入沉浸全屏（Ctrl+\\）'}
+            >
+              <PanelLeft size={16} />
+            </button>
+          )}
           <span className={`badge type-${docMeta.docType}`}>
             {DOC_TYPE_LABELS[docMeta.docType]}
           </span>
@@ -567,6 +639,35 @@ function CollaborativeWorkspaceImpl({
             </button>
           )}
           <span className={`badge role-${role}`}>{ROLE_LABELS[role]}</span>
+          {canEditBody && onRequestMoveDoc ? (
+            <button
+              type="button"
+              className="org-header-pill clickable"
+              onClick={() =>
+                onRequestMoveDoc({
+                  id: docMeta.id,
+                  title: titleDraft,
+                  parentFolderId: docMeta.parentFolderId ?? null,
+                })
+              }
+              title="点击调整文档归属组织或部门目录"
+            >
+              <Building2 size={12} />
+              <span>
+                {docMeta.orgPath && docMeta.orgPath.length > 0
+                  ? docMeta.orgPath.join(' / ')
+                  : '未归类 · 归档到部门'}
+              </span>
+            </button>
+          ) : (
+            docMeta.orgPath &&
+            docMeta.orgPath.length > 0 && (
+              <span className="org-header-pill" title="所属组织目录">
+                <Building2 size={12} />
+                <span>{docMeta.orgPath.join(' / ')}</span>
+              </span>
+            )
+          )}
           <span className="badge badge-epoch">第 {docMeta.docEpoch} 纪元</span>
           <span
             className={`save-status-pill save-${saveState}`}
@@ -632,6 +733,16 @@ function CollaborativeWorkspaceImpl({
             </button>
           )}
 
+          {onCopyShareLink && (
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => onCopyShareLink(docMeta.id, titleDraft)}
+              title="复制直达协作链接发给同事"
+            >
+              <Link2 size={14} /> 分享链接
+            </button>
+          )}
+
           <button
             className="btn btn-ghost btn-sm"
             onClick={() => setShowShortcuts(true)}
@@ -681,6 +792,7 @@ function CollaborativeWorkspaceImpl({
             title="协同评论（Ctrl+Shift+M）"
           >
             <MessageSquare size={14} /> 评论
+            {openCommentCount > 0 && <span className="btn-count-pill">{openCommentCount}</span>}
           </button>
 
           <button
@@ -710,8 +822,16 @@ function CollaborativeWorkspaceImpl({
       <div className="editor-workspace-body">
         <Suspense
           fallback={
-            <div className="empty-stage">
-              <p className="muted-text">正在按需加载{DOC_TYPE_LABELS[docMeta.docType]}引擎...</p>
+            <div className="editor-skeleton-stage">
+              <div className="skeleton-bar skeleton-toolbar" />
+              <div className="skeleton-paper">
+                <div className="skeleton-line w-60 h-lg" />
+                <div className="skeleton-line w-90" />
+                <div className="skeleton-line w-85" />
+                <div className="skeleton-line w-70" />
+                <div className="skeleton-block" />
+              </div>
+              <span className="muted-text">正在按需加载{DOC_TYPE_LABELS[docMeta.docType]}引擎...</span>
             </div>
           }
         >
@@ -733,9 +853,12 @@ function CollaborativeWorkspaceImpl({
           {docMeta.docType === 'sheet' && (
             <UniverSheetPane
               ydoc={ydoc}
+              provider={provider}
               docTitle={docMeta.title}
               role={role}
               canEdit={canEditBody}
+              userName={user.name}
+              userColor={user.avatarColor}
               dataReady={synced}
               onOpenTemplates={onOpenExcelTemplates}
             />
@@ -855,7 +978,15 @@ function CollaborativeWorkspaceImpl({
                 </div>
               </div>
             ) : (
-              <CommentsPanel ydoc={ydoc} canComment={canComment} currentUser={user} />
+              <CommentsPanel
+                ydoc={ydoc}
+                canComment={canComment}
+                currentUser={user}
+                workspaceUsers={workspaceUsers}
+                pendingAnchorText={pendingAnchorText}
+                onClearPendingAnchor={() => setPendingAnchorText(null)}
+                onOpenCountChange={setOpenCommentCount}
+              />
             )}
           </aside>
         )}

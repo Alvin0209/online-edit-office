@@ -1,6 +1,7 @@
-import { useRef, useState } from 'react';
-import { type DocType, EXCEL_TEMPLATES } from '@online-office/shared-schema';
+import { useMemo, useRef, useState } from 'react';
+import { type DocType, EXCEL_TEMPLATES, type OrgNodeDto } from '@online-office/shared-schema';
 import {
+  Building2,
   FileSpreadsheet,
   FileText,
   FileType2,
@@ -11,6 +12,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { buildOrgPathOptions } from './OrgTreePanel';
 import {
   MAX_UPLOAD_BYTES,
   UPLOAD_CONFIG_BY_TYPE,
@@ -24,6 +26,8 @@ import { DOC_TYPE_DESCRIPTIONS, DOC_TYPE_LABELS } from '../i18n';
 interface CreateDocModalProps {
   initialType?: DocType;
   creating: boolean;
+  orgNodes: OrgNodeDto[];
+  defaultOrgNodeId: string | null;
   onClose: () => void;
   onOpenExcelTemplates?: () => void;
   onCreate: (payload: {
@@ -32,6 +36,7 @@ interface CreateDocModalProps {
     fileName?: string;
     fileBase64?: string;
     templateId?: string;
+    parentFolderId?: string | null;
   }) => Promise<void>;
 }
 
@@ -49,18 +54,22 @@ const SUITE_ITEMS: Array<{
 export function CreateDocModal({
   initialType = 'doc',
   creating,
+  orgNodes,
+  defaultOrgNodeId,
   onClose,
   onOpenExcelTemplates,
   onCreate,
 }: CreateDocModalProps) {
   const [selectedType, setSelectedType] = useState<DocType>(initialType);
   const [title, setTitle] = useState('');
+  const [targetOrgNodeId, setTargetOrgNodeId] = useState<string>(defaultOrgNodeId ?? '');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [readingFile, setReadingFile] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const orgOptions = useMemo(() => buildOrgPathOptions(orgNodes), [orgNodes]);
 
   const uploadCfg = UPLOAD_CONFIG_BY_TYPE[selectedType];
 
@@ -137,6 +146,7 @@ export function CreateDocModal({
       fileName,
       fileBase64,
       templateId: chosenTpl?.id,
+      parentFolderId: targetOrgNodeId || null,
     });
   };
 
@@ -204,6 +214,24 @@ export function CreateDocModal({
               value={title}
               onChange={(e) => setTitle(e.target.value)}
             />
+          </div>
+
+          <div className="form-field">
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <Building2 size={13} color="#2563EB" /> 归属组织 / 目录
+            </label>
+            <select
+              className="org-select-input"
+              value={targetOrgNodeId}
+              onChange={(e) => setTargetOrgNodeId(e.target.value)}
+            >
+              <option value="">未归类文档（根目录）</option>
+              {orgOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
           </div>
 
           {selectedType === 'sheet' && !selectedFile && (

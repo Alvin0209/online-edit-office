@@ -3,8 +3,10 @@ import {
   EXCEL_TEMPLATES,
   type ExcelTemplateCategory,
   type ExcelTemplateMeta,
+  type OrgNodeDto,
 } from '@online-office/shared-schema';
 import {
+  Building2,
   Calculator,
   Check,
   FileSpreadsheet,
@@ -13,11 +15,18 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
+import { buildOrgPathOptions } from './OrgTreePanel';
 
 interface ExcelTemplatesModalProps {
   creating: boolean;
+  orgNodes: OrgNodeDto[];
+  defaultOrgNodeId: string | null;
   onClose: () => void;
-  onSelectTemplate: (template: ExcelTemplateMeta, customTitle: string) => Promise<void>;
+  onSelectTemplate: (
+    template: ExcelTemplateMeta,
+    customTitle: string,
+    parentFolderId: string | null,
+  ) => Promise<void>;
 }
 
 const CATEGORIES: Array<'全部' | ExcelTemplateCategory> = [
@@ -34,6 +43,8 @@ const CATEGORIES: Array<'全部' | ExcelTemplateCategory> = [
 
 export function ExcelTemplatesModal({
   creating,
+  orgNodes,
+  defaultOrgNodeId,
   onClose,
   onSelectTemplate,
 }: ExcelTemplatesModalProps) {
@@ -41,6 +52,8 @@ export function ExcelTemplatesModal({
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string>(EXCEL_TEMPLATES[0].id);
   const [customTitle, setCustomTitle] = useState('');
+  const [targetOrgNodeId, setTargetOrgNodeId] = useState<string>(defaultOrgNodeId ?? '');
+  const orgOptions = useMemo(() => buildOrgPathOptions(orgNodes), [orgNodes]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -63,7 +76,11 @@ export function ExcelTemplatesModal({
 
   const handleConfirm = async () => {
     if (!activeTemplate || creating) return;
-    await onSelectTemplate(activeTemplate, customTitle.trim() || activeTemplate.name);
+    await onSelectTemplate(
+      activeTemplate,
+      customTitle.trim() || activeTemplate.name,
+      targetOrgNodeId || null,
+    );
   };
 
   return (
@@ -123,7 +140,9 @@ export function ExcelTemplatesModal({
                     setSelectedId(tpl.id);
                     setCustomTitle('');
                   }}
-                  onDoubleClick={() => void onSelectTemplate(tpl, tpl.name)}
+                  onDoubleClick={() =>
+                    void onSelectTemplate(tpl, tpl.name, targetOrgNodeId || null)
+                  }
                 >
                   <div className="excel-tpl-card-top">
                     <span
@@ -208,6 +227,21 @@ export function ExcelTemplatesModal({
                     if (e.key === 'Enter') void handleConfirm();
                   }}
                 />
+                <label style={{ marginLeft: 8, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <Building2 size={13} color="#2563EB" /> 归属：
+                </label>
+                <select
+                  className="org-select-input compact"
+                  value={targetOrgNodeId}
+                  onChange={(e) => setTargetOrgNodeId(e.target.value)}
+                >
+                  <option value="">未归类</option>
+                  {orgOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
               </div>
               <div className="excel-tpl-footer-actions">
                 <button type="button" className="btn btn-ghost" onClick={onClose}>
