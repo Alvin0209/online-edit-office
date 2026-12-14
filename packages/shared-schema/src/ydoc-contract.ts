@@ -60,7 +60,7 @@ export function initializeUnifiedYDoc(doc: Y.Doc, opts: InitYDocOptions): void {
         workbook.set('id', opts.docId);
         workbook.set('name', opts.title);
         workbook.set('locale', 'zhCN');
-        workbook.set('styles', new Y.Map());
+        workbook.set('styles', {});
 
         const sheetOrder = new Y.Array<string>();
         const defaultSheetId = 'sheet_01';

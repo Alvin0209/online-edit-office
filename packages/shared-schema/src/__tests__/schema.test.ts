@@ -203,4 +203,57 @@ describe('SlidesYjsModel collaborative slide deck', () => {
     expect(modelA.listSlides()).toHaveLength(3);
     expect(modelA.listSlides()[2].title).toBe('第三页：性能优化');
   });
+
+  it('merges concurrent edits to two different elements on the SAME slide without LWW loss', () => {
+    const docA = new Y.Doc();
+    initializeUnifiedYDoc(docA, { docId: 'slide-2', docType: 'slide', title: '同页并发测试' });
+    const modelA = new SlidesYjsModel(docA);
+    const firstSlide = modelA.listSlides()[0];
+    expect(firstSlide.elements.length).toBeGreaterThanOrEqual(2);
+    const [el1, el2] = firstSlide.elements;
+
+    const docB = new Y.Doc();
+    Y.applyUpdateV2(docB, Y.encodeStateAsUpdateV2(docA));
+    const modelB = new SlidesYjsModel(docB);
+
+    // Offline concurrent edits on the EXACT SAME slide:
+    // User A edits el1, User B simultaneously edits el2 + adds a brand new card!
+    const svA = Y.encodeStateVector(docA);
+    modelA.updateElement(firstSlide.id, el1.id, { content: '用户A修改的标题', x: 120 });
+    const updA = Y.encodeStateAsUpdateV2(docA, svA);
+
+    const svB = Y.encodeStateVector(docB);
+    modelB.updateElement(firstSlide.id, el2.id, { content: '用户B修改的正文', y: 220 });
+    const addedByB = modelB.addElement(firstSlide.id, {
+      type: 'card',
+      x: 500,
+      y: 300,
+      w: 240,
+      h: 90,
+      content: '用户B新增卡片',
+    });
+    const updB = Y.encodeStateAsUpdateV2(docB, svB);
+
+    Y.applyUpdateV2(docA, updB);
+    Y.applyUpdateV2(docB, updA);
+
+    const mergedA = modelA.listSlides()[0];
+    const mergedB = modelB.listSlides()[0];
+    expect(mergedA.elements.find((e) => e.id === el1.id)?.content).toBe('用户A修改的标题');
+    expect(mergedA.elements.find((e) => e.id === el2.id)?.content).toBe('用户B修改的正文');
+    expect(mergedA.elements.find((e) => e.id === addedByB?.id)?.content).toBe('用户B新增卡片');
+    expect(mergedB.elements).toEqual(mergedA.elements);
+  });
+
+  it('produces 100% structuredClone-safe workbook snapshots even when styles is a legacy Y.Map', () => {
+    const doc = new Y.Doc();
+    initializeUnifiedYDoc(doc, { docId: 'sheet-clone', docType: 'sheet', title: 'CloneTest' });
+    // Simulate legacy documents whose styles field was stored as Y.Map
+    doc.getMap(YDOC_ROOTS.WORKBOOK).set('styles', new Y.Map());
+    const model = new UniverYjsModel(doc);
+    const snap = model.toWorkbookSnapshot();
+    const cloned = structuredClone(snap);
+    expect(cloned.sheetOrder).toContain('sheet_01');
+    expect(cloned.styles).toEqual({});
+  });
 });
