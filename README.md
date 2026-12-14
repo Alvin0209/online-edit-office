@@ -9,7 +9,7 @@
 [简体中文](./README.md) · [English](./README.en.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
-[![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-纯宽松开源协议矩阵)
+[![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-纯宽松开源协议矩阵与致谢)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6.svg?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Yjs CRDT](https://img.shields.io/badge/CRDT-Yjs%20%2B%20Hocuspocus-7C3AED.svg?style=flat-square)](https://yjs.dev/)
@@ -21,7 +21,7 @@
   <a href="#-系统架构">系统架构</a> •
   <a href="#-多人并发压测数据">并发压测</a> •
   <a href="#-快速开始">快速开始</a> •
-  <a href="#-纯宽松开源协议矩阵">协议矩阵</a>
+  <a href="#-纯宽松开源协议矩阵与致谢">协议与致谢</a>
 </p>
 
 <br />
@@ -240,17 +240,19 @@ online-edit-office/
 
 ---
 
-## 📜 纯宽松开源协议矩阵
+## 📜 纯宽松开源协议矩阵与致谢
+
+本项目能够顺利构建离不开以下优秀开源社区的无私贡献，点击下方项目名称即可访问对应官方开源仓库，谨向各位开源作者与维护者致敬与感谢：
 
 | 层级 | 核心开源项目 | 开源协议 |
 | :--- | :--- | :---: |
-| 前端框架与工程化 | React 19 · TypeScript · Vite 6 · Lucide Icons | MIT / ISC |
-| 实时协同 CRDT | Yjs · Hocuspocus OSS · y-indexeddb | MIT |
-| Word 文档引擎 | TipTap OSS · ProseMirror · JSZip · Saxes | MIT / ISC |
-| Excel 电子表格引擎 | Univer OSS (`@univerjs/presets`) · ExcelJS | Apache-2.0 / MIT |
-| PPT 演示引擎 | 自研 Yjs 矢量引擎 · PptxGenJS · JSZip · Saxes | MIT / ISC |
-| PDF 阅读与批注 | PDF.js (`pdfjs-dist`) · `pdf-lib` | Apache-2.0 / MIT |
-| 后端服务与存储 | Fastify 5 · PostgreSQL 16 · Valkey 8 · SeaweedFS (S3) | MIT / PostgreSQL / BSD-3-Clause / Apache-2.0 |
+| 前端框架与工程化 | [React 19](https://github.com/facebook/react) · [TypeScript](https://github.com/microsoft/TypeScript) · [Vite 6](https://github.com/vitejs/vite) · [Lucide Icons](https://github.com/lucide-icons/lucide) | MIT / Apache-2.0 / ISC |
+| 实时协同 CRDT | [Yjs](https://github.com/yjs/yjs) · [Hocuspocus OSS](https://github.com/ueberdosis/hocuspocus) · [y-indexeddb](https://github.com/yjs/y-indexeddb) | MIT |
+| Word 文档引擎 | [TipTap OSS](https://github.com/ueberdosis/tiptap) · [ProseMirror](https://github.com/ProseMirror/prosemirror) · [JSZip](https://github.com/Stuk/jszip) · [Saxes](https://github.com/lddubeau/saxes) | MIT / ISC |
+| Excel 电子表格引擎 | [Univer OSS (`@univerjs/presets`)](https://github.com/dream-num/univer) · [ExcelJS](https://github.com/exceljs/exceljs) | Apache-2.0 / MIT |
+| PPT 演示引擎 | 自研 Yjs 矢量引擎 · [PptxGenJS](https://github.com/gitbrent/PptxGenJS) · [JSZip](https://github.com/Stuk/jszip) · [Saxes](https://github.com/lddubeau/saxes) | MIT / ISC |
+| PDF 阅读与批注 | [PDF.js (`pdfjs-dist`)](https://github.com/mozilla/pdf.js) · [pdf-lib](https://github.com/Hopding/pdf-lib) | Apache-2.0 / MIT |
+| 后端服务与存储 | [Fastify 5](https://github.com/fastify/fastify) · [PostgreSQL 16](https://github.com/postgres/postgres) · [Valkey 8](https://github.com/valkey-io/valkey) · [SeaweedFS (S3)](https://github.com/seaweedfs/seaweedfs) | MIT / PostgreSQL / BSD-3-Clause / Apache-2.0 |
 
 ---
 
