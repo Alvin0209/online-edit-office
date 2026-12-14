@@ -1,15 +1,36 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import * as Y from 'yjs';
 import { YDOC_ROOTS } from '@online-office/shared-schema';
-import { CheckCircle2, MessageSquarePlus, RotateCw } from 'lucide-react';
+import {
+  AtSign,
+  Bookmark,
+  CheckCircle2,
+  CornerDownRight,
+  MessageSquarePlus,
+  RotateCw,
+  Send,
+  X,
+} from 'lucide-react';
+import type { WorkspaceUser } from '../api';
 
-interface CommentEntry {
+export interface CommentReply {
   id: string;
   authorId: string;
   authorName: string;
   avatarColor: string;
   body: string;
+  createdAt: number;
+}
+
+export interface CommentEntry {
+  id: string;
+  authorId: string;
+  authorName: string;
+  avatarColor: string;
+  body: string;
+  anchorText?: string;
   status: 'open' | 'resolved';
+  replies?: CommentReply[];
   createdAt: number;
 }
 
@@ -17,11 +38,47 @@ interface CommentsPanelProps {
   ydoc: Y.Doc;
   canComment: boolean;
   currentUser: { id: string; name: string; avatarColor: string };
+  workspaceUsers?: WorkspaceUser[];
+  pendingAnchorText?: string | null;
+  onClearPendingAnchor?: () => void;
+  onOpenCountChange?: (count: number) => void;
 }
 
-export function CommentsPanel({ ydoc, canComment, currentUser }: CommentsPanelProps) {
+function renderMentionText(text: string) {
+  const parts = text.split(/(@[\u4e00-\u9fa5A-Za-z0-9_（）()]+)/g);
+  return parts.map((part, i) =>
+    part.startsWith('@') && part.length > 1 ? (
+      <span key={i} className="comment-mention-pill">
+        {part}
+      </span>
+    ) : (
+      <span key={i}>{part}</span>
+    ),
+  );
+}
+
+export function CommentsPanel({
+  ydoc,
+  canComment,
+  currentUser,
+  workspaceUsers = [],
+  pendingAnchorText,
+  onClearPendingAnchor,
+  onOpenCountChange,
+}: CommentsPanelProps) {
   const [comments, setComments] = useState<CommentEntry[]>([]);
+  const [filter, setFilter] = useState<'open' | 'resolved' | 'all'>('open');
   const [draft, setDraft] = useState('');
+  const [showMentionBar, setShowMentionBar] = useState(false);
+  const [replyingId, setReplyingId] = useState<string | null>(null);
+  const [replyDraft, setReplyDraft] = useState('');
+  const draftInputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    if (pendingAnchorText) {
+      draftInputRef.current?.focus();
+    }
+  }, [pendingAnchorText]);
 
   useEffect(() => {
     const commentsMap = ydoc.getMap<CommentEntry>(YDOC_ROOTS.COMMENTS);
@@ -34,12 +91,35 @@ export function CommentsPanel({ ydoc, canComment, currentUser }: CommentsPanelPr
       });
       items.sort((a, b) => b.createdAt - a.createdAt);
       setComments(items);
+      onOpenCountChange?.(items.filter((c) => c.status === 'open').length);
     };
 
     syncList();
     commentsMap.observe(syncList);
     return () => commentsMap.unobserve(syncList);
-  }, [ydoc]);
+  }, [ydoc, onOpenCountChange]);
+
+  const counts = useMemo(() => {
+    let open = 0;
+    let resolved = 0;
+    for (const c of comments) {
+      if (c.status === 'open') open++;
+      else resolved++;
+    }
+    return { open, resolved, all: comments.length };
+  }, [comments]);
+
+  const visibleComments = useMemo(() => {
+    if (filter === 'all') return comments;
+    return comments.filter((c) => c.status === filter);
+  }, [comments, filter]);
+
+  const insertMention = (name: string) => {
+    const shortName = name.replace(/（.*?）/, '').trim() || name;
+    setDraft((prev) => `${prev}${prev && !prev.endsWith(' ') ? ' ' : ''}@${shortName} `);
+    setShowMentionBar(false);
+    draftInputRef.current?.focus();
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -53,11 +133,36 @@ export function CommentsPanel({ ydoc, canComment, currentUser }: CommentsPanelPr
         authorName: currentUser.name,
         avatarColor: currentUser.avatarColor,
         body: text,
+        anchorText: pendingAnchorText?.trim() || undefined,
         status: 'open',
+        replies: [],
         createdAt: Date.now(),
       });
     }, 'local-comment');
     setDraft('');
+    setFilter('open');
+    onClearPendingAnchor?.();
+  };
+
+  const handleReplySubmit = (item: CommentEntry) => {
+    const text = replyDraft.trim();
+    if (!text || !canComment) return;
+    const reply: CommentReply = {
+      id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      authorId: currentUser.id,
+      authorName: currentUser.name,
+      avatarColor: currentUser.avatarColor,
+      body: text,
+      createdAt: Date.now(),
+    };
+    ydoc.transact(() => {
+      ydoc.getMap<CommentEntry>(YDOC_ROOTS.COMMENTS).set(item.id, {
+        ...item,
+        replies: [...(item.replies ?? []), reply],
+      });
+    }, 'local-comment');
+    setReplyDraft('');
+    setReplyingId(null);
   };
 
   const toggleStatus = (item: CommentEntry) => {
@@ -72,30 +177,99 @@ export function CommentsPanel({ ydoc, canComment, currentUser }: CommentsPanelPr
 
   return (
     <div className="drawer-section">
-      <div className="drawer-subtitle">
-        实时协同评论区（评论者角色可正常发表与回复评论，服务端严格拦截对正文的越权修改）
+      <div className="comment-filter-tabs">
+        <button
+          type="button"
+          className={filter === 'open' ? 'active' : ''}
+          onClick={() => setFilter('open')}
+        >
+          未解决 ({counts.open})
+        </button>
+        <button
+          type="button"
+          className={filter === 'resolved' ? 'active' : ''}
+          onClick={() => setFilter('resolved')}
+        >
+          已解决 ({counts.resolved})
+        </button>
+        <button
+          type="button"
+          className={filter === 'all' ? 'active' : ''}
+          onClick={() => setFilter('all')}
+        >
+          全部 ({counts.all})
+        </button>
       </div>
 
       {canComment ? (
         <form className="comment-form" onSubmit={handleSubmit}>
+          {pendingAnchorText && (
+            <div className="comment-anchor-quote">
+              <Bookmark size={12} />
+              <span title={pendingAnchorText}>引用定位：「{pendingAnchorText}」</span>
+              {onClearPendingAnchor && (
+                <button type="button" onClick={onClearPendingAnchor} title="清除引用">
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          )}
           <textarea
+            ref={draftInputRef}
             rows={3}
-            placeholder="输入协同评论内容（实时同步给所有在线协作者）..."
+            placeholder="输入评论内容，支持 @成员 提醒（Ctrl+Enter 快速发表）..."
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                e.preventDefault();
+                handleSubmit(e);
+              }
+            }}
           />
-          <button type="submit" className="btn btn-primary" disabled={!draft.trim()}>
-            <MessageSquarePlus size={15} />
-            发表评论
-          </button>
+          {showMentionBar && workspaceUsers.length > 0 && (
+            <div className="mention-picker-bar">
+              {workspaceUsers.map((u) => (
+                <button
+                  key={u.id}
+                  type="button"
+                  className="mention-user-chip"
+                  onClick={() => insertMention(u.name)}
+                >
+                  <span className="dot" style={{ background: u.avatar_color }} />
+                  {u.name}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="comment-form-actions">
+            {workspaceUsers.length > 0 && (
+              <button
+                type="button"
+                className={`btn btn-ghost btn-sm ${showMentionBar ? 'active' : ''}`}
+                onClick={() => setShowMentionBar((v) => !v)}
+                title="快捷 @提及 协作成员"
+              >
+                <AtSign size={13} /> 提及成员
+              </button>
+            )}
+            <button type="submit" className="btn btn-primary btn-sm" disabled={!draft.trim()}>
+              <MessageSquarePlus size={14} />
+              发表评论
+            </button>
+          </div>
         </form>
       ) : (
-        <div className="info-banner">当前为只读成员角色，无法发表评论。</div>
+        <div className="info-banner">当前为只读成员角色，无法发表或回复评论。</div>
       )}
 
       <div className="comment-list">
-        {comments.length === 0 && <div className="empty-hint">暂无协同评论</div>}
-        {comments.map((item) => (
+        {visibleComments.length === 0 && (
+          <div className="empty-hint">
+            {filter === 'open' ? '当前没有未解决的评论' : '暂无协同评论'}
+          </div>
+        )}
+        {visibleComments.map((item) => (
           <div
             key={item.id}
             className={`comment-card ${item.status === 'resolved' ? 'resolved' : ''}`}
@@ -106,25 +280,93 @@ export function CommentsPanel({ ydoc, canComment, currentUser }: CommentsPanelPr
                 {item.authorName}
               </span>
               <span className="muted-text">
-                {new Date(item.createdAt).toLocaleTimeString('zh-CN')}
+                {new Date(item.createdAt).toLocaleTimeString('zh-CN', {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })}
               </span>
             </div>
-            <p className="comment-body">{item.body}</p>
+
+            {item.anchorText && (
+              <div className="comment-card-anchor">
+                <Bookmark size={11} />
+                <span>{item.anchorText}</span>
+              </div>
+            )}
+
+            <p className="comment-body">{renderMentionText(item.body)}</p>
+
+            {/* 线程回复列表 */}
+            {item.replies && item.replies.length > 0 && (
+              <div className="comment-replies">
+                {item.replies.map((rep) => (
+                  <div key={rep.id} className="comment-reply-item">
+                    <div className="comment-reply-head">
+                      <span className="comment-author">
+                        <span className="dot" style={{ background: rep.avatarColor }} />
+                        {rep.authorName}
+                      </span>
+                      <span className="muted-text">
+                        {new Date(rep.createdAt).toLocaleTimeString('zh-CN', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </div>
+                    <div className="comment-reply-body">{renderMentionText(rep.body)}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {canComment && replyingId === item.id && (
+              <div className="comment-reply-box">
+                <input
+                  type="text"
+                  autoFocus
+                  placeholder="输入回复内容并回车..."
+                  value={replyDraft}
+                  onChange={(e) => setReplyDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleReplySubmit(item);
+                    if (e.key === 'Escape') setReplyingId(null);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={!replyDraft.trim()}
+                  onClick={() => handleReplySubmit(item)}
+                >
+                  <Send size={12} />
+                </button>
+              </div>
+            )}
+
             {canComment && (
-              <button
-                className="btn-link"
-                onClick={() => toggleStatus(item)}
-              >
-                {item.status === 'open' ? (
-                  <>
-                    <CheckCircle2 size={13} /> 标记为已解决
-                  </>
-                ) : (
-                  <>
-                    <RotateCw size={13} /> 重新打开
-                  </>
-                )}
-              </button>
+              <div className="comment-card-footer">
+                <button
+                  type="button"
+                  className="btn-link"
+                  onClick={() => {
+                    setReplyingId((prev) => (prev === item.id ? null : item.id));
+                    setReplyDraft('');
+                  }}
+                >
+                  <CornerDownRight size={12} /> 回复
+                </button>
+                <button type="button" className="btn-link" onClick={() => toggleStatus(item)}>
+                  {item.status === 'open' ? (
+                    <>
+                      <CheckCircle2 size={12} /> 解决
+                    </>
+                  ) : (
+                    <>
+                      <RotateCw size={12} /> 重开
+                    </>
+                  )}
+                </button>
+              </div>
             )}
           </div>
         ))}

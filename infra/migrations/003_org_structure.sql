@@ -1,0 +1,52 @@
+-- Migration 003: Enterprise Organization Architecture Tree (Department -> Team -> Folder -> Documents)
+
+CREATE TABLE IF NOT EXISTS org_nodes (
+    id           UUID PRIMARY KEY,
+    workspace_id UUID NOT NULL,
+    parent_id    UUID NULL REFERENCES org_nodes(id) ON DELETE CASCADE,
+    name         VARCHAR(120) NOT NULL,
+    node_type    VARCHAR(24) NOT NULL DEFAULT 'department'
+                 CHECK (node_type IN ('department', 'team', 'folder')),
+    sort_order   INT NOT NULL DEFAULT 0,
+    created_by   UUID NOT NULL REFERENCES users(id),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_org_nodes_workspace_parent
+    ON org_nodes (workspace_id, parent_id, sort_order, created_at);
+
+-- Bind documents.parent_folder_id safely to org_nodes (deleting a node never deletes documents)
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'fk_documents_parent_folder'
+    ) THEN
+        ALTER TABLE documents
+            ADD CONSTRAINT fk_documents_parent_folder
+            FOREIGN KEY (parent_folder_id) REFERENCES org_nodes(id) ON DELETE SET NULL;
+    END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_documents_parent_folder
+    ON documents (workspace_id, parent_folder_id, updated_at DESC)
+    WHERE deleted_at IS NULL;
+
+-- Seed default enterprise organization hierarchy (idempotent)
+INSERT INTO org_nodes (id, workspace_id, parent_id, name, node_type, sort_order, created_by) VALUES
+    -- 信息部
+    ('a0000000-0000-4000-8000-000000000100', '00000000-0000-4000-8000-000000000001', NULL, '信息部', 'department', 10, '11111111-1111-4111-8111-111111111111'),
+    ('a0000000-0000-4000-8000-000000000101', '00000000-0000-4000-8000-000000000001', 'a0000000-0000-4000-8000-000000000100', '软件组', 'team', 10, '11111111-1111-4111-8111-111111111111'),
+    ('a0000000-0000-4000-8000-000000000111', '00000000-0000-4000-8000-000000000001', 'a0000000-0000-4000-8000-000000000101', '需求与架构', 'folder', 10, '11111111-1111-4111-8111-111111111111'),
+    ('a0000000-0000-4000-8000-000000000112', '00000000-0000-4000-8000-000000000001', 'a0000000-0000-4000-8000-000000000101', '研发与交付', 'folder', 20, '11111111-1111-4111-8111-111111111111'),
+    ('a0000000-0000-4000-8000-000000000102', '00000000-0000-4000-8000-000000000001', 'a0000000-0000-4000-8000-000000000100', '运维与安全组', 'team', 20, '11111111-1111-4111-8111-111111111111'),
+    ('a0000000-0000-4000-8000-000000000103', '00000000-0000-4000-8000-000000000001', 'a0000000-0000-4000-8000-000000000100', '数据与 BI 组', 'team', 30, '11111111-1111-4111-8111-111111111111'),
+    -- 产品研发中心
+    ('a0000000-0000-4000-8000-000000000200', '00000000-0000-4000-8000-000000000001', NULL, '产品研发中心', 'department', 20, '11111111-1111-4111-8111-111111111111'),
+    ('a0000000-0000-4000-8000-000000000201', '00000000-0000-4000-8000-000000000001', 'a0000000-0000-4000-8000-000000000200', '产品设计组', 'team', 10, '11111111-1111-4111-8111-111111111111'),
+    ('a0000000-0000-4000-8000-000000000202', '00000000-0000-4000-8000-000000000001', 'a0000000-0000-4000-8000-000000000200', '测试质量组', 'team', 20, '11111111-1111-4111-8111-111111111111'),
+    -- 综合管理部
+    ('a0000000-0000-4000-8000-000000000300', '00000000-0000-4000-8000-000000000001', NULL, '综合管理部', 'department', 30, '11111111-1111-4111-8111-111111111111'),
+    ('a0000000-0000-4000-8000-000000000301', '00000000-0000-4000-8000-000000000001', 'a0000000-0000-4000-8000-000000000300', '财务与预算组', 'team', 10, '11111111-1111-4111-8111-111111111111'),
+    ('a0000000-0000-4000-8000-000000000302', '00000000-0000-4000-8000-000000000001', 'a0000000-0000-4000-8000-000000000300', '人事行政组', 'team', 20, '11111111-1111-4111-8111-111111111111')
+ON CONFLICT (id) DO NOTHING;

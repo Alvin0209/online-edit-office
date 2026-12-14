@@ -1,4 +1,4 @@
-import type { DocRole, DocType } from '@online-office/shared-schema';
+import type { DocRole, DocType, OrgNodeDto, OrgNodeType } from '@online-office/shared-schema';
 
 export interface WorkspaceUser {
   id: string;
@@ -15,6 +15,8 @@ export interface DocListItem {
   latestVersionNo: number;
   isStarred: boolean;
   baseAssetId: string | null;
+  parentFolderId: string | null;
+  orgPath: string[];
   updatedAt: string;
   createdAt: string;
   deletedAt: string | null;
@@ -31,6 +33,8 @@ export interface OpenDocResponse {
     latestVersionNo: number;
     isStarred: boolean;
     baseAssetId: string | null;
+    parentFolderId: string | null;
+    orgPath: string[];
     updatedAt: string;
   };
   role: DocRole;
@@ -118,15 +122,56 @@ export const api = {
   listUsers: () =>
     fetch(`${API_BASE}/api/users`).then((r) => r.json() as Promise<{ users: WorkspaceUser[] }>),
 
+  listOrgNodes: (userId: string) =>
+    request<{ nodes: OrgNodeDto[]; allDocCount: number; unassignedDocCount: number }>(
+      '/api/org-nodes',
+      userId,
+    ),
+
+  createOrgNode: (
+    userId: string,
+    body: { name: string; parentId?: string | null; nodeType?: OrgNodeType },
+  ) =>
+    request<{ node: OrgNodeDto }>('/api/org-nodes', userId, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateOrgNode: (
+    userId: string,
+    nodeId: string,
+    patch: { name?: string; parentId?: string | null; nodeType?: OrgNodeType; sortOrder?: number },
+  ) =>
+    request<{ ok: boolean; node: OrgNodeDto }>(`/api/org-nodes/${nodeId}`, userId, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteOrgNode: (userId: string, nodeId: string) =>
+    request<{ ok: boolean; movedDocCount: number; fallbackParentId: string | null }>(
+      `/api/org-nodes/${nodeId}`,
+      userId,
+      { method: 'DELETE' },
+    ),
+
   listDocs: (
     userId: string,
-    opts?: { scope?: 'active' | 'trash'; docType?: DocType | 'all'; q?: string; starred?: boolean },
+    opts?: {
+      scope?: 'active' | 'trash';
+      docType?: DocType | 'all';
+      q?: string;
+      starred?: boolean;
+      orgNodeId?: string | null;
+      includeSubtree?: boolean;
+    },
   ) => {
     const params = new URLSearchParams();
     if (opts?.scope) params.set('scope', opts.scope);
     if (opts?.docType && opts.docType !== 'all') params.set('docType', opts.docType);
     if (opts?.q?.trim()) params.set('q', opts.q.trim());
     if (opts?.starred) params.set('starred', 'true');
+    if (opts?.orgNodeId) params.set('orgNodeId', opts.orgNodeId);
+    if (opts?.includeSubtree === false) params.set('includeSubtree', 'false');
     const qs = params.toString();
     return request<{ user: WorkspaceUser; documents: DocListItem[] }>(
       `/api/docs${qs ? `?${qs}` : ''}`,
@@ -143,6 +188,7 @@ export const api = {
       fileName?: string;
       fileBase64?: string;
       templateId?: string;
+      parentFolderId?: string | null;
     },
   ) =>
     request<{
@@ -151,6 +197,7 @@ export const api = {
       title: string;
       docEpoch: number;
       versionNo: number;
+      parentFolderId: string | null;
       importSummary?: string;
     }>('/api/docs', userId, { method: 'POST', body: JSON.stringify(body) }),
 
@@ -161,6 +208,7 @@ export const api = {
       fileBase64: string;
       title?: string;
       docType?: DocType;
+      parentFolderId?: string | null;
     },
   ) =>
     request<{
@@ -169,17 +217,36 @@ export const api = {
       title: string;
       docEpoch: number;
       versionNo: number;
+      parentFolderId: string | null;
       importSummary?: string;
     }>('/api/docs/import', userId, { method: 'POST', body: JSON.stringify(body) }),
 
   openDoc: (userId: string, docId: string) =>
     request<OpenDocResponse>(`/api/docs/${docId}/open`, userId),
 
-  updateDoc: (userId: string, docId: string, patch: { title?: string; isStarred?: boolean }) =>
-    request<{ ok: boolean; title: string; isStarred: boolean }>(`/api/docs/${docId}`, userId, {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    }),
+  updateDoc: (
+    userId: string,
+    docId: string,
+    patch: { title?: string; isStarred?: boolean; parentFolderId?: string | null },
+  ) =>
+    request<{ ok: boolean; title: string; isStarred: boolean; parentFolderId: string | null }>(
+      `/api/docs/${docId}`,
+      userId,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    ),
+
+  batchMoveDocs: (userId: string, docIds: string[], parentFolderId: string | null) =>
+    request<{ ok: boolean; movedCount: number; parentFolderId: string | null }>(
+      '/api/docs/batch-move',
+      userId,
+      {
+        method: 'POST',
+        body: JSON.stringify({ docIds, parentFolderId }),
+      },
+    ),
 
   deleteDoc: (userId: string, docId: string) =>
     request<{ ok: boolean }>(`/api/docs/${docId}`, userId, { method: 'DELETE' }),
@@ -227,6 +294,16 @@ export const api = {
   ) =>
     request<{ ok: boolean; newEpoch: number; versionNo: number; importSummary: string }>(
       `/api/docs/${docId}/replace-doc`,
+      userId,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+
+  uploadImageAsset: (
+    userId: string,
+    body: { fileName: string; mimeType: string; dataBase64: string },
+  ) =>
+    request<{ assetId: string; url: string; byteSize: number; mimeType: string }>(
+      '/api/assets/upload',
       userId,
       { method: 'POST', body: JSON.stringify(body) },
     ),

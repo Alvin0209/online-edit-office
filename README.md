@@ -8,6 +8,7 @@
 
 [简体中文](./README.md) · [English](./README.en.md)
 
+[![Release](https://img.shields.io/badge/Release-v0.2.0-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-纯宽松开源协议矩阵与致谢)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -21,6 +22,7 @@
   <a href="#-系统架构">系统架构</a> •
   <a href="#-多人并发压测数据">并发压测</a> •
   <a href="#-快速开始">快速开始</a> •
+  <a href="./CHANGELOG.md">更新日志</a> •
   <a href="#-纯宽松开源协议矩阵与致谢">协议与致谢</a>
 </p>
 
@@ -72,9 +74,25 @@
 </table>
 
 ### 3. PDF 连续多页虚拟化阅读器 & 多人协同批注
-支持百页 PDF 视口虚拟化流畅滚动、左侧缩略图（含批注角标）与原生书签目录、原生文本层划选复制、`Ctrl+F` 跨页全文检索、实时高亮/墨迹/中文便利贴批注，以及 **「无批注原件 / 含批注固化版」双模式导出**。
+支持百页 PDF 视口虚拟化流畅滚动、左侧缩略图（含批注角标）与原生书签目录、原生文本层划选复制与浮动批注条、`Ctrl+F` 跨页全文检索与页内精准高亮、实时高亮/墨迹/中文便利贴批注，以及 **「无批注原件 / 含批注固化版」双模式导出**。
 
 <img src="./docs/screenshots/pdf-reader.png" alt="PDF 连续多页阅读与协同批注" width="100%" />
+
+### 4. 企业组织架构目录、`Ctrl+K` 全局指挥台 & 沉浸深色模式（`v0.2.0` 新增）
+支持按 `部门 → 小组 → 目录` 多级组织架构归档与子树筛选、桌面级右键菜单、全局 `Ctrl+K` Spotlight 命令检索、侧边栏可折叠拖拽调宽、URL 深度分享链接、锚点线程评论（`@成员` 提醒）以及全工作台亮/暗双主题。
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="./docs/screenshots/org-command-palette.png" alt="企业组织架构树与 Ctrl+K 全局命令面板" width="100%" />
+      <p align="center"><sub>多级组织架构树 + Ctrl+K 全局命令面板（搜文档 / 搜部门 / 快捷操作）</sub></p>
+    </td>
+    <td width="50%">
+      <img src="./docs/screenshots/dark-mode-workspace.png" alt="全工作台沉浸式深色主题" width="100%" />
+      <p align="center"><sub>全工作台沉浸式深色模式（侧栏 / 工具栏 / 缩略图 / 画布统一适配）</sub></p>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -83,27 +101,28 @@
 ### 四大高保真协同引擎
 
 - **📝 Word 协同文档（TipTap OSS + 自研 OOXML `.docx` 解析/导出）**
-  - 真实 **A4 纸张模式** / 流式模式切换、75%–150% 缩放、左侧 **自动文档大纲**（点击平滑滚动）与节流字数统计。
+  - 真实 **A4 纸张模式** / 流式模式切换、75%–150% 缩放、左侧 **自动文档大纲**（点击平滑滚动）、节流字数统计与干净的 **A4 `@media print` 打印/另存 PDF**。
+  - **商用编辑微交互**：选中划词自动浮现 **BubbleMenu 浮动工具条**（含一键带原文引用的锚点评论）、输入 **`/` 呼出斜杠命令菜单**（11 类内容块键盘直插）、**`Ctrl+V` 剪贴板截图直传 S3**、以及光标进入表格自动弹出的 **表格上下文微工具栏**（增删行列、合并/拆分单元格）。
   - 原生 `.docx` 解析保留样式继承（`styles.xml`）、字体/字号/文字色/荧光高亮、下划线/上下标、段落对齐/首行缩进/行距、超链接、分页符、合并单元格（`gridSpan`/`vMerge`）与底纹表格、内嵌高清图片（自动落盘 S3）。
   - 结合 CSS `content-visibility: auto`，十万字超长文档边接收多人写入边打字仍保持 0 次长任务卡顿。
 - **📊 Excel 协同表格（Univer OSS + 独立公式 Web Worker + 10 套 MIT 模板）**
-  - 公式计算完全卸载至 **独立 Web Worker**，结合 `requestAnimationFrame` 增量帧同步，五万单元格 + 万级动态公式流畅操作。
-  - `.xlsx` 高保真导入与导出，保留单元格填充色、字体、对齐、边框、数字/货币格式、列宽、行高与冻结窗格。
+  - 公式计算完全卸载至 **独立 Web Worker**，结合 **`Y.YMapEvent` 真 $O(\Delta)$ 增量同步** 与 `requestAnimationFrame` 批处理重放，五万单元格 + 万级动态公式流畅操作。
+  - 支持 **实时协作者单元格光标胶囊**（点击协作者胶囊平滑跳转至其当前编辑单元格）与 `.xlsx` 高保真导入/导出（保留填充色、字体、对齐、边框、数字/货币格式、列宽、行高与冻结窗格）。
   - **10 套精选开源中文模板**：项目进度甘特图、年度部门预算看板、团队 OKR/KPI 考核、销售漏斗 CRM、仓储安全库存预警、研发 Bug 追踪、员工考勤薪资表、商业项目报价单、产线 OEE 日报、团队周排班表。
-- **📽️ PPT 协同演示（自研 Yjs 矢量幻灯片引擎 + 1:1 `.pptx` 解析/导出）**
+- **📽️ PPT 协同演示（元素级 CRDT 矢量引擎 + 1:1 `.pptx` 解析/导出）**
+  - **元素级零冲突 CRDT**：逐元素叠加层合并，两名协作者同时编辑**同一页的不同元素**零互相覆盖。
   - 完整还原宽屏 `.pptx` 母版/主题色、渐变背景、矢量图形（六边形/箭头/圆角卡片/流程连线）、内嵌柱状图 SVG、图片裁剪（`srcRect`）、逐边边框表格、页内超链接跳转与演讲者备注。
-  - 支持缩略图排序、拖拽微调、**F5 全屏演示放映** 与标准 `.pptx` 导出。
+  - 支持 **智能磁吸对齐参考线**（6px 吸附画布中心/边距/兄弟元素，按 `Alt` 临时关闭）、左侧缩略图拖拽重排、直传 S3 **在线插图**、**置于顶层/置于底层** 图层调节、**F5 全屏演示放映** 与标准 `.pptx` 导出。
 - **📄 PDF 协同阅读与批注（PDF.js + `pdf-lib` 矢量固化导出）**
   - **连续多页视口虚拟化滚动**（`IntersectionObserver` 按需挂载，百页 PDF 仅常驻 2 个画布）与单页模式切换。
-  - 懒加载缩略图（带批注数角标）、原生 PDF 书签目录、原生 `TextLayer` 文本划选复制、`Ctrl+F` 跨页搜索、适应宽度、`Ctrl+滚轮` 缩放、90° 旋转。
+  - 懒加载缩略图（带批注数角标）、原生 PDF 书签目录、原生 `TextLayer` **划词浮动批注条**（一键三色多行高亮 / 锚点评论 / 复制）、`Ctrl+F` 跨页搜索与 **页内精确关键词高亮**、适应宽度、`Ctrl+滚轮` 缩放、90° 旋转。
   - 多人实时高亮、手绘墨迹（Ramer-Douglas-Peucker 路径抽稀）与中文便利贴，支持 **无批注原件 PDF / 含批注固化版 PDF** 双模式导出。
 
-### 企业级多人协同与数据可靠性
+### 商用级工作台与企业组织协同
 
-- **统一 `Y.Doc` 契约与单人隔离撤销**：所有引擎共用单根 `Y.Doc`（`prosemirror` / `workbook` / `slides` / `pdfLayers` / `comments`），基于 `Y.UndoManager` 保证多人同时编辑时彼此撤销互不干扰。
-- **服务端二进制级 RBAC 防越权**：内置 `所有者 / 编辑者 / 评论者 / 仅查看` 四级角色；Hocuspocus 在 `beforeHandleMessage` 中解析 Yjs 更新包，严禁评论者修改正文命名空间。
-- **L1 微批 WAL + L2 Zstd 压缩快照 + Epoch 安全回滚**：高频更新微批落盘并自动 Zstd 压实；版本回滚前自动创建保护点并晋升文档纪元号（`doc_epoch`），广播通知全体在线端平滑切换，彻底杜绝离线旧缓存回写覆盖。
-- **离线续写与保存态感知**：按 `user.id` 隔离的 `y-indexeddb` 本地持久化、顶部实时保存状态（已自动保存 / 同步中 / 离线已存本地）、`Ctrl+S` 主动打点、批量多格式拖拽上传与回收站管理。
+- **🏢 企业级组织架构树**：支持无限级 `部门 → 小组 → 目录` 管理、子树递归筛选、新建/上传时自动归属当前目录，以及单篇/批量文档一键归档移动。
+- **⌨️ 桌面级效率与质感**：全局 **`Ctrl+K` Spotlight 命令指挥台**、组织节点与文档卡片 **右键上下文菜单**、**URL 深度分享链接（`?doc=<id>`）**、可拖拽调宽/一键折叠侧栏（`Ctrl+\`）、非阻塞玻璃态浮层 Toast、**亮色/深色双主题**，以及支持 **引用定位 + 嵌套回复 + `@成员` 提醒** 的协同评论面板。
+- **🔒 统一 `Y.Doc` 契约、RBAC 防越权与 Epoch 安全回滚**：所有引擎共用单根 `Y.Doc` 与单人隔离 `Y.UndoManager`；Hocuspocus 在 `beforeHandleMessage` 实施二进制字段级 RBAC 拦截；L1 微批 WAL + L2 Zstd 压缩快照 + `doc_epoch` 纪元号防污染回滚；按 `user.id` 隔离的 `y-indexeddb` 离线续写与实时保存态感知。
 
 ---
 
@@ -112,11 +131,11 @@
 ```mermaid
 flowchart LR
   subgraph Client["前端协同工作台 (React 19 + Vite 6 · Port 4120)"]
-    UI["统一工作台 / 快捷键 / 保存状态 / 权限管理"]
-    W["Word (TipTap + A4 + 大纲)"]
-    X["Excel (Univer + 公式 Web Worker)"]
-    P["PPT (自研 Yjs 矢量引擎 + F5 放映)"]
-    F["PDF (PDF.js 虚拟滚动 + TextLayer)"]
+    UI["组织架构树 / Ctrl+K 命令台 / 右键菜单 / 暗黑主题 / 锚点评论"]
+    W["Word (TipTap + BubbleMenu + /斜杠 + A4)"]
+    X["Excel (Univer + 公式 Worker + O(Δ)同步)"]
+    P["PPT (元素级 CRDT + 磁吸对齐 + F5 放映)"]
+    F["PDF (PDF.js 虚拟滚动 + 划词批注 + 页内高亮)"]
     IDB["y-indexeddb (按用户隔离离线缓存)"]
     UI --> W & X & P & F
     W & X & P & F <--> IDB
@@ -130,12 +149,12 @@ flowchart LR
   end
 
   subgraph API["业务控制面 (Fastify 5 · Port 4000)"]
-    REST["文档 CRUD / ACL / 批量高保真导入 / 模板库"]
+    REST["组织架构 / 文档 CRUD / ACL / 图片直传 / 批量导入 / 模板库"]
     SNAP["快照预览 & Epoch 纪元安全回滚"]
   end
 
   subgraph Infra["纯宽松协议基础设施层"]
-    PG[("PostgreSQL 16\n文档 / ACL / WAL / Zstd 快照")]
+    PG[("PostgreSQL 16\n组织树 / 文档 / ACL / WAL / Zstd 快照")]
     VK[("Valkey 8\n多节点 Pub/Sub 广播")]
     S3[("SeaweedFS S3\n原件 / 媒体图片 / 大快照")]
   end

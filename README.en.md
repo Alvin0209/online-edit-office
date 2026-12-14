@@ -8,6 +8,7 @@
 
 [简体中文](./README.md) · [English](./README.en.md)
 
+[![Release](https://img.shields.io/badge/Release-v0.2.0-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-permissive-license-matrix--acknowledgments)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -21,6 +22,7 @@
   <a href="#-architecture">Architecture</a> •
   <a href="#-stress-benchmarks">Benchmarks</a> •
   <a href="#-quick-start">Quick Start</a> •
+  <a href="./CHANGELOG.md">Changelog</a> •
   <a href="#-permissive-license-matrix--acknowledgments">Licenses & Credits</a>
 </p>
 
@@ -72,9 +74,25 @@ Off-main-thread formula calculation handles 50,000+ cells and cross-sheet `SUMIF
 </table>
 
 ### 3. Virtualized Multi-Page PDF Reader & Collaborative Annotations
-Smooth virtualized continuous scroll (`IntersectionObserver` mounts only active viewport canvases), lazy thumbnail strip with annotation count badges, native PDF outline bookmarks, selectable `TextLayer` copy, `Ctrl+F` cross-page search, real-time highlights/ink/sticky notes, and **Clean vs. Baked-Annotation dual PDF export**.
+Smooth virtualized continuous scroll (`IntersectionObserver` mounts only active viewport canvases), lazy thumbnail strip with annotation count badges, native PDF outline bookmarks, selectable `TextLayer` with floating annotation bar, `Ctrl+F` cross-page search with exact in-page keyword highlights, real-time highlights/ink/sticky notes, and **Clean vs. Baked-Annotation dual PDF export**.
 
 <img src="./docs/screenshots/pdf-reader.png" alt="Virtualized PDF Reader with Collaborative Annotations" width="100%" />
+
+### 4. Enterprise Org Tree, `Ctrl+K` Command Palette & Dark Mode (`v0.2.0`)
+Multi-level `Department → Team → Folder` hierarchy with recursive subtree filtering, desktop right-click context menus, global `Ctrl+K` Spotlight search, collapsible/resizable sidebar, URL deep-link sharing, anchored threaded comments (`@mentions`), and cohesive light/dark themes.
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="./docs/screenshots/org-command-palette.png" alt="Organization Tree and Ctrl+K Command Palette" width="100%" />
+      <p align="center"><sub>Multi-level organization tree + global Ctrl+K Spotlight command palette</sub></p>
+    </td>
+    <td width="50%">
+      <img src="./docs/screenshots/dark-mode-workspace.png" alt="Cohesive Dark Mode Workspace" width="100%" />
+      <p align="center"><sub>Cohesive dark mode across sidebar, toolbars, thumbnail rail, and viewport</sub></p>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -83,26 +101,27 @@ Smooth virtualized continuous scroll (`IntersectionObserver` mounts only active 
 ### Four High-Fidelity Collaborative Engines
 
 - **📝 Word Collaborative Editor (TipTap OSS + Custom OOXML `.docx` Importer/Exporter)**
-  - True **A4 paper** & flow mode toggle, 75%–150% zoom, collapsible **Document Outline**, and throttled live word counter.
+  - True **A4 paper** & flow mode toggle, 75%–150% zoom, collapsible **Document Outline**, throttled live word counter, and clean **A4 `@media print`** output.
+  - **Commercial Writing UX**: Floating selection **BubbleMenu** (rich styling + anchored comment trigger), **`/` Slash Command** block palette (11 block types with full keyboard navigation), **`Ctrl+V` clipboard screenshot paste & drag-drop S3 upload**, and a **contextual table mini-bar** (insert/delete rows & cols, merge/split cells).
   - Pure-MIT/ISC `.docx` importer preserving style inheritance (`styles.xml`), fonts, sizes, colors, highlights, underline/sub/superscript, paragraph alignment/indentation/line-height, hyperlinks, page breaks, merged/shaded tables, and S3-backed embedded images.
   - CSS `content-visibility: auto` keeps typing at 0 LongTasks (>50ms) even in 100,000-character documents.
 - **📊 Excel Collaborative Spreadsheet (Univer OSS + Dedicated Formula Web Worker + 10 MIT Templates)**
-  - Dedicated **Formula Web Worker** + `requestAnimationFrame` delta syncing for lag-free scrolling and editing on 50,000+ cells.
-  - High-fidelity `.xlsx` import & export preserving fills, fonts, alignment, borders, number/currency formats, column widths, row heights, and frozen panes.
+  - Dedicated **Formula Web Worker** + **true $O(\Delta)$ `Y.YMapEvent` incremental syncing** + `requestAnimationFrame` delta batching for lag-free scrolling and editing on 50,000+ cells.
+  - Live **collaborator cell-selection presence chips** (click to jump directly to a peer's cell) and high-fidelity `.xlsx` import/export preserving fills, fonts, alignment, borders, number/currency formats, column widths, row heights, and frozen panes.
   - **10 Built-In MIT Enterprise Templates**: Project Gantt & Milestones, Annual Budget Dashboard, Team OKR/KPI Scorecard, Sales Pipeline CRM, Inventory Safety Stock Alerts, QA Bug Tracker, HR Attendance & Payroll, Business Quote & Margin Model, Manufacturing OEE Report, and Weekly Shift Schedule.
-- **📽️ PPT Collaborative Presentations (Custom Yjs Vector Engine + 1:1 `.pptx` Import/Export)**
+- **📽️ PPT Collaborative Presentations (Element-Level CRDT Vector Engine + 1:1 `.pptx` Import/Export)**
+  - **Element-level zero-conflict CRDT**: Concurrent offline/online edits to different elements on the **exact same slide** merge cleanly without LWW overwrite.
   - Restores widescreen `.pptx` master/theme colors, gradient backgrounds, vector geometry (hexagons, chevrons, cards, connectors), embedded SVG bar charts, `srcRect` image crops, per-side table borders, internal slide links, and speaker notes.
-  - Thumbnail strip navigation, **F5 fullscreen presentation mode**, and standard `.pptx` export.
+  - **Smart magnetic alignment snap guides** (6px laser guides to canvas center/margins & sibling edges, hold `Alt` to bypass), drag-to-reorder thumbnails, S3 image insertion, **Bring to Front / Send to Back** Z-order layers, **F5 fullscreen presentation mode**, and standard `.pptx` export.
 - **📄 PDF Collaborative Reader & Annotator (PDF.js + `pdf-lib` Vector Baking)**
-  - **Virtualized continuous multi-page scroll** + single-page toggle, lazy thumbnails (with per-page annotation badges), native PDF bookmarks, selectable `TextLayer`, cross-page `Ctrl+F` search, Fit-Width, `Ctrl+Wheel` zoom, and 90° rotation.
+  - **Virtualized continuous multi-page scroll** + single-page toggle, lazy thumbnails (with per-page annotation badges), native PDF bookmarks, selectable `TextLayer` with **floating text-selection annotation bar** (1-click color highlights, anchored comment, copy), cross-page `Ctrl+F` search with **in-page exact keyword highlight**, Fit-Width, `Ctrl+Wheel` zoom, and 90° rotation.
   - Collaborative highlights, RDP-simplified freehand ink, sticky notes, and dual PDF export (**Clean original PDF** / **Flattened PDF with annotations**).
 
-### Enterprise Collaboration & Reliability
+### Commercial Workspace & Enterprise Collaboration
 
-- **Unified `Y.Doc` Contract & Per-User Undo**: Shared `Y.Doc` namespaces (`prosemirror`, `workbook`, `slides`, `pdfLayers`, `comments`) with isolated per-user `Y.UndoManager`.
-- **Server-Side Namespace RBAC**: Enforces `owner / editor / commenter / viewer` roles inside Hocuspocus `beforeHandleMessage` so commenters can never mutate document body namespaces.
-- **L1 Micro-Batched WAL + L2 Zstd Snapshots + Epoch-Safe Rollback**: High-frequency writes batch into PostgreSQL WAL and auto-compact with Zstd; rollbacks create a safety snapshot and bump `doc_epoch`, seamlessly reloading online clients and preventing stale offline edits from overwriting restored history.
-- **Offline Continuity & Save Awareness**: User-scoped `y-indexeddb` caching, live header save indicator (`Saved / Saving / Offline Cached`), `Ctrl+S` checkpointing, drag-and-drop multi-format batch upload, and trash management.
+- **🏢 Multi-Level Organization Tree**: Unlimited `Department → Team → Folder` hierarchy, recursive subtree filtering, folder-scoped creation/upload, and single/batch document filing.
+- **⌨️ Desktop-Grade Productivity**: Global **`Ctrl+K` Spotlight Command Palette**, desktop **Right-Click Context Menus**, **URL Deep Linking & Share Link (`?doc=<id>`)**, collapsible (`Ctrl+\`) & drag-resizable sidebar, floating glassmorphism toasts, **Light / Dark theme**, and **anchored threaded comments** with `@member` mentions and live open-count badges.
+- **🔒 Unified `Y.Doc` Contract, RBAC Guard & Epoch-Safe Rollback**: Shared `Y.Doc` namespaces with per-user `Y.UndoManager`; server-side Yjs binary namespace RBAC inside Hocuspocus `beforeHandleMessage`; L1 micro-batched WAL + L2 Zstd compaction + `doc_epoch` safe rollback; user-scoped `y-indexeddb` offline persistence and live save indicators.
 
 ---
 
@@ -111,11 +130,11 @@ Smooth virtualized continuous scroll (`IntersectionObserver` mounts only active 
 ```mermaid
 flowchart LR
   subgraph Client["Collaborative Web Workspace (React 19 + Vite 6 · Port 4120)"]
-    UI["Unified Toolbar / Shortcuts / Save Status / ACL"]
-    W["Word (TipTap + A4 + Outline)"]
-    X["Excel (Univer + Formula Worker)"]
-    P["PPT (Custom Yjs Vector Engine + F5)"]
-    F["PDF (PDF.js Virtualized + TextLayer)"]
+    UI["Org Tree / Ctrl+K Palette / Context Menu / Dark Mode / Threaded Comments"]
+    W["Word (TipTap + BubbleMenu + /Slash + A4)"]
+    X["Excel (Univer + Formula Worker + O(Δ) Sync)"]
+    P["PPT (Element CRDT + Snap Guides + F5)"]
+    F["PDF (PDF.js Virtualized + Selection Bar + Search Hit)"]
     IDB["y-indexeddb (User-Scoped Offline Cache)"]
     UI --> W & X & P & F
     W & X & P & F <--> IDB
@@ -129,12 +148,12 @@ flowchart LR
   end
 
   subgraph API["Control Plane API (Fastify 5 · Port 4000)"]
-    REST["CRUD / ACL / High-Fidelity Importers / Templates"]
+    REST["Org Tree / CRUD / ACL / Asset Upload / Importers / Templates"]
     SNAP["Snapshot Preview & Epoch-Safe Rollback"]
   end
 
   subgraph Infra["Permissive-Licensed Storage"]
-    PG[("PostgreSQL 16\nDocs / ACL / WAL / Zstd Snapshots")]
+    PG[("PostgreSQL 16\nOrg Tree / Docs / ACL / WAL / Zstd Snapshots")]
     VK[("Valkey 8\nMulti-Node Pub/Sub Fan-Out")]
     S3[("SeaweedFS S3\nSource Assets / Media / Large Snapshots")]
   end

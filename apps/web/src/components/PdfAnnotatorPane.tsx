@@ -266,6 +266,7 @@ interface PdfPageViewProps {
   userColor: string;
   annotations: PdfAnnotationData[];
   searchHighlightActive: boolean;
+  searchQuery: string;
   onUpsertAnnotation: (ann: PdfAnnotationData) => void;
   onDeleteAnnotation: (id: string) => void;
   registerPageEl: (pageNumber: number, el: HTMLDivElement | null) => void;
@@ -285,6 +286,7 @@ const PdfPageView = memo(function PdfPageView({
   userColor,
   annotations,
   searchHighlightActive,
+  searchQuery,
   onUpsertAnnotation,
   onDeleteAnnotation,
   registerPageEl,
@@ -299,6 +301,13 @@ const PdfPageView = memo(function PdfPageView({
   const [inWindow, setInWindow] = useState(pageNumber <= 2);
   const [dims, setDims] = useState(defaultDims);
   const [pendingNote, setPendingNote] = useState<{ x: number; y: number; text: string } | null>(null);
+  const [textSelMenu, setTextSelMenu] = useState<{
+    x: number;
+    y: number;
+    text: string;
+    rects: Array<{ x: number; y: number; w: number; h: number }>;
+  } | null>(null);
+  const [textLayerVersion, setTextLayerVersion] = useState(0);
 
   const drawStateRef = useRef<{
     active: boolean;
@@ -379,6 +388,7 @@ const PdfPageView = memo(function PdfPageView({
             });
             textLayerInstance = tl;
             await tl.render();
+            if (!cancelled) setTextLayerVersion((v) => v + 1);
           }
         } catch {
           // Graceful fallback if text layer cancelled during fast zoom
@@ -392,6 +402,79 @@ const PdfPageView = memo(function PdfPageView({
       textLayerInstance?.cancel?.();
     };
   }, [inWindow, pdfProxy, pageNumber, scale, rotation]);
+
+  // Highlight exact matching spans inside the PDF TextLayer when Ctrl+F search is active
+  useEffect(() => {
+    const container = textLayerRef.current;
+    if (!container) return;
+    const q = searchQuery.trim().toLowerCase();
+    const spans = container.querySelectorAll('span');
+    spans.forEach((span) => {
+      if (q && (span.textContent ?? '').toLowerCase().includes(q)) {
+        span.classList.add('pdf-text-search-hit');
+      } else {
+        span.classList.remove('pdf-text-search-hit');
+      }
+    });
+  }, [searchQuery, textLayerVersion]);
+
+  const handleTextLayerMouseUp = () => {
+    if (tool !== 'select') return;
+    const sel = window.getSelection();
+    const frame = frameRef.current;
+    if (!sel || sel.isCollapsed || !frame || sel.rangeCount === 0) {
+      setTextSelMenu(null);
+      return;
+    }
+    const text = sel.toString().trim();
+    if (!text) {
+      setTextSelMenu(null);
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (!frame.contains(range.commonAncestorContainer)) {
+      setTextSelMenu(null);
+      return;
+    }
+    const frameRect = frame.getBoundingClientRect();
+    const rawRects = Array.from(range.getClientRects()).filter(
+      (r) => r.width > 2 && r.height > 2,
+    );
+    if (rawRects.length === 0) {
+      setTextSelMenu(null);
+      return;
+    }
+    const normRects = rawRects.map((r) => ({
+      x: Math.max(0, Math.min(1, Number(((r.left - frameRect.left) / frameRect.width).toFixed(5)))),
+      y: Math.max(0, Math.min(1, Number(((r.top - frameRect.top) / frameRect.height).toFixed(5)))),
+      w: Math.max(0.005, Math.min(1, Number((r.width / frameRect.width).toFixed(5)))),
+      h: Math.max(0.005, Math.min(1, Number((r.height / frameRect.height).toFixed(5)))),
+    }));
+    const first = rawRects[0];
+    setTextSelMenu({
+      x: Math.max(120, Math.min(dims.width - 140, first.left - frameRect.left + first.width / 2)),
+      y: Math.max(8, first.top - frameRect.top - 42),
+      text,
+      rects: normRects,
+    });
+  };
+
+  const commitTextSelectionHighlight = (color: string) => {
+    if (!textSelMenu || !canAnnotate) return;
+    onUpsertAnnotation({
+      id: `ann_sel_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      pageNumber,
+      type: 'highlight',
+      rects: textSelMenu.rects,
+      textQuote: { exact: textSelMenu.text.slice(0, 120), prefix: '', suffix: '' },
+      style: { color, opacity: 0.4 },
+      authorId: userId,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    window.getSelection()?.removeAllRanges();
+    setTextSelMenu(null);
+  };
 
   const getNormalizedPoint = (e: React.PointerEvent): [number, number] => {
     const rect = overlayRef.current!.getBoundingClientRect();
@@ -534,7 +617,66 @@ const PdfPageView = memo(function PdfPageView({
           <div
             ref={textLayerRef}
             className={`pdf-text-layer ${tool === 'select' ? 'is-selectable' : ''}`}
+            onMouseUp={handleTextLayerMouseUp}
+            onMouseDown={() => {
+              if (textSelMenu) setTextSelMenu(null);
+            }}
           />
+
+          {/* 划选文字直出浮动批注条（高亮 / 锚点评论 / 复制） */}
+          {textSelMenu && (
+            <div
+              className="pdf-sel-floating-bar"
+              style={{ left: `${textSelMenu.x}px`, top: `${textSelMenu.y}px` }}
+              onMouseDown={(e) => e.preventDefault()}
+            >
+              {canAnnotate && (
+                <>
+                  {(['#FACC15', '#4ADE80', '#60A5FA'] as const).map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      className="pdf-sel-color-btn"
+                      title="一键精准高亮选中文字"
+                      onClick={() => commitTextSelectionHighlight(c)}
+                    >
+                      <span className="bubble-dot" style={{ background: c }} />
+                    </button>
+                  ))}
+                  <span className="bubble-sep" />
+                  <button
+                    type="button"
+                    className="pdf-sel-action-btn"
+                    title="引用选中文本发起协同评论"
+                    onClick={() => {
+                      window.dispatchEvent(
+                        new CustomEvent('office:anchor-comment', {
+                          detail: { text: `[PDF 第 ${pageNumber} 页] ${textSelMenu.text}` },
+                        }),
+                      );
+                      window.getSelection()?.removeAllRanges();
+                      setTextSelMenu(null);
+                    }}
+                  >
+                    评论
+                  </button>
+                  <span className="bubble-sep" />
+                </>
+              )}
+              <button
+                type="button"
+                className="pdf-sel-action-btn"
+                title="复制选中文本"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(textSelMenu.text);
+                  window.getSelection()?.removeAllRanges();
+                  setTextSelMenu(null);
+                }}
+              >
+                复制
+              </button>
+            </div>
+          )}
           <svg
             ref={overlayRef}
             className={`pdf-overlay-svg tool-${tool}`}
@@ -1485,6 +1627,7 @@ function PdfAnnotatorPaneImpl({
                 userColor={userColor}
                 annotations={annotationsByPage.get(pNum) ?? []}
                 searchHighlightActive={activeSearchPage === pNum}
+                searchQuery={searchOpen ? searchQuery : ''}
                 onUpsertAnnotation={handleUpsertAnnotation}
                 onDeleteAnnotation={handleDeleteAnnotation}
                 registerPageEl={registerPageEl}

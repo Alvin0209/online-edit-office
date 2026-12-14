@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react';
+import type { HocuspocusProvider } from '@hocuspocus/provider';
 import { createUniver, defaultTheme, LocaleType, mergeLocales } from '@univerjs/presets';
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
 import UniverPresetSheetsCoreZhCN from '@univerjs/preset-sheets-core/locales/zh-CN';
@@ -12,13 +13,37 @@ import {
 import * as Y from 'yjs';
 import { Download, LayoutTemplate, Plus, Redo2, Undo2 } from 'lucide-react';
 
+interface PeerCellCursor {
+  clientId: number;
+  name: string;
+  color: string;
+  sheetId: string;
+  row: number;
+  col: number;
+  ref: string;
+}
+
 interface UniverSheetPaneProps {
   ydoc: Y.Doc;
+  provider?: HocuspocusProvider;
   docTitle: string;
   role: DocRole;
   canEdit: boolean;
+  userName?: string;
+  userColor?: string;
   dataReady: boolean;
   onOpenTemplates?: () => void;
+}
+
+function colIndexToLetters(col: number): string {
+  let n = col + 1;
+  let out = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out || 'A';
 }
 
 const TRACKED_MUTATIONS = new Set([
@@ -44,18 +69,24 @@ function cellSignature(cell: SheetCellData | null | undefined): string {
  */
 function UniverSheetPaneImpl({
   ydoc,
+  provider,
   docTitle,
   role,
   canEdit,
+  userName,
+  userColor,
   dataReady,
   onOpenTemplates,
 }: UniverSheetPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const undoManagerRef = useRef<Y.UndoManager | null>(null);
+  const univerApiRef = useRef<any>(null);
+  const unitIdRef = useRef<string>('wb_1');
   const canEditRef = useRef(canEdit);
   const docTitleRef = useRef(docTitle);
   const [ready, setReady] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [peerCursors, setPeerCursors] = useState<PeerCellCursor[]>([]);
   // Mount Univer ONCE as soon as initial Yjs data is present (either from IndexedDB or first WS sync),
   // avoiding a costly post-mount 50,000-cell SetRangeValuesMutation replay!
   const [bootUnlocked, setBootUnlocked] = useState(
@@ -72,11 +103,45 @@ function UniverSheetPaneImpl({
     }
   }, [dataReady, ydoc, bootUnlocked]);
 
+  // Track remote collaborators' active cell positions via Hocuspocus awareness
+  useEffect(() => {
+    const awareness = provider?.awareness;
+    if (!awareness) return;
+    const syncCursors = () => {
+      const list: PeerCellCursor[] = [];
+      const selfId = awareness.clientID;
+      awareness.getStates().forEach((st: any, cid: number) => {
+        if (cid === selfId) return;
+        const sc = st?.sheetCursor;
+        const u = st?.user;
+        if (sc && typeof sc.ref === 'string') {
+          list.push({
+            clientId: cid,
+            name: u?.name ?? '协作者',
+            color: u?.color ?? '#2563EB',
+            sheetId: sc.sheetId ?? 'sheet_01',
+            row: Number(sc.row ?? 0),
+            col: Number(sc.col ?? 0),
+            ref: sc.ref,
+          });
+        }
+      });
+      setPeerCursors(list);
+    };
+    syncCursors();
+    awareness.on('change', syncCursors);
+    return () => {
+      awareness.off('change', syncCursors);
+      awareness.setLocalStateField('sheetCursor', null);
+    };
+  }, [provider]);
+
   useEffect(() => {
     if (!bootUnlocked) return;
     const container = containerRef.current;
     if (!container) return;
 
+    let disposed = false;
     const model = new UniverYjsModel(ydoc);
     const workbookRoot = ydoc.getMap(YDOC_ROOTS.WORKBOOK);
     const undoManager = new Y.UndoManager(workbookRoot, {
@@ -87,6 +152,32 @@ function UniverSheetPaneImpl({
     // Mirror of cell state currently painted in Univer ("sheetId:r:c" -> signature)
     const appliedCells = new Map<string, string>();
     let isRemoteSyncing = false;
+
+    // Cached logical rowId/colId -> visual index maps for O(Δ) remote incremental replay!
+    const sheetRowIndexCache = new Map<string, Map<string, number>>();
+    const sheetColIndexCache = new Map<string, Map<string, number>>();
+
+    const rebuildSheetAxisCache = (sid: string) => {
+      const sheets = workbookRoot.get('sheets') as Y.Map<Y.Map<unknown>> | undefined;
+      const sheet = sheets?.get(sid);
+      if (!sheet) return;
+      const rMap = new Map<string, number>();
+      const cMap = new Map<string, number>();
+      const rArr = (sheet.get('rowOrder') as Y.Array<string> | undefined)?.toArray() ?? [];
+      const cArr = (sheet.get('colOrder') as Y.Array<string> | undefined)?.toArray() ?? [];
+      for (let i = 0; i < rArr.length; i++) rMap.set(rArr[i], i);
+      for (let i = 0; i < cArr.length; i++) cMap.set(cArr[i], i);
+      sheetRowIndexCache.set(sid, rMap);
+      sheetColIndexCache.set(sid, cMap);
+    };
+
+    const rebuildAllAxisCaches = () => {
+      sheetRowIndexCache.clear();
+      sheetColIndexCache.clear();
+      const order = (workbookRoot.get('sheetOrder') as Y.Array<string> | undefined)?.toArray() ?? [];
+      for (const sid of order) rebuildSheetAxisCache(sid);
+    };
+    rebuildAllAxisCaches();
 
     // 1. Spawn dedicated Formula Engine Web Worker (keeps UI thread locked at 60FPS)
     let formulaWorker: Worker | undefined;
@@ -163,6 +254,8 @@ function UniverSheetPaneImpl({
 
     const workbook = univerAPI.createWorkbook(buildInitialWorkbookData());
     const unitId = workbook?.getId?.() ?? 'wb_1';
+    univerApiRef.current = univerAPI;
+    unitIdRef.current = unitId;
     setReady(true);
 
     // 2. Coalesced Outbound Queue: Local Univer Edits -> Y.Doc (non-blocking 32ms batch)
@@ -200,10 +293,30 @@ function UniverSheetPaneImpl({
     const cmdDisposable = univerAPI.addEvent(
       univerAPI.Event.CommandExecuted,
       (command: any) => {
+        if (disposed) return;
+        const cmdId = command?.id;
+        if (typeof cmdId !== 'string') return;
+
+        // Broadcast active cell selection to remote collaborators via awareness
+        if (cmdId === 'sheet.operation.set-selections' && provider?.awareness) {
+          const sel = command?.params?.selections?.[0]?.range;
+          if (sel && typeof sel.startRow === 'number' && typeof sel.startColumn === 'number') {
+            const ref = `${colIndexToLetters(sel.startColumn)}${sel.startRow + 1}`;
+            provider.awareness.setLocalStateField('sheetCursor', {
+              sheetId: command?.params?.subUnitId ?? 'sheet_01',
+              row: sel.startRow,
+              col: sel.startColumn,
+              ref,
+              userName,
+              userColor,
+            });
+          }
+          return;
+        }
+
         // Ultra-fast O(1) early exit for 99% of mouse/scroll/selection commands
         if (isRemoteSyncing || !canEditRef.current) return;
-        const cmdId = command?.id;
-        if (typeof cmdId !== 'string' || !TRACKED_MUTATIONS.has(cmdId)) return;
+        if (!TRACKED_MUTATIONS.has(cmdId)) return;
 
         const params = command.params;
         if (!params) return;
@@ -286,15 +399,93 @@ function UniverSheetPaneImpl({
       },
     );
 
-    // 3. Diff-Only Single-Batch Atomic Remote Replay inside requestAnimationFrame
+    // 3. True O(Δ) Incremental Remote Replay inside requestAnimationFrame
+    //    Only touches exact modified Y.Map cell keys — avoids scanning 50,000 cells on every remote edit!
     let rafId: number | null = null;
+    const pendingRemoteKeys = new Map<string, Set<string>>();
+    let needsFullStructuralSync = false;
 
     const applyRemoteDeltaToUniver = async () => {
       rafId = null;
-      const snap = model.toWorkbookSnapshot();
+      if (disposed) return;
+
+      const doFullSync = needsFullStructuralSync;
+      needsFullStructuralSync = false;
+      const batchKeys = new Map<string, string[]>();
+      pendingRemoteKeys.forEach((set, sid) => {
+        if (set.size > 0) batchKeys.set(sid, Array.from(set));
+      });
+      pendingRemoteKeys.clear();
+
       isRemoteSyncing = true;
       try {
+        if (!doFullSync && batchKeys.size > 0) {
+          // Fast O(Δ) path: resolve ONLY changed cell keys via cached axis index maps
+          const sheets = workbookRoot.get('sheets') as Y.Map<Y.Map<unknown>> | undefined;
+          for (const [sid, keys] of batchKeys.entries()) {
+            if (disposed) break;
+            const sheet = sheets?.get(sid);
+            if (!sheet) continue;
+            const cellsMap = sheet.get('cells') as Y.Map<SheetCellData> | undefined;
+            if (!cellsMap) continue;
+            if (!sheetRowIndexCache.has(sid) || !sheetColIndexCache.has(sid)) {
+              rebuildSheetAxisCache(sid);
+            }
+            const rMap = sheetRowIndexCache.get(sid)!;
+            const cMap = sheetColIndexCache.get(sid)!;
+
+            const deltaMatrix: Record<number, Record<number, any>> = {};
+            let changeCount = 0;
+
+            for (const rawKey of keys) {
+              const sep = rawKey.indexOf(':');
+              if (sep < 0) continue;
+              const rId = rawKey.slice(0, sep);
+              const cId = rawKey.slice(sep + 1);
+              let r = rMap.get(rId);
+              let c = cMap.get(cId);
+              if (r === undefined || c === undefined) {
+                rebuildSheetAxisCache(sid);
+                r = sheetRowIndexCache.get(sid)?.get(rId);
+                c = sheetColIndexCache.get(sid)?.get(cId);
+              }
+              if (r === undefined || c === undefined) continue;
+
+              const cell = cellsMap.get(rawKey);
+              const appKey = `${sid}:${r}:${c}`;
+              const sig = cellSignature(cell);
+              if (appliedCells.get(appKey) !== sig) {
+                if (!cell) {
+                  appliedCells.delete(appKey);
+                  if (!deltaMatrix[r]) deltaMatrix[r] = {};
+                  deltaMatrix[r][c] = null;
+                } else {
+                  appliedCells.set(appKey, sig);
+                  if (!deltaMatrix[r]) deltaMatrix[r] = {};
+                  deltaMatrix[r][c] = cell.f
+                    ? { f: cell.f, v: null, s: cell.s }
+                    : { v: cell.v ?? null, f: null, s: cell.s, t: cell.t };
+                }
+                changeCount++;
+              }
+            }
+
+            if (changeCount > 0 && !disposed) {
+              await univerAPI.executeCommand('sheet.mutation.set-range-values', {
+                unitId,
+                subUnitId: sid,
+                cellValue: deltaMatrix,
+              });
+            }
+          }
+          return;
+        }
+
+        // Structural fallback (row/col insert/delete or sheet list change)
+        rebuildAllAxisCaches();
+        const snap = model.toWorkbookSnapshot();
         for (const sid of snap.sheetOrder) {
+          if (disposed) break;
           const sheetView = snap.sheets[sid];
           if (!sheetView) continue;
 
@@ -302,7 +493,6 @@ function UniverSheetPaneImpl({
           let changeCount = 0;
           const nextSeenKeys = new Set<string>();
 
-          // Detect added or modified cells
           for (const rKey in sheetView.cellData) {
             const r = Number(rKey);
             const cols = sheetView.cellData[r];
@@ -324,7 +514,6 @@ function UniverSheetPaneImpl({
             }
           }
 
-          // Detect remotely deleted cells
           const prefix = `${sid}:`;
           for (const key of Array.from(appliedCells.keys())) {
             if (key.startsWith(prefix) && !nextSeenKeys.has(key)) {
@@ -338,28 +527,45 @@ function UniverSheetPaneImpl({
             }
           }
 
-          if (changeCount > 0) {
-            // ONE single atomic mutation -> 1 Canvas repaint + forwarded to Formula Web Worker!
-            // Note: Do NOT pass { onlyLocal: true }, otherwise Univer RPC skips the Formula Worker.
-            await univerAPI.executeCommand(
-              'sheet.mutation.set-range-values',
-              {
-                unitId,
-                subUnitId: sid,
-                cellValue: deltaMatrix,
-              },
-            );
+          if (changeCount > 0 && !disposed) {
+            await univerAPI.executeCommand('sheet.mutation.set-range-values', {
+              unitId,
+              subUnitId: sid,
+              cellValue: deltaMatrix,
+            });
           }
         }
       } catch (err) {
-        console.warn('[univer-bridge] remote delta replay warning:', err);
+        if (!disposed) {
+          console.warn('[univer-bridge] remote delta replay warning:', err);
+        }
       } finally {
         isRemoteSyncing = false;
       }
     };
 
-    const handleDeepChange = (_events: Y.YEvent<any>[], tx: Y.Transaction) => {
-      if (tx.origin === 'local-univer') return;
+    const handleDeepChange = (events: Y.YEvent<any>[], tx: Y.Transaction) => {
+      if (disposed || tx.origin === 'local-univer') return;
+      for (const ev of events) {
+        // Path shape for cell map edits: ['sheets', sheetId, 'cells']
+        if (
+          ev instanceof Y.YMapEvent &&
+          ev.path.length === 3 &&
+          ev.path[0] === 'sheets' &&
+          ev.path[2] === 'cells'
+        ) {
+          const sid = String(ev.path[1]);
+          let set = pendingRemoteKeys.get(sid);
+          if (!set) {
+            set = new Set<string>();
+            pendingRemoteKeys.set(sid, set);
+          }
+          ev.changes.keys.forEach((_change, key) => set!.add(key));
+        } else {
+          needsFullStructuralSync = true;
+        }
+      }
+
       if (rafId === null) {
         rafId = requestAnimationFrame(() => {
           void applyRemoteDeltaToUniver();
@@ -376,6 +582,8 @@ function UniverSheetPaneImpl({
     window.addEventListener('office:flush-pending', onGlobalFlush);
 
     return () => {
+      disposed = true;
+      univerApiRef.current = null;
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('office:flush-pending', onGlobalFlush);
       flushOutboundQueue();
@@ -383,12 +591,20 @@ function UniverSheetPaneImpl({
       workbookRoot.unobserveDeep(handleDeepChange);
       cmdDisposable?.dispose?.();
       undoManager.destroy();
+      const workerToStop = formulaWorker;
       try {
         univer.dispose();
       } catch {
         // ignore dispose cleanup noise
       }
-      formulaWorker?.terminate();
+      // Allow any in-flight RPC promise to settle before terminating the worker
+      if (workerToStop) {
+        window.setTimeout(() => {
+          try {
+            workerToStop.terminate();
+          } catch {}
+        }, 120);
+      }
       setReady(false);
     };
   }, [ydoc, bootUnlocked]);
@@ -397,11 +613,12 @@ function UniverSheetPaneImpl({
     if (!canEdit) return;
     const model = new UniverYjsModel(ydoc);
     const snap = model.toWorkbookSnapshot();
-    const sheet = snap.sheets.sheet_01;
+    const targetSheetId = snap.sheetOrder[0] ?? 'sheet_01';
+    const sheet = snap.sheets[targetSheetId];
     const existingRows = sheet ? Object.keys(sheet.cellData).map(Number) : [];
     const nextRow = existingRows.length > 0 ? Math.max(...existingRows) + 1 : 0;
     model.setRangeCells(
-      'sheet_01',
+      targetSheetId,
       [
         { row: nextRow, col: 0, cell: { v: `新增业务项 ${nextRow}` } },
         { row: nextRow, col: 1, cell: { v: 50000 } },
@@ -410,6 +627,20 @@ function UniverSheetPaneImpl({
       ],
       'system-insert',
     );
+  };
+
+  const handleJumpToPeerCell = (cursor: PeerCellCursor) => {
+    try {
+      const apiInst = univerApiRef.current;
+      if (!apiInst) return;
+      const wb = apiInst.getActiveWorkbook?.();
+      const targetSheet = wb?.getSheetBySheetId?.(cursor.sheetId) ?? wb?.getActiveSheet?.();
+      if (targetSheet?.activate) targetSheet.activate();
+      const range = targetSheet?.getRange?.(cursor.row, cursor.col, 1, 1);
+      range?.activate?.();
+    } catch {
+      // ignore selection jump error
+    }
   };
 
   const handleExportXlsx = async () => {
@@ -502,8 +733,26 @@ function UniverSheetPaneImpl({
           </button>
         )}
         <span className="muted-text">
-          {ready ? '独立计算线程 + 增量帧同步已开启（桌面级流畅模式）' : '正在初始化电子表格引擎...'}
+          {ready ? '独立公式线程 + O(Δ) 增量同步已开启' : '正在初始化电子表格引擎...'}
         </span>
+
+        {peerCursors.length > 0 && (
+          <div className="sheet-peer-cursors" title="点击跳转到协作者当前编辑的单元格">
+            {peerCursors.slice(0, 4).map((pc) => (
+              <button
+                key={pc.clientId}
+                type="button"
+                className="sheet-peer-chip"
+                style={{ borderColor: pc.color }}
+                onClick={() => handleJumpToPeerCell(pc)}
+              >
+                <span className="dot" style={{ background: pc.color }} />
+                <span>{pc.name.replace(/（.*?）/, '')}</span>
+                <strong>{pc.ref}</strong>
+              </button>
+            ))}
+          </div>
+        )}
 
         <div className="toolbar-right-group">
           {!canEdit && (

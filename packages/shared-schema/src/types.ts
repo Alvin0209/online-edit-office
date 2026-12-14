@@ -2,6 +2,20 @@ export type DocType = 'doc' | 'sheet' | 'slide' | 'pdf';
 
 export type DocRole = 'owner' | 'editor' | 'commenter' | 'viewer';
 
+export type OrgNodeType = 'department' | 'team' | 'folder';
+
+export interface OrgNodeDto {
+  id: string;
+  parentId: string | null;
+  name: string;
+  nodeType: OrgNodeType;
+  sortOrder: number;
+  directDocCount: number;
+  totalDocCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type SnapshotKind =
   | 'initial'
   | 'auto_checkpoint'

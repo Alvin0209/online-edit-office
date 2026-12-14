@@ -30,12 +30,15 @@ import {
   Heading2,
   Heading3,
   Highlighter,
+  ImagePlus,
   Italic,
   List,
   ListOrdered,
   ListTree,
   Maximize2,
+  MessageSquarePlus,
   Palette,
+  Printer,
   Quote,
   Redo2,
   Search,
@@ -469,9 +472,25 @@ function DocTipTapPaneImpl({
   const [showColorMenu, setShowColorMenu] = useState<'text' | 'bg' | null>(null);
   const [exportingDocx, setExportingDocx] = useState(false);
   const [importingDocx, setImportingDocx] = useState(false);
+  const [uploadingImg, setUploadingImg] = useState(false);
+  const [inTable, setInTable] = useState(false);
+  const [bubbleState, setBubbleState] = useState<{
+    left: number;
+    top: number;
+    text: string;
+  } | null>(null);
+  const [slashState, setSlashState] = useState<{
+    left: number;
+    top: number;
+    from: number;
+    to: number;
+    query: string;
+    activeIdx: number;
+  } | null>(null);
 
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const docxFileInputRef = useRef<HTMLInputElement | null>(null);
+  const wordImgInputRef = useRef<HTMLInputElement | null>(null);
   const matchesRef = useRef<Array<{ from: number; to: number }>>([]);
   const lastOutlineSigRef = useRef('');
   const docTitleRef = useRef(docTitle);
@@ -491,7 +510,7 @@ function DocTipTapPaneImpl({
         DocImageNode,
         PageBreakNode,
         Placeholder.configure({
-          placeholder: '开始输入内容，支持 A4 排版、图片、合并表格、字号配色、Ctrl+F 查找与多人实时协同...',
+          placeholder: '输入内容或键入「/」快速插入标题、表格、图片、任务清单，支持 Ctrl+V 直接粘贴截图...',
         }),
         Table.configure({ resizable: true }),
         TableRow,
@@ -515,7 +534,269 @@ function DocTipTapPaneImpl({
     [ydoc, provider, canEdit, userName, userColor],
   );
 
-  // Debounced outline + word counter (240ms debounce + signature check => 0 typing overhead)
+  const uploadAndInsertImage = useCallback(
+    async (file: File) => {
+      if (!editor || !canEdit) return;
+      setUploadingImg(true);
+      try {
+        const dataBase64 = await fileToBase64(file);
+        const uploaded = await api.uploadImageAsset(userId, {
+          fileName: file.name || 'pasted-screenshot.png',
+          mimeType: file.type || 'image/png',
+          dataBase64,
+        });
+        editor
+          .chain()
+          .focus()
+          .insertContent({
+            type: 'docImage',
+            attrs: { src: uploaded.url, alt: file.name || '图片', align: 'center' },
+          })
+          .run();
+      } catch (err) {
+        window.alert(`插入图片失败：${(err as Error).message}`);
+      } finally {
+        setUploadingImg(false);
+      }
+    },
+    [editor, canEdit, userId],
+  );
+
+  // Floating Bubble Menu + Slash Command detector + Table context + Ctrl+V screenshot paste
+  useEffect(() => {
+    if (!editor) return;
+
+    const updateSelectionOverlays = () => {
+      setInTable(editor.isActive('table'));
+      const { from, to, empty } = editor.state.selection;
+
+      // 1. Floating Bubble Menu on non-empty text selection
+      if (!empty && to - from > 0) {
+        const selectedText = editor.state.doc.textBetween(from, to, ' ').trim();
+        if (selectedText.length > 0) {
+          try {
+            const startCoord = editor.view.coordsAtPos(from);
+            const endCoord = editor.view.coordsAtPos(to);
+            const midX = (startCoord.left + endCoord.right) / 2;
+            const topY = Math.min(startCoord.top, endCoord.top) - 46;
+            setBubbleState({
+              left: Math.max(150, Math.min(window.innerWidth - 170, midX)),
+              top: Math.max(58, topY),
+              text: selectedText,
+            });
+          } catch {
+            setBubbleState(null);
+          }
+          setSlashState(null);
+          return;
+        }
+      }
+      setBubbleState(null);
+
+      // 2. Slash Command menu (`/` at line start or after space)
+      if (canEdit && empty) {
+        const $from = editor.state.selection.$from;
+        if ($from.parent.isTextblock) {
+          const textBefore = $from.parent.textBetween(0, $from.parentOffset, '\n', '\0');
+          const match = textBefore.match(/(?:^|\s)\/([^\s/]{0,16})$/);
+          if (match) {
+            const slashLen = match[1].length + 1;
+            const triggerFrom = from - slashLen;
+            try {
+              const coords = editor.view.coordsAtPos(from);
+              setSlashState((prev) => ({
+                left: Math.max(16, Math.min(window.innerWidth - 260, coords.left)),
+                top: Math.min(window.innerHeight - 310, coords.bottom + 6),
+                from: triggerFrom,
+                to: from,
+                query: match[1],
+                activeIdx: prev?.query === match[1] ? prev.activeIdx : 0,
+              }));
+              return;
+            } catch {}
+          }
+        }
+      }
+      setSlashState(null);
+    };
+
+    const onDomPaste = (e: ClipboardEvent) => {
+      if (!canEdit) return;
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) {
+            e.preventDefault();
+            void uploadAndInsertImage(file);
+            return;
+          }
+        }
+      }
+    };
+
+    const onDomDrop = (e: DragEvent) => {
+      if (!canEdit) return;
+      const files = e.dataTransfer?.files;
+      if (!files || files.length === 0) return;
+      const imgFile = Array.from(files).find((f) => f.type.startsWith('image/'));
+      if (imgFile) {
+        e.preventDefault();
+        void uploadAndInsertImage(imgFile);
+      }
+    };
+
+    const dom = editor.view.dom;
+    editor.on('selectionUpdate', updateSelectionOverlays);
+    editor.on('update', updateSelectionOverlays);
+    dom.addEventListener('paste', onDomPaste);
+    dom.addEventListener('drop', onDomDrop);
+
+    return () => {
+      editor.off('selectionUpdate', updateSelectionOverlays);
+      editor.off('update', updateSelectionOverlays);
+      dom.removeEventListener('paste', onDomPaste);
+      dom.removeEventListener('drop', onDomDrop);
+    };
+  }, [editor, canEdit, uploadAndInsertImage]);
+
+  const slashCommands = [
+    {
+      id: 'h1',
+      label: '一级标题 (H1)',
+      desc: '章节主标题，自动纳入左侧文档大纲',
+      keywords: 'h1 标题 一级 title',
+      run: () => editor?.chain().focus().setHeading({ level: 1 }).run(),
+    },
+    {
+      id: 'h2',
+      label: '二级标题 (H2)',
+      desc: '二级子章节标题',
+      keywords: 'h2 标题 二级',
+      run: () => editor?.chain().focus().setHeading({ level: 2 }).run(),
+    },
+    {
+      id: 'h3',
+      label: '三级标题 (H3)',
+      desc: '小节标题',
+      keywords: 'h3 标题 三级',
+      run: () => editor?.chain().focus().setHeading({ level: 3 }).run(),
+    },
+    {
+      id: 'bullet',
+      label: '无序列表',
+      desc: '项目要点清单',
+      keywords: 'list ul 列表 无序',
+      run: () => editor?.chain().focus().toggleBulletList().run(),
+    },
+    {
+      id: 'ordered',
+      label: '有序列表',
+      desc: '自动编号步骤列表',
+      keywords: 'ol 编号 有序 列表',
+      run: () => editor?.chain().focus().toggleOrderedList().run(),
+    },
+    {
+      id: 'task',
+      label: '任务清单',
+      desc: '带复选框的协同待办事项',
+      keywords: 'todo task 任务 清单 待办',
+      run: () => editor?.chain().focus().toggleTaskList().run(),
+    },
+    {
+      id: 'table',
+      label: '插入 3×3 表格',
+      desc: '支持合并单元格与底纹配色',
+      keywords: 'table 表格',
+      run: () =>
+        editor?.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(),
+    },
+    {
+      id: 'image',
+      label: '上传并插入图片',
+      desc: '支持 PNG / JPG / WebP（也可直接 Ctrl+V 粘贴截图）',
+      keywords: 'img image 图片 截图',
+      run: () => wordImgInputRef.current?.click(),
+    },
+    {
+      id: 'quote',
+      label: '引用块',
+      desc: '重点摘录或提示说明',
+      keywords: 'quote 引用',
+      run: () => editor?.chain().focus().toggleBlockquote().run(),
+    },
+    {
+      id: 'code',
+      label: '代码块',
+      desc: '多行技术代码片段',
+      keywords: 'code 代码',
+      run: () => editor?.chain().focus().toggleCodeBlock().run(),
+    },
+    {
+      id: 'pagebreak',
+      label: '插入分页符',
+      desc: '强制换页（导出 .docx 与打印生效）',
+      keywords: 'page break 分页',
+      run: () => editor?.chain().focus().insertContent({ type: 'pageBreak' }).run(),
+    },
+  ];
+
+  const filteredSlashCommands = slashState
+    ? slashCommands.filter((cmd) => {
+        const q = slashState.query.trim().toLowerCase();
+        if (!q) return true;
+        return `${cmd.label} ${cmd.desc} ${cmd.keywords}`.toLowerCase().includes(q);
+      })
+    : [];
+
+  const executeSlashCommand = useCallback(
+    (cmd: (typeof slashCommands)[number]) => {
+      if (!editor || !slashState) return;
+      editor.chain().focus().deleteRange({ from: slashState.from, to: slashState.to }).run();
+      setSlashState(null);
+      cmd.run();
+    },
+    [editor, slashState],
+  );
+
+  // Keyboard navigation when Slash Command menu is open
+  useEffect(() => {
+    if (!slashState || filteredSlashCommands.length === 0) return;
+    const onSlashKey = (e: KeyboardEvent) => {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSlashState((prev) =>
+          prev
+            ? { ...prev, activeIdx: (prev.activeIdx + 1) % filteredSlashCommands.length }
+            : null,
+        );
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSlashState((prev) =>
+          prev
+            ? {
+                ...prev,
+                activeIdx:
+                  (prev.activeIdx - 1 + filteredSlashCommands.length) %
+                  filteredSlashCommands.length,
+              }
+            : null,
+        );
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        const chosen = filteredSlashCommands[slashState.activeIdx] ?? filteredSlashCommands[0];
+        if (chosen) executeSlashCommand(chosen);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        setSlashState(null);
+      }
+    };
+    window.addEventListener('keydown', onSlashKey, { capture: true });
+    return () => window.removeEventListener('keydown', onSlashKey, { capture: true });
+  }, [slashState, filteredSlashCommands, executeSlashCommand]);
+
+  // Debounced outline + word counter (450ms throttle + signature check => 0 typing overhead)
   useEffect(() => {
     if (!editor) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -1026,6 +1307,25 @@ function DocTipTapPaneImpl({
             >
               <TableIcon size={16} />
             </button>
+            <input
+              ref={wordImgInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void uploadAndInsertImage(f);
+                e.target.value = '';
+              }}
+            />
+            <button
+              className="tool-btn"
+              disabled={!canEdit || uploadingImg}
+              onClick={() => wordImgInputRef.current?.click()}
+              title="插入图片（也可直接 Ctrl+V 粘贴截图）"
+            >
+              <ImagePlus size={16} />
+            </button>
             <button
               className="tool-btn"
               disabled={!canEdit}
@@ -1033,6 +1333,13 @@ function DocTipTapPaneImpl({
               title="插入分页符（Ctrl+Enter）"
             >
               <SeparatorHorizontal size={15} />
+            </button>
+            <button
+              className="tool-btn"
+              onClick={() => window.print()}
+              title="A4 打印预览 / 另存为 PDF"
+            >
+              <Printer size={15} />
             </button>
             <button
               className={`tool-btn ${findOpen ? 'active' : ''}`}
@@ -1115,6 +1422,54 @@ function DocTipTapPaneImpl({
               <FileCode2 size={14} /> HTML
             </button>
           </div>
+        </div>
+      )}
+
+      {canEdit && inTable && editor && (
+        <div className="word-table-context-bar">
+          <span className="word-table-bar-label">表格快捷操作：</span>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => editor.chain().focus().addRowAfter().run()}
+          >
+            + 下方插行
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => editor.chain().focus().addColumnAfter().run()}
+          >
+            + 右侧插列
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => editor.chain().focus().mergeOrSplit().run()}
+          >
+            合并/拆分单元格
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => editor.chain().focus().deleteRow().run()}
+          >
+            删行
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => editor.chain().focus().deleteColumn().run()}
+          >
+            删列
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm danger-outline"
+            onClick={() => editor.chain().focus().deleteTable().run()}
+          >
+            删除表格
+          </button>
         </div>
       )}
 
@@ -1210,6 +1565,108 @@ function DocTipTapPaneImpl({
           </div>
         </div>
       </div>
+
+      {/* 划词悬浮气泡格式条（飞书/Notion 级体验） */}
+      {bubbleState && editor && (
+        <div
+          className="word-bubble-menu"
+          style={{ left: `${bubbleState.left}px`, top: `${bubbleState.top}px` }}
+          onMouseDown={(e) => e.preventDefault()}
+        >
+          {canEdit && (
+            <>
+              <button
+                type="button"
+                className={editor.isActive('bold') ? 'active' : ''}
+                title="加粗"
+                onClick={() => editor.chain().focus().toggleBold().run()}
+              >
+                <Bold size={13} />
+              </button>
+              <button
+                type="button"
+                className={editor.isActive('italic') ? 'active' : ''}
+                title="斜体"
+                onClick={() => editor.chain().focus().toggleItalic().run()}
+              >
+                <Italic size={13} />
+              </button>
+              <button
+                type="button"
+                className={editor.isActive('underline') ? 'active' : ''}
+                title="下划线"
+                onClick={() => editor.chain().focus().toggleMark('underline').run()}
+              >
+                <UnderlineIcon size={13} />
+              </button>
+              <button
+                type="button"
+                className={editor.isActive('strike') ? 'active' : ''}
+                title="删除线"
+                onClick={() => editor.chain().focus().toggleStrike().run()}
+              >
+                <Strikethrough size={13} />
+              </button>
+              <span className="bubble-sep" />
+              <button
+                type="button"
+                title="标红重点"
+                onClick={() => applyTextStyleAttr({ color: '#DC2626' })}
+              >
+                <span className="bubble-dot" style={{ background: '#EF4444' }} />
+              </button>
+              <button
+                type="button"
+                title="黄色荧光高亮"
+                onClick={() => applyTextStyleAttr({ backgroundColor: '#FEF08A' })}
+              >
+                <Highlighter size={13} style={{ color: '#FACC15' }} />
+              </button>
+              <span className="bubble-sep" />
+            </>
+          )}
+          <button
+            type="button"
+            className="bubble-comment-btn"
+            title="针对选中文字发起锚点协同评论"
+            onClick={() => {
+              window.dispatchEvent(
+                new CustomEvent('office:anchor-comment', {
+                  detail: { text: bubbleState.text },
+                }),
+              );
+              setBubbleState(null);
+            }}
+          >
+            <MessageSquarePlus size={13} /> 评论
+          </button>
+        </div>
+      )}
+
+      {/* 「/」斜杠快捷块级插入菜单 */}
+      {slashState && filteredSlashCommands.length > 0 && (
+        <div
+          className="word-slash-menu"
+          style={{ left: `${slashState.left}px`, top: `${slashState.top}px` }}
+          onMouseDown={(e) => e.preventDefault()}
+        >
+          <div className="word-slash-header">插入内容块（↑↓选择 · Enter 确认）</div>
+          {filteredSlashCommands.map((cmd, idx) => (
+            <button
+              key={cmd.id}
+              type="button"
+              className={`word-slash-item ${idx === slashState.activeIdx ? 'active' : ''}`}
+              onMouseEnter={() =>
+                setSlashState((prev) => (prev ? { ...prev, activeIdx: idx } : null))
+              }
+              onClick={() => executeSlashCommand(cmd)}
+            >
+              <strong>{cmd.label}</strong>
+              <span>{cmd.desc}</span>
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

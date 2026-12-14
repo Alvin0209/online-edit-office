@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to **Online Edit Office** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.2.0] - 2026-12-14
+
+### Added
+
+#### Enterprise Organization Architecture (`组织架构`)
+- Added multi-level organization directory tree (`department / team / folder`) backed by SQL migration `infra/migrations/003_org_structure.sql` (`org_nodes` table & `documents.org_node_id` foreign key).
+- Added REST endpoints `GET/POST/PATCH/DELETE /api/org-nodes`, recursive subtree document filtering on `GET /api/docs`, and bulk document filing via `POST /api/docs/batch-move`.
+- Added interactive organization sidebar panel (`OrgTreePanel`), node creation/rename/delete flows, document归档/batch filing modal (`MoveDocModal`), and folder-aware creation/upload/template modals.
+
+#### Commercial Workspace UX
+- Added URL deep linking (`?doc=<docId>` with browser History Back/Forward support) and one-click **Share Link** (`分享链接`) copy action.
+- Added global **`Ctrl+K` Spotlight Command Palette** (`CommandPaletteModal`) for instant fuzzy search across documents (with org path), organization nodes, and workspace quick actions.
+- Added viewport-clamped desktop **Right-Click Context Menus** (`ContextMenu`) on both organization tree nodes and document cards.
+- Added collapsible (`Ctrl+\`) & drag-resizable (`240px–440px`, persisted) sidebar, document sorting (`最新 / 名称 / 创建`), Shimmer loading skeletons, and non-blocking floating glassmorphism toast stack (`ToastStack`).
+- Added cohesive **Light / Dark Theme** toggle (`[data-theme="dark"]`, persisted) covering all four editor toolbars, thumbnail rails, drawers, and dialogs.
+- Upgraded `CommentsPanel` to **anchored threaded comments** with `未解决 / 已解决 / 全部` tabs, quoted text anchors (`anchorText`), nested replies, `@member` mention picker/badges, and live open-comment badge on the workspace header.
+
+#### Four-Engine Core UX & Concurrency
+- **Excel (`UniverSheetPane`)**: Added true $O(\Delta)$ remote incremental sync via `Y.YMapEvent` + cached `rowId / colId -> index` axis maps, plus live collaborator cell-selection awareness chips (`sheetCursor`) with click-to-jump navigation.
+- **PPT (`SlideDeckPane` & `SlidesYjsModel`)**: Upgraded slide sync to **element-level zero-conflict CRDT** (`elemOverlays / elemAdded / elemDeleted / elemOrder`) so concurrent edits to different elements on the same slide merge cleanly without LWW loss. Added smart magnetic alignment laser snap guides (6px threshold, `Alt` to bypass), left thumbnail drag-to-reorder, S3 image insertion (`插图`), and Z-order layer controls (`置于顶层 / 置于底层`).
+- **Word (`DocTipTapPane`)**: Added floating selection **BubbleMenu** (format + anchored `评论`), **`/` Slash Command** block menu (11 block types with full keyboard navigation), `Ctrl+V` clipboard screenshot paste & drag-drop S3 image upload, contextual table mini-bar (insert/delete rows & cols, merge/split cells), and clean A4 `@media print` styling.
+- **PDF (`PdfAnnotatorPane`)**: Added native `TextLayer` text-selection floating annotation bar (1-click yellow/green/blue CRDT multi-line highlights, anchored comment, copy) and exact in-page amber keyword highlight (`.pdf-text-search-hit`) during `Ctrl+F` search.
+- **API (`apps/api`)**: Added `POST /api/assets/upload` image upload endpoint (PNG / JPG / WebP / GIF / SVG up to 15 MB) stored in SeaweedFS S3 for Word & PPT media insertion.
+
+### Fixed
+- **Excel Formula Web Worker (`DataCloneError`)**: Normalized legacy `Y.Map` workbook `styles` (and sheet metadata maps) into plain `structuredClone`-safe JSON objects inside `UniverYjsModel.toWorkbookSnapshot()` and initialized new workbooks with plain `styles: {}`. Eliminates `[DataSyncPrimaryController]: Failed to create the remote workbook [object DOMException]` and restores full off-main-thread Web Worker formula calculation on all spreadsheets.
+- **Excel Unmount Lifecycle**: Guarded disposed command listeners and delayed formula worker termination after `univer.dispose()` to ensure 0 console errors when rapidly switching documents.
+
+## [0.1.0] - 2026-12-14
+
+### Added
+- Initial pure permissive-licensed (MIT / Apache-2.0 / BSD / ISC / PostgreSQL) collaborative office monorepo covering **Word (TipTap OSS)**, **Excel (Univer OSS + Formula Web Worker + 10 MIT Templates)**, **PPT (Custom Yjs Vector Engine)**, and **PDF (PDF.js Virtualized Reader & `pdf-lib` Dual Export)**.
+- Unified `Y.Doc` contract, server-side Yjs binary namespace RBAC guard, L1 micro-batched WAL + L2 Zstd snapshot compaction, Epoch-safe version rollback, user-scoped `y-indexeddb` offline persistence, and 4-engine multi-user stress benchmark suite.
+
+[0.2.0]: https://github.com/Alvin0209/online-edit-office/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/Alvin0209/online-edit-office/releases/tag/v0.1.0

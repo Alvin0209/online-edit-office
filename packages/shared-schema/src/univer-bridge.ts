@@ -238,9 +238,21 @@ export class UniverYjsModel {
         }
       });
 
-      const columnData = meta?.get('columnData') as Record<number, { w: number }> | undefined;
-      const rowData = meta?.get('rowData') as Record<number, { h: number }> | undefined;
-      const freeze = meta?.get('freeze') as SheetFreezeConfig | undefined;
+      const rawColData = meta?.get('columnData');
+      const columnData =
+        rawColData instanceof Y.AbstractType
+          ? (rawColData.toJSON() as Record<number, { w: number }>)
+          : (rawColData as Record<number, { w: number }> | undefined);
+      const rawRowData = meta?.get('rowData');
+      const rowData =
+        rawRowData instanceof Y.AbstractType
+          ? (rawRowData.toJSON() as Record<number, { h: number }>)
+          : (rawRowData as Record<number, { h: number }> | undefined);
+      const rawFreeze = meta?.get('freeze');
+      const freeze =
+        rawFreeze instanceof Y.AbstractType
+          ? (rawFreeze.toJSON() as SheetFreezeConfig)
+          : (rawFreeze as SheetFreezeConfig | undefined);
 
       sheets[sheetId] = {
         id: sheetId,
@@ -255,7 +267,11 @@ export class UniverYjsModel {
       };
     }
 
-    const styles = wb.get('styles') as Record<string, Record<string, unknown>> | undefined;
+    const rawStyles = wb.get('styles');
+    const styles =
+      rawStyles instanceof Y.AbstractType
+        ? (rawStyles.toJSON() as Record<string, Record<string, unknown>>)
+        : (rawStyles as Record<string, Record<string, unknown>> | undefined);
 
     return {
       id: String(wb.get('id') ?? ''),
