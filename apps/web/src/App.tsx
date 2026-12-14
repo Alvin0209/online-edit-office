@@ -30,7 +30,14 @@ import {
   Trash2,
   UploadCloud,
 } from 'lucide-react';
-import { type DocListItem, type OpenDocResponse, type WorkspaceUser, api } from './api';
+import {
+  ApiError,
+  type DocListItem,
+  type OpenDocResponse,
+  type WorkspaceUser,
+  api,
+  subscribeWorkspaceEvents,
+} from './api';
 import { type BatchCreatedDoc, BatchUploadModal } from './components/BatchUploadModal';
 import { CollaborativeWorkspace } from './components/CollaborativeWorkspace';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
@@ -38,7 +45,11 @@ import { ConfirmModal } from './components/ConfirmModal';
 import { ContextMenu, type ContextMenuItem } from './components/ContextMenu';
 import { CreateDocModal } from './components/CreateDocModal';
 import { ExcelTemplatesModal } from './components/ExcelTemplatesModal';
-import { MoveDocModal, OrgNodeCreateModal } from './components/MoveDocModal';
+import {
+  type MoveConflictState,
+  MoveDocModal,
+  OrgNodeCreateModal,
+} from './components/MoveDocModal';
 import {
   type OrgSelection,
   OrgTreePanel,
@@ -194,6 +205,8 @@ export function App() {
     title: string;
     subtitle: string;
     initialNodeId: string | null;
+    expectedParentFolders: Record<string, string | null>;
+    conflict?: MoveConflictState | null;
   } | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<
     | { mode: 'soft_delete' | 'permanent_delete'; doc: DocListItem }
@@ -315,6 +328,73 @@ export function App() {
     },
     [setGlobalBanner],
   );
+
+  // Real-time multi-tab / multi-user workspace SSE sync (org tree, doc moves, renames, deletes)
+  const refreshSidebarRef = useRef(refreshSidebarAll);
+  refreshSidebarRef.current = refreshSidebarAll;
+  const currentUserRef = useRef(currentUserId);
+  currentUserRef.current = currentUserId;
+  const selectedDocRef = useRef(selectedDocId);
+  selectedDocRef.current = selectedDocId;
+
+  useEffect(() => {
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        void refreshSidebarRef.current(currentUserRef.current);
+      }, 120);
+    };
+
+    const unsubscribe = subscribeWorkspaceEvents((ev) => {
+      const isRemote = ev.actorId !== currentUserRef.current;
+      if (ev.type === 'doc.moved') {
+        const movedIds = ev.docIds ?? (ev.docId ? [ev.docId] : []);
+        const activeId = selectedDocRef.current;
+        if (activeId && movedIds.includes(activeId)) {
+          setActiveSession((prev) => {
+            if (!prev || prev.document.id !== activeId) return prev;
+            return {
+              ...prev,
+              document: {
+                ...prev.document,
+                parentFolderId: ev.parentFolderId ?? null,
+                orgPath: ev.orgPath ?? [],
+              },
+            };
+          });
+          if (isRemote) {
+            const pathLabel =
+              ev.orgPath && ev.orgPath.length > 0 ? ev.orgPath.join(' / ') : '未归类文档';
+            const docLabel = ev.docTitles?.[0] ? `「${ev.docTitles[0]}」` : '当前文档';
+            pushToast(`${docLabel}刚刚被 ${ev.actorName} 移至「${pathLabel}」`, 'info', 4500);
+          }
+        }
+        if (isRemote) scheduleRefresh();
+      } else if (ev.type === 'org.changed') {
+        if (isRemote) {
+          scheduleRefresh();
+          if (ev.action === 'deleted' && ev.nodeName) {
+            pushToast(`组织节点「${ev.nodeName}」已被 ${ev.actorName} 删除，列表已自动同步`, 'warning', 4200);
+          }
+        }
+      } else if (
+        isRemote &&
+        (ev.type === 'doc.created' ||
+          ev.type === 'doc.updated' ||
+          ev.type === 'doc.deleted' ||
+          ev.type === 'doc.restored')
+      ) {
+        scheduleRefresh();
+      }
+    });
+
+    return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      unsubscribe();
+    };
+  }, [pushToast]);
 
   // Sync browser Back/Forward navigation with active document
   useEffect(() => {
@@ -475,33 +555,86 @@ export function App() {
     }
   };
 
-  const handleMoveDocsConfirm = async (targetNodeId: string | null) => {
+  const handleMoveDocsConfirm = async (targetNodeId: string | null, forceMove = false) => {
     if (!moveTarget) return;
     setOrgBusy(true);
     try {
+      let nextOrgPath: string[] | undefined;
       if (moveTarget.docIds.length === 1) {
-        await api.updateDoc(currentUserId, moveTarget.docIds[0], {
+        const docId = moveTarget.docIds[0];
+        const res = await api.updateDoc(currentUserId, docId, {
           parentFolderId: targetNodeId,
+          expectedParentFolderId:
+            docId in moveTarget.expectedParentFolders
+              ? moveTarget.expectedParentFolders[docId]
+              : moveTarget.initialNodeId,
+          forceMove,
         });
+        nextOrgPath = res.orgPath;
       } else {
-        await api.batchMoveDocs(currentUserId, moveTarget.docIds, targetNodeId);
+        const res = await api.batchMoveDocs(currentUserId, moveTarget.docIds, targetNodeId, {
+          expectedParentFolders: moveTarget.expectedParentFolders,
+          forceMove,
+        });
+        nextOrgPath = res.orgPath;
       }
-      const targetName = targetNodeId
-        ? getOrgNodeAncestors(orgNodes, targetNodeId)
-            .map((n) => n.name)
-            .join(' / ')
-        : '未归类文档';
-      const movedCount = moveTarget.docIds.length;
-      const movedActive = selectedDocId && moveTarget.docIds.includes(selectedDocId);
+      const targetName =
+        nextOrgPath && nextOrgPath.length > 0
+          ? nextOrgPath.join(' / ')
+          : targetNodeId
+            ? getOrgNodeAncestors(orgNodes, targetNodeId)
+                .map((n) => n.name)
+                .join(' / ')
+            : '未归类文档';
+      const movedIds = [...moveTarget.docIds];
+      const movedCount = movedIds.length;
       setMoveTarget(null);
       setBatchSelectMode(false);
       setCheckedDocIds(new Set());
-      await refreshSidebarAll(currentUserId);
-      if (movedActive && selectedDocId) {
-        await openDocument(currentUserId, selectedDocId);
+      if (selectedDocId && movedIds.includes(selectedDocId)) {
+        setActiveSession((prev) =>
+          prev && movedIds.includes(prev.document.id)
+            ? {
+                ...prev,
+                document: {
+                  ...prev.document,
+                  parentFolderId: targetNodeId,
+                  orgPath:
+                    nextOrgPath ??
+                    (targetNodeId
+                      ? getOrgNodeAncestors(orgNodes, targetNodeId).map((n) => n.name)
+                      : []),
+                },
+              }
+            : prev,
+        );
       }
+      await refreshSidebarAll(currentUserId);
       setGlobalBanner(`已将 ${movedCount} 份文档移动至「${targetName}」`);
     } catch (err) {
+      if (err instanceof ApiError && err.statusCode === 409) {
+        void refreshSidebarAll(currentUserId);
+        if (err.code === 'MOVE_CONFLICT') {
+          setMoveTarget((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  conflict: {
+                    message: err.message,
+                    attemptedTargetId: targetNodeId,
+                    currentParentFolderId: err.payload?.currentParentFolderId ?? null,
+                  },
+                }
+              : null,
+          );
+          pushToast(err.message, 'warning', 5200);
+          return;
+        }
+        if (err.code === 'ORG_NODE_DELETED') {
+          pushToast(err.message, 'warning', 5200);
+          return;
+        }
+      }
       setGlobalBanner(`移动文档失败：${(err as Error).message}`);
     } finally {
       setOrgBusy(false);
@@ -509,19 +642,66 @@ export function App() {
   };
 
   const handleDropDocToOrg = async (docId: string, targetNodeId: string | null) => {
+    const draggedDoc = docs.find((item) => item.id === docId);
+    const expectedParentFolderId =
+      draggedDoc !== undefined
+        ? (draggedDoc.parentFolderId ?? null)
+        : activeSession?.document.id === docId
+          ? activeSession.document.parentFolderId
+          : undefined;
     try {
-      await api.updateDoc(currentUserId, docId, { parentFolderId: targetNodeId });
-      const targetName = targetNodeId
-        ? getOrgNodeAncestors(orgNodes, targetNodeId)
-            .map((n) => n.name)
-            .join(' / ')
-        : '未归类文档';
-      await refreshSidebarAll(currentUserId);
+      const res = await api.updateDoc(currentUserId, docId, {
+        parentFolderId: targetNodeId,
+        ...(expectedParentFolderId !== undefined ? { expectedParentFolderId } : {}),
+      });
+      const targetName =
+        res.orgPath && res.orgPath.length > 0
+          ? res.orgPath.join(' / ')
+          : targetNodeId
+            ? getOrgNodeAncestors(orgNodes, targetNodeId)
+                .map((n) => n.name)
+                .join(' / ')
+            : '未归类文档';
       if (selectedDocId === docId) {
-        await openDocument(currentUserId, docId);
+        setActiveSession((prev) =>
+          prev && prev.document.id === docId
+            ? {
+                ...prev,
+                document: {
+                  ...prev.document,
+                  parentFolderId: targetNodeId,
+                  orgPath: res.orgPath ?? [],
+                },
+              }
+            : prev,
+        );
       }
+      await refreshSidebarAll(currentUserId);
       setGlobalBanner(`已通过拖拽将文档归档至「${targetName}」`);
     } catch (err) {
+      if (err instanceof ApiError && err.statusCode === 409) {
+        void refreshSidebarAll(currentUserId);
+        if (err.code === 'MOVE_CONFLICT') {
+          setMoveTarget({
+            docIds: [docId],
+            title: `移动「${draggedDoc?.title ?? err.payload?.docTitle ?? '文档'}」`,
+            subtitle: '检测到其他协作者刚刚变更了该文档的部门归属',
+            initialNodeId: err.payload?.currentParentFolderId ?? null,
+            expectedParentFolders: { [docId]: expectedParentFolderId ?? null },
+            conflict: {
+              message: err.message,
+              attemptedTargetId: targetNodeId,
+              currentParentFolderId: err.payload?.currentParentFolderId ?? null,
+            },
+          });
+          pushToast(err.message, 'warning', 5200);
+          return;
+        }
+        if (err.code === 'ORG_NODE_DELETED') {
+          pushToast(err.message, 'warning', 5200);
+          return;
+        }
+      }
       setGlobalBanner(`拖拽归档失败：${(err as Error).message}`);
     }
   };
@@ -953,14 +1133,21 @@ export function App() {
               type="button"
               className="batch-bar-action"
               disabled={checkedDocIds.size === 0}
-              onClick={() =>
+              onClick={() => {
+                const ids = Array.from(checkedDocIds);
+                const expectedParentFolders: Record<string, string | null> = {};
+                for (const id of ids) {
+                  const found = docs.find((item) => item.id === id);
+                  if (found) expectedParentFolders[id] = found.parentFolderId ?? null;
+                }
                 setMoveTarget({
-                  docIds: Array.from(checkedDocIds),
-                  title: `批量移动 ${checkedDocIds.size} 份文档`,
+                  docIds: ids,
+                  title: `批量移动 ${ids.length} 份文档`,
                   subtitle: '选择目标部门、小组或子目录，立即完成组织归档',
                   initialNodeId: activeOrgNodeId,
-                })
-              }
+                  expectedParentFolders,
+                });
+              }}
             >
               <FolderInput size={12} /> 移至部门
             </button>
@@ -1009,6 +1196,7 @@ export function App() {
                                 title: `移动「${d.title}」`,
                                 subtitle: '选择目标部门、小组或子目录完成组织划分',
                                 initialNodeId: d.parentFolderId ?? null,
+                                expectedParentFolders: { [d.id]: d.parentFolderId ?? null },
                               }),
                           },
                           {
@@ -1109,6 +1297,7 @@ export function App() {
                                   title: `移动「${d.title}」`,
                                   subtitle: '选择目标部门、小组或子目录完成组织划分',
                                   initialNodeId: d.parentFolderId ?? null,
+                                  expectedParentFolders: { [d.id]: d.parentFolderId ?? null },
                                 })
                               }
                             >
@@ -1265,6 +1454,7 @@ export function App() {
                 title: `移动「${doc.title}」`,
                 subtitle: '选择目标部门、小组或子目录完成组织划分',
                 initialNodeId: doc.parentFolderId,
+                expectedParentFolders: { [doc.id]: doc.parentFolderId ?? null },
               })
             }
           />
@@ -1396,7 +1586,14 @@ export function App() {
           nodes={orgNodes}
           initialNodeId={moveTarget.initialNodeId}
           busy={orgBusy}
+          conflict={moveTarget.conflict ?? null}
           onCancel={() => setMoveTarget(null)}
+          onAdoptLatest={() => {
+            setMoveTarget(null);
+            void refreshSidebarAll(currentUserId);
+            if (selectedDocId) void openDocument(currentUserId, selectedDocId, { skipHistory: true });
+            pushToast('已同步最新部门归属', 'info');
+          }}
           onConfirm={handleMoveDocsConfirm}
         />
       )}

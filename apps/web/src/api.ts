@@ -88,6 +88,75 @@ export interface SnapshotPayloadResponse {
 
 const API_BASE = '';
 
+export interface MoveConflictPayload {
+  statusCode: number;
+  code: 'MOVE_CONFLICT' | 'ORG_NODE_DELETED' | string;
+  message: string;
+  docId?: string;
+  docTitle?: string;
+  currentParentFolderId?: string | null;
+  currentOrgPath?: string[];
+  movedById?: string | null;
+  movedByName?: string;
+  updatedAt?: string;
+  conflicts?: Array<{
+    docId: string;
+    docTitle: string;
+    currentParentFolderId: string | null;
+    currentOrgPath: string[];
+    movedById: string | null;
+    movedByName: string;
+    updatedAt: string;
+  }>;
+}
+
+export class ApiError extends Error {
+  statusCode: number;
+  code?: string;
+  payload?: MoveConflictPayload;
+
+  constructor(message: string, statusCode: number, payload?: MoveConflictPayload) {
+    super(message);
+    this.name = 'ApiError';
+    this.statusCode = statusCode;
+    this.code = payload?.code;
+    this.payload = payload;
+  }
+}
+
+export interface WorkspaceStreamEvent {
+  type: 'doc.moved' | 'doc.updated' | 'doc.created' | 'doc.deleted' | 'doc.restored' | 'org.changed';
+  actorId: string;
+  actorName: string;
+  ts: number;
+  docIds?: string[];
+  docId?: string;
+  docTitles?: string[];
+  parentFolderId?: string | null;
+  orgPath?: string[];
+  nodeId?: string;
+  nodeName?: string;
+  action?: string;
+}
+
+export function subscribeWorkspaceEvents(onEvent: (ev: WorkspaceStreamEvent) => void): () => void {
+  if (typeof EventSource === 'undefined') return () => {};
+  const es = new EventSource(`${API_BASE}/api/events`);
+  const handler = (e: MessageEvent) => {
+    try {
+      const data = JSON.parse(e.data) as WorkspaceStreamEvent;
+      if (data && data.type) onEvent(data);
+    } catch {
+      // ignore malformed SSE chunk
+    }
+  };
+  es.addEventListener('workspace', handler as EventListener);
+  return () => {
+    es.removeEventListener('workspace', handler as EventListener);
+    es.close();
+  };
+}
+
 async function request<T>(
   path: string,
   userId: string,
@@ -107,13 +176,15 @@ async function request<T>(
   if (!res.ok) {
     const text = await res.text();
     let detail = text;
+    let parsedPayload: MoveConflictPayload | undefined;
     try {
-      const parsed = JSON.parse(text) as { message?: string };
+      const parsed = JSON.parse(text) as MoveConflictPayload;
+      parsedPayload = parsed;
       if (parsed?.message) detail = parsed.message;
     } catch {
       // keep raw text
     }
-    throw new Error(detail || `请求失败（状态码 ${res.status}）`);
+    throw new ApiError(detail || `请求失败（状态码 ${res.status}）`, res.status, parsedPayload);
   }
   return (await res.json()) as T;
 }
@@ -227,26 +298,49 @@ export const api = {
   updateDoc: (
     userId: string,
     docId: string,
-    patch: { title?: string; isStarred?: boolean; parentFolderId?: string | null },
+    patch: {
+      title?: string;
+      isStarred?: boolean;
+      parentFolderId?: string | null;
+      expectedParentFolderId?: string | null;
+      forceMove?: boolean;
+    },
   ) =>
-    request<{ ok: boolean; title: string; isStarred: boolean; parentFolderId: string | null }>(
-      `/api/docs/${docId}`,
-      userId,
-      {
-        method: 'PATCH',
-        body: JSON.stringify(patch),
-      },
-    ),
+    request<{
+      ok: boolean;
+      title: string;
+      isStarred: boolean;
+      parentFolderId: string | null;
+      orgPath?: string[];
+      updatedAt?: string;
+    }>(`/api/docs/${docId}`, userId, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
 
-  batchMoveDocs: (userId: string, docIds: string[], parentFolderId: string | null) =>
-    request<{ ok: boolean; movedCount: number; parentFolderId: string | null }>(
-      '/api/docs/batch-move',
-      userId,
-      {
-        method: 'POST',
-        body: JSON.stringify({ docIds, parentFolderId }),
-      },
-    ),
+  batchMoveDocs: (
+    userId: string,
+    docIds: string[],
+    parentFolderId: string | null,
+    opts?: {
+      expectedParentFolders?: Record<string, string | null>;
+      forceMove?: boolean;
+    },
+  ) =>
+    request<{
+      ok: boolean;
+      movedCount: number;
+      parentFolderId: string | null;
+      orgPath?: string[];
+    }>('/api/docs/batch-move', userId, {
+      method: 'POST',
+      body: JSON.stringify({
+        docIds,
+        parentFolderId,
+        ...(opts?.expectedParentFolders ? { expectedParentFolders: opts.expectedParentFolders } : {}),
+        ...(opts?.forceMove ? { forceMove: true } : {}),
+      }),
+    }),
 
   deleteDoc: (userId: string, docId: string) =>
     request<{ ok: boolean }>(`/api/docs/${docId}`, userId, { method: 'DELETE' }),
