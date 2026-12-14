@@ -1,0 +1,31 @@
+{
+  "name": "online-office-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pure permissive-licensed collaborative office suite (TipTap, Yjs, Univer, PDF.js)",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "predev": "npm run build --workspace=@online-office/shared-schema",
+    "dev": "concurrently --kill-others --names web,api,collab \"npm run dev:web\" \"npm run dev:api\" \"npm run dev:collab\"",
+    "dev:api": "npm run dev --workspace=@online-office/api",
+    "dev:collab": "npm run dev --workspace=@online-office/collab",
+    "dev:web": "npm run dev --workspace=@online-office/web",
+    "build": "npm run build --workspace=@online-office/shared-schema && npm run build --workspace=@online-office/collab && npm run build --workspace=@online-office/api && npm run build --workspace=@online-office/web",
+    "test": "npm run test --workspace=@online-office/shared-schema",
+    "infra:up": "docker compose -f infra/docker-compose.yml up -d",
+    "infra:down": "docker compose -f infra/docker-compose.yml down",
+    "infra:local:up": "powershell -ExecutionPolicy Bypass -File infra/scripts/start-local-infra.ps1",
+    "infra:local:down": "powershell -ExecutionPolicy Bypass -File infra/scripts/stop-local-infra.ps1",
+    "db:migrate": "node infra/scripts/migrate.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.5"
+  }
+}

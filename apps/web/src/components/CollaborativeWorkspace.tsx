@@ -1,0 +1,932 @@
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { HocuspocusProvider } from '@hocuspocus/provider';
+import {
+  STATELESS_EVENTS,
+  type StatelessControlMessage,
+  WS_CLOSE_CODES,
+} from '@online-office/shared-schema';
+import { IndexeddbPersistence } from 'y-indexeddb';
+import * as Y from 'yjs';
+import {
+  CheckCircle2,
+  CloudOff,
+  Copy,
+  History,
+  Keyboard,
+  Loader2,
+  MessageSquare,
+  Save,
+  Shield,
+  Star,
+  Trash2,
+  Wifi,
+  WifiOff,
+} from 'lucide-react';
+import {
+  type OpenDocResponse,
+  type SnapshotListItem,
+  type SnapshotPayloadResponse,
+  api,
+} from '../api';
+import {
+  DOC_TYPE_LABELS,
+  ROLE_LABELS,
+  SNAPSHOT_KIND_LABELS,
+  formatByteSize,
+  translateServerReason,
+} from '../i18n';
+import { AclModal } from './AclModal';
+import { PerfTelemetryHud } from './PerfTelemetryHud';
+import { CommentsPanel } from './CommentsPanel';
+import { ConfirmModal } from './ConfirmModal';
+import { ShortcutsModal } from './ShortcutsModal';
+import { SnapshotPreviewModal } from './SnapshotPreviewModal';
+
+const DocTipTapPane = lazy(() =>
+  import('./DocTipTapPane').then((m) => ({ default: m.DocTipTapPane })),
+);
+const UniverSheetPane = lazy(() =>
+  import('./UniverSheetPane').then((m) => ({ default: m.UniverSheetPane })),
+);
+const SlideDeckPane = lazy(() =>
+  import('./SlideDeckPane').then((m) => ({ default: m.SlideDeckPane })),
+);
+const PdfAnnotatorPane = lazy(() =>
+  import('./PdfAnnotatorPane').then((m) => ({ default: m.PdfAnnotatorPane })),
+);
+
+interface OnlinePeer {
+  clientId: number;
+  name: string;
+  color: string;
+}
+
+interface CollaborativeWorkspaceProps {
+  session: OpenDocResponse;
+  onEpochReloadRequired: (notice: string) => void;
+  onDocMetaChanged: () => void;
+  onDocDeleted: (docId: string) => void;
+  onDocDuplicated: (newDocId: string) => void;
+  onOpenExcelTemplates?: () => void;
+}
+
+function CollaborativeWorkspaceImpl({
+  session,
+  onEpochReloadRequired,
+  onDocMetaChanged,
+  onDocDeleted,
+  onDocDuplicated,
+  onOpenExcelTemplates,
+}: CollaborativeWorkspaceProps) {
+  const { document: docMeta, role, user, collabToken, collabWsUrl } = session;
+  const canEditBody = role === 'owner' || role === 'editor';
+  const canComment = role === 'owner' || role === 'editor' || role === 'commenter';
+
+  const [status, setStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
+  const [synced, setSynced] = useState(false);
+  const [saveState, setSaveState] = useState<'loading' | 'saving' | 'saved' | 'offline_saved'>('loading');
+  const [lastSavedAt, setLastSavedAt] = useState<number>(() =>
+    docMeta.updatedAt ? new Date(docMeta.updatedAt).getTime() : Date.now(),
+  );
+  const [simulatedOffline, setSimulatedOffline] = useState(false);
+  const [peers, setPeers] = useState<OnlinePeer[]>([]);
+  const [titleDraft, setTitleDraft] = useState(docMeta.title);
+  const [isStarred, setIsStarred] = useState(docMeta.isStarred);
+  const [activeDrawer, setActiveDrawer] = useState<'history' | 'comments' | null>(null);
+  const [snapshots, setSnapshots] = useState<SnapshotListItem[]>([]);
+  const [milestoneLabel, setMilestoneLabel] = useState('');
+  const [savingMilestone, setSavingMilestone] = useState(false);
+  const [previewData, setPreviewData] = useState<SnapshotPayloadResponse | null>(null);
+  const [pendingRestoreId, setPendingRestoreId] = useState<string | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  const [showAcl, setShowAcl] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const epochReloadingRef = useRef(false);
+  const lastQuickSaveAtRef = useRef(0);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const persistenceRef = useRef<IndexeddbPersistence | null>(null);
+  const statusRef = useRef<'connecting' | 'connected' | 'disconnected'>('connecting');
+  const simulatedOfflineRef = useRef(false);
+  const saveFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  statusRef.current = status;
+  simulatedOfflineRef.current = simulatedOffline;
+
+  const showToast = useCallback((msg: string, autoHideMs = 4500) => {
+    setNotice(msg);
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    if (autoHideMs > 0) {
+      noticeTimerRef.current = setTimeout(() => setNotice(null), autoHideMs);
+    }
+  }, []);
+
+  const { ydoc, provider, idbKey } = useMemo(() => {
+    const doc = new Y.Doc({ gc: true });
+    const key = `online-office:${user.id}:${docMeta.id}:epoch-${docMeta.docEpoch}`;
+    const wsUrl = `${collabWsUrl}?epoch=${docMeta.docEpoch}`;
+    const hp = new HocuspocusProvider({
+      url: wsUrl,
+      name: docMeta.id,
+      document: doc,
+      token: collabToken,
+      broadcast: true,
+    });
+    return { ydoc: doc, provider: hp, idbKey: key };
+  }, [user.id, docMeta.id, docMeta.docEpoch, collabToken, collabWsUrl]);
+
+  useEffect(() => {
+    setTitleDraft(docMeta.title);
+    setIsStarred(docMeta.isStarred);
+  }, [docMeta.title, docMeta.isStarred]);
+
+  useEffect(() => {
+    const persistence = new IndexeddbPersistence(idbKey, ydoc);
+    persistenceRef.current = persistence;
+    return () => {
+      persistenceRef.current = null;
+      void persistence.destroy();
+    };
+  }, [idbKey, ydoc]);
+
+  // Warn user if closing tab during active cloud save window
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (saveState === 'saving') {
+        window.dispatchEvent(new CustomEvent('office:flush-pending'));
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [saveState]);
+
+  useEffect(() => {
+    epochReloadingRef.current = false;
+
+    provider.awareness?.setLocalStateField('user', {
+      name: user.name,
+      color: user.avatarColor,
+    });
+
+    const handleOnline = () => {
+      if (!simulatedOfflineRef.current) {
+        setSaveState('saving');
+        provider.connect();
+      }
+    };
+    const handleOffline = () => {
+      if (saveFallbackTimerRef.current) {
+        clearTimeout(saveFallbackTimerRef.current);
+        saveFallbackTimerRef.current = null;
+      }
+      statusRef.current = 'disconnected';
+      setStatus('disconnected');
+      setSaveState('offline_saved');
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    const handleStatus = ({ status: s }: { status: string }) => {
+      if (s === 'connected' || s === 'connecting' || s === 'disconnected') {
+        if (simulatedOfflineRef.current && s !== 'disconnected') return;
+        setStatus(s);
+        statusRef.current = s;
+        if (s === 'disconnected') {
+          setSaveState('offline_saved');
+        }
+      }
+    };
+    const handleSynced = ({ state }: { state: boolean }) => {
+      setSynced(state);
+      if (state && !simulatedOfflineRef.current) {
+        setSaveState((prev) => (prev === 'loading' || prev === 'offline_saved' || prev === 'saving' ? 'saved' : prev));
+        setLastSavedAt(Date.now());
+      }
+    };
+
+    // Detect any local user edit immediately -> show "正在保存至云端..." until server WAL_SAVED ack arrives
+    const handleYDocUpdate = (_update: Uint8Array, origin: unknown) => {
+      if (
+        origin === provider ||
+        origin === persistenceRef.current ||
+        origin === 'storage-load' ||
+        origin === 'system-init'
+      ) {
+        return;
+      }
+      if (simulatedOfflineRef.current || statusRef.current === 'disconnected' || !navigator.onLine) {
+        if (saveFallbackTimerRef.current) {
+          clearTimeout(saveFallbackTimerRef.current);
+          saveFallbackTimerRef.current = null;
+        }
+        setSaveState('offline_saved');
+        setLastSavedAt(Date.now());
+        return;
+      }
+      setSaveState('saving');
+      if (saveFallbackTimerRef.current) clearTimeout(saveFallbackTimerRef.current);
+      // Fallback confirmation if update was already merged/no-op on server
+      saveFallbackTimerRef.current = setTimeout(() => {
+        if (simulatedOfflineRef.current || statusRef.current === 'disconnected') {
+          setSaveState('offline_saved');
+          return;
+        }
+        setSaveState((curr) => (curr === 'saving' ? 'saved' : curr));
+        setLastSavedAt(Date.now());
+      }, 2500);
+    };
+    ydoc.on('update', handleYDocUpdate);
+
+    let lastPeersSig = '';
+    const handleAwareness = () => {
+      const states = provider.awareness?.getStates();
+      if (!states) return;
+      const list: OnlinePeer[] = [];
+      states.forEach((st, clientId) => {
+        const u = st.user as { name?: string; color?: string } | undefined;
+        if (u?.name) {
+          list.push({ clientId, name: u.name, color: u.color ?? '#2563EB' });
+        }
+      });
+      const sig = list.map((p) => `${p.clientId}:${p.name}:${p.color}`).join('|');
+      if (sig !== lastPeersSig) {
+        lastPeersSig = sig;
+        setPeers(list);
+      }
+    };
+
+    const triggerEpochReset = (msg: string) => {
+      if (epochReloadingRef.current) return;
+      epochReloadingRef.current = true;
+      provider.disconnect();
+      indexedDB.deleteDatabase(idbKey);
+      onEpochReloadRequired(msg);
+    };
+
+    const handleStateless = ({ payload }: { payload: string }) => {
+      try {
+        const ctrl = JSON.parse(payload) as StatelessControlMessage;
+        if (ctrl.type === STATELESS_EVENTS.WAL_SAVED) {
+          if (saveFallbackTimerRef.current) {
+            clearTimeout(saveFallbackTimerRef.current);
+            saveFallbackTimerRef.current = null;
+          }
+          setSaveState('saved');
+          setLastSavedAt(ctrl.timestamp || Date.now());
+        } else if (ctrl.type === STATELESS_EVENTS.EPOCH_RESET) {
+          triggerEpochReset(
+            `文档已由 ${ctrl.restoredBy ?? '协作者'} 回滚至第 ${ctrl.versionNo ?? '新'} 版（第 ${ctrl.newEpoch ?? '新'} 纪元），已清理旧缓存并同步最新状态。`,
+          );
+        }
+      } catch {
+        // ignore non-JSON frames
+      }
+    };
+
+    const handleClose = ({ event }: { event: { code: number; reason: string } }) => {
+      if (event.code === 4410) {
+        onDocDeleted(docMeta.id);
+      } else if (event.code === WS_CLOSE_CODES.EPOCH_MISMATCH) {
+        triggerEpochReset(
+          '检测到文档已发生历史版本回滚，已拦截本地旧纪元离线缓存以避免脏数据复活，正在拉取最新状态。',
+        );
+      } else if (event.code === WS_CLOSE_CODES.ROLE_REVOKED) {
+        onEpochReloadRequired('你的文档权限已更新，正在重新校验权限并连接...');
+      } else if (event.code === WS_CLOSE_CODES.FORBIDDEN_WRITE) {
+        showToast(`写入已被服务端拦截：${translateServerReason(event.reason)}`, 6000);
+      }
+    };
+
+    const handleAuthFailed = ({ reason }: { reason: string }) => {
+      if (reason.includes('EPOCH_MISMATCH')) {
+        triggerEpochReset(
+          '检测到文档已发生历史版本回滚，已拦截本地旧纪元离线缓存以避免脏数据复活，正在拉取最新状态。',
+        );
+      } else {
+        onEpochReloadRequired(`权限校验已更新（${translateServerReason(reason)}），正在重新连接...`);
+      }
+    };
+
+    provider.on('status', handleStatus);
+    provider.on('synced', handleSynced);
+    provider.on('stateless', handleStateless);
+    provider.on('close', handleClose);
+    provider.on('authenticationFailed', handleAuthFailed);
+    provider.awareness?.on('change', handleAwareness);
+    handleAwareness();
+
+    return () => {
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+      if (saveFallbackTimerRef.current) clearTimeout(saveFallbackTimerRef.current);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      ydoc.off('update', handleYDocUpdate);
+      provider.off('status', handleStatus);
+      provider.off('synced', handleSynced);
+      provider.off('stateless', handleStateless);
+      provider.off('close', handleClose);
+      provider.off('authenticationFailed', handleAuthFailed);
+      provider.awareness?.off('change', handleAwareness);
+      provider.destroy();
+      ydoc.destroy();
+    };
+  }, [provider, ydoc, idbKey, docMeta.id, user.name, user.avatarColor, onEpochReloadRequired, onDocDeleted, showToast]);
+
+  const refreshSnapshots = useCallback(async () => {
+    try {
+      const res = await api.listSnapshots(user.id, docMeta.id);
+      setSnapshots(res.snapshots);
+    } catch (err) {
+      console.error(err);
+    }
+  }, [user.id, docMeta.id]);
+
+  useEffect(() => {
+    void refreshSnapshots();
+  }, [refreshSnapshots, docMeta.docEpoch]);
+
+  // Unified Native Desktop Office Keyboard Shortcuts (Capture phase prevents browser Ctrl+S / F1 hijacks!)
+  const handleQuickSave = useCallback(async () => {
+    // 1. Immediately flush any pending micro-batched edits from Univer/Slide panes
+    window.dispatchEvent(new CustomEvent('office:flush-pending'));
+
+    if (!canEditBody) {
+      showToast('当前为只读/评论模式，内容已实时保持同步。');
+      return;
+    }
+
+    if (simulatedOffline || status === 'disconnected') {
+      showToast('离线状态下已实时保存至浏览器本地缓存，恢复联网后将自动云端同步。');
+      return;
+    }
+
+    const now = Date.now();
+    if (now - lastQuickSaveAtRef.current < 4000) {
+      showToast('所有修改均已实时云端保存（快捷保存已防抖）。');
+      return;
+    }
+    lastQuickSaveAtRef.current = now;
+
+    setSaveState('saving');
+    // Brief 60ms yield so flushed Yjs frames reach the collab server before snapshot creation
+    await new Promise((r) => setTimeout(r, 60));
+    try {
+      const res = await api.createNamedSnapshot(
+        user.id,
+        docMeta.id,
+        `快捷保存（${new Date().toLocaleTimeString('zh-CN')}）`,
+      );
+      setSaveState('saved');
+      setLastSavedAt(Date.now());
+      showToast(`已保存（第 ${res.versionNo} 版 · ${formatByteSize(res.yjsByteSize)}）`);
+      void refreshSnapshots();
+      onDocMetaChanged();
+    } catch {
+      setSaveState('saved');
+      setLastSavedAt(Date.now());
+      showToast('实时协同已保存至增量日志。');
+    }
+  }, [canEditBody, simulatedOffline, status, user.id, docMeta.id, refreshSnapshots, onDocMetaChanged, showToast]);
+
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+
+      // F1 or Ctrl+/ -> Shortcuts Cheat Sheet Modal
+      if (e.key === 'F1' || (mod && e.key === '/')) {
+        e.preventDefault();
+        setShowShortcuts((v) => !v);
+        return;
+      }
+
+      if (e.key === 'Escape' && showShortcuts) {
+        e.preventDefault();
+        setShowShortcuts(false);
+        return;
+      }
+
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+
+      // Ctrl+S -> Native Office Save Snapshot (strictly blocks browser "Save Webpage" dialog!)
+      if (key === 's' && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleQuickSave();
+        return;
+      }
+
+      // Ctrl+Shift+H -> Toggle Version History Drawer
+      if (key === 'h' && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        setActiveDrawer((prev) => {
+          const next = prev === 'history' ? null : 'history';
+          if (next === 'history') void refreshSnapshots();
+          return next;
+        });
+        return;
+      }
+
+      // Ctrl+Shift+M -> Toggle Comments Drawer
+      if (key === 'm' && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        setActiveDrawer((prev) => (prev === 'comments' ? null : 'comments'));
+      }
+    };
+
+    window.addEventListener('keydown', onGlobalKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', onGlobalKeyDown, { capture: true });
+  }, [handleQuickSave, refreshSnapshots, showShortcuts]);
+
+  const handlePdfReplaced = useCallback(() => {
+    onEpochReloadRequired('版式文档原件已更新，正在重新加载...');
+  }, [onEpochReloadRequired]);
+
+  const toggleOfflineSimulation = () => {
+    if (simulatedOffline) {
+      simulatedOfflineRef.current = false;
+      setSimulatedOffline(false);
+      setSaveState('saving');
+      provider.connect();
+      showToast('网络已恢复，正在增量合并本地离线修改...');
+    } else {
+      simulatedOfflineRef.current = true;
+      statusRef.current = 'disconnected';
+      if (saveFallbackTimerRef.current) {
+        clearTimeout(saveFallbackTimerRef.current);
+        saveFallbackTimerRef.current = null;
+      }
+      setSimulatedOffline(true);
+      setStatus('disconnected');
+      setSaveState('offline_saved');
+      setLastSavedAt(Date.now());
+      provider.disconnect();
+      showToast('已切换为离线模拟模式：可继续编辑，改动将实时保存在浏览器本地缓存中。');
+    }
+  };
+
+  const handleRenameBlur = async () => {
+    const trimmed = titleDraft.trim();
+    if (!canEditBody || !trimmed || trimmed === docMeta.title) return;
+    await api.updateDoc(user.id, docMeta.id, { title: trimmed });
+    onDocMetaChanged();
+  };
+
+  const handleToggleStar = async () => {
+    if (!canEditBody) return;
+    const next = !isStarred;
+    setIsStarred(next);
+    await api.updateDoc(user.id, docMeta.id, { isStarred: next });
+    onDocMetaChanged();
+  };
+
+  const handleDuplicate = async () => {
+    const copy = await api.duplicateDoc(user.id, docMeta.id);
+    showToast(`已创建副本「${copy.title}」`);
+    onDocDuplicated(copy.id);
+  };
+
+  const handleConfirmDelete = async () => {
+    setDeleting(true);
+    try {
+      await api.deleteDoc(user.id, docMeta.id);
+      setShowDeleteConfirm(false);
+      onDocDeleted(docMeta.id);
+    } catch (err) {
+      showToast(`删除失败：${(err as Error).message}`);
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleSaveMilestone = async () => {
+    if (!canEditBody) return;
+    window.dispatchEvent(new CustomEvent('office:flush-pending'));
+    setSavingMilestone(true);
+    try {
+      await new Promise((r) => setTimeout(r, 50));
+      const res = await api.createNamedSnapshot(
+        user.id,
+        docMeta.id,
+        milestoneLabel || `里程碑版本 ${new Date().toLocaleTimeString('zh-CN')}`,
+      );
+      setMilestoneLabel('');
+      showToast(`已保存命名版本（第 ${res.versionNo} 版，压缩后 ${formatByteSize(res.yjsByteSize)}）`);
+      await refreshSnapshots();
+      onDocMetaChanged();
+    } finally {
+      setSavingMilestone(false);
+    }
+  };
+
+  const handlePreviewSnapshot = async (snapshotId: string) => {
+    const payload = await api.getSnapshotPayload(user.id, docMeta.id, snapshotId);
+    setPreviewData(payload);
+  };
+
+  const executeRestoreSnapshot = async (snapshotId: string) => {
+    setRestoring(true);
+    try {
+      await api.restoreSnapshot(user.id, docMeta.id, snapshotId);
+      setPreviewData(null);
+      setPendingRestoreId(null);
+    } catch (err) {
+      showToast(`回滚失败：${(err as Error).message}`);
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  return (
+    <div className="workspace-main">
+      {/* 统一顶部协同状态栏 */}
+      <header className="doc-topbar">
+        <div className="doc-title-group">
+          <span className={`badge type-${docMeta.docType}`}>
+            {DOC_TYPE_LABELS[docMeta.docType]}
+          </span>
+          <input
+            className="doc-title-input"
+            value={titleDraft}
+            disabled={!canEditBody}
+            onChange={(e) => setTitleDraft(e.target.value)}
+            onBlur={handleRenameBlur}
+            aria-label="文档标题"
+          />
+          {canEditBody && (
+            <button
+              className={`tool-btn ${isStarred ? 'star-active' : ''}`}
+              onClick={handleToggleStar}
+              title={isStarred ? '取消星标收藏' : '添加星标收藏'}
+            >
+              <Star size={16} fill={isStarred ? '#F59E0B' : 'none'} />
+            </button>
+          )}
+          <span className={`badge role-${role}`}>{ROLE_LABELS[role]}</span>
+          <span className="badge badge-epoch">第 {docMeta.docEpoch} 纪元</span>
+          <span
+            className={`save-status-pill save-${saveState}`}
+            title={
+              saveState === 'saved'
+                ? `所有修改已持久保存至云端数据库（最后保存：${new Date(lastSavedAt).toLocaleTimeString('zh-CN')}），按 Ctrl+S 可立即创建命名快照`
+                : saveState === 'saving'
+                  ? '正在将最新修改同步并落盘到云端数据库...'
+                  : saveState === 'offline_saved'
+                    ? '当前离线，修改已保存在浏览器本地缓存中，恢复联网后将自动同步至云端'
+                    : '正在连接协同服务并加载最新内容...'
+            }
+          >
+            {saveState === 'saved' && (
+              <>
+                <CheckCircle2 size={13} />
+                <span>已自动保存 {new Date(lastSavedAt).toLocaleTimeString('zh-CN')}</span>
+              </>
+            )}
+            {saveState === 'saving' && (
+              <>
+                <Loader2 size={13} className="spin-icon" />
+                <span>正在保存至云端...</span>
+              </>
+            )}
+            {saveState === 'offline_saved' && (
+              <>
+                <CloudOff size={13} />
+                <span>离线 · 已存本地 {new Date(lastSavedAt).toLocaleTimeString('zh-CN')}</span>
+              </>
+            )}
+            {saveState === 'loading' && (
+              <>
+                <Loader2 size={13} className="spin-icon" />
+                <span>正在加载同步...</span>
+              </>
+            )}
+          </span>
+        </div>
+
+        <div className="doc-actions-group">
+          <div className="peer-stack" title="当前在线协作者">
+            {peers.map((p) => (
+              <span
+                key={p.clientId}
+                className="peer-avatar"
+                style={{ backgroundColor: p.color }}
+                title={p.name}
+              >
+                {p.name.slice(0, 1)}
+              </span>
+            ))}
+            <span className="peer-count">{peers.length} 人在线</span>
+          </div>
+
+          {canEditBody && (
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => void handleQuickSave()}
+              title="立即保存版本快照（Ctrl+S）"
+            >
+              <Save size={14} /> 保存
+            </button>
+          )}
+
+          <button
+            className="btn btn-ghost btn-sm"
+            onClick={() => setShowShortcuts(true)}
+            title="查看全家桶快捷键（Ctrl+/ 或 F1）"
+          >
+            <Keyboard size={14} /> 快捷键
+          </button>
+
+          <button
+            className="btn btn-ghost btn-sm"
+            onClick={() => setShowAcl(true)}
+            title="管理协作成员权限"
+          >
+            <Shield size={14} /> 权限
+          </button>
+
+          <button
+            className="btn btn-ghost btn-sm"
+            onClick={handleDuplicate}
+            title="复制一份完整副本"
+          >
+            <Copy size={14} /> 复制
+          </button>
+
+          {canEditBody && (
+            <button
+              className="btn btn-ghost btn-sm danger-outline"
+              onClick={() => setShowDeleteConfirm(true)}
+              title="删除文档（移入回收站）"
+            >
+              <Trash2 size={14} /> 删除
+            </button>
+          )}
+
+          <button
+            className={`btn btn-sm ${simulatedOffline ? 'btn-warning' : 'btn-ghost'}`}
+            onClick={toggleOfflineSimulation}
+            title="模拟断网测试离线编辑与重连自动合并"
+          >
+            {simulatedOffline ? <WifiOff size={14} /> : <Wifi size={14} />}
+            {simulatedOffline ? '恢复联网' : '模拟断网'}
+          </button>
+
+          <button
+            className={`btn btn-sm ${activeDrawer === 'comments' ? 'btn-active' : 'btn-ghost'}`}
+            onClick={() => setActiveDrawer(activeDrawer === 'comments' ? null : 'comments')}
+            title="协同评论（Ctrl+Shift+M）"
+          >
+            <MessageSquare size={14} /> 评论
+          </button>
+
+          <button
+            className={`btn btn-sm ${activeDrawer === 'history' ? 'btn-active' : 'btn-ghost'}`}
+            onClick={() => {
+              const next = activeDrawer === 'history' ? null : 'history';
+              setActiveDrawer(next);
+              if (next === 'history') void refreshSnapshots();
+            }}
+            title="版本历史（Ctrl+Shift+H）"
+          >
+            <History size={14} /> 历史
+          </button>
+        </div>
+      </header>
+
+      {notice && (
+        <div className="toast-banner">
+          <span>{notice}</span>
+          <button className="btn-link" onClick={() => setNotice(null)}>
+            关闭
+          </button>
+        </div>
+      )}
+
+      {/* 主编辑区（四引擎按需懒加载 + React.memo 隔离） + 右侧抽屉 */}
+      <div className="editor-workspace-body">
+        <Suspense
+          fallback={
+            <div className="empty-stage">
+              <p className="muted-text">正在按需加载{DOC_TYPE_LABELS[docMeta.docType]}引擎...</p>
+            </div>
+          }
+        >
+          {docMeta.docType === 'doc' && (
+            <DocTipTapPane
+              ydoc={ydoc}
+              provider={provider}
+              docId={docMeta.id}
+              docTitle={docMeta.title}
+              role={role}
+              canEdit={canEditBody}
+              userId={user.id}
+              userName={user.name}
+              userColor={user.avatarColor}
+              onDocReplaced={(msg) => onEpochReloadRequired(msg)}
+            />
+          )}
+
+          {docMeta.docType === 'sheet' && (
+            <UniverSheetPane
+              ydoc={ydoc}
+              docTitle={docMeta.title}
+              role={role}
+              canEdit={canEditBody}
+              dataReady={synced}
+              onOpenTemplates={onOpenExcelTemplates}
+            />
+          )}
+
+          {docMeta.docType === 'slide' && (
+            <SlideDeckPane
+              ydoc={ydoc}
+              provider={provider}
+              docId={docMeta.id}
+              docTitle={docMeta.title}
+              role={role}
+              canEdit={canEditBody}
+              userId={user.id}
+              userName={user.name}
+              userColor={user.avatarColor}
+              onPptReplaced={(msg) => onEpochReloadRequired(msg)}
+            />
+          )}
+
+          {docMeta.docType === 'pdf' && (
+            <PdfAnnotatorPane
+              ydoc={ydoc}
+              docId={docMeta.id}
+              docTitle={docMeta.title}
+              baseAssetId={docMeta.baseAssetId}
+              role={role}
+              canAnnotate={canComment}
+              canReplaceBase={canEditBody}
+              userId={user.id}
+              userName={user.name}
+              userColor={user.avatarColor}
+              onPdfReplaced={handlePdfReplaced}
+            />
+          )}
+        </Suspense>
+
+        {activeDrawer && (
+          <aside className="right-drawer">
+            <div className="drawer-tabs">
+              <button
+                className={activeDrawer === 'history' ? 'active' : ''}
+                onClick={() => {
+                  setActiveDrawer('history');
+                  void refreshSnapshots();
+                }}
+              >
+                历史快照（{snapshots.length}）
+              </button>
+              <button
+                className={activeDrawer === 'comments' ? 'active' : ''}
+                onClick={() => setActiveDrawer('comments')}
+              >
+                协同评论
+              </button>
+            </div>
+
+            {activeDrawer === 'history' ? (
+              <div className="drawer-section">
+                {canEditBody && (
+                  <div className="milestone-creator">
+                    <input
+                      type="text"
+                      placeholder="输入版本名称（如 第一版评审定稿）"
+                      value={milestoneLabel}
+                      onChange={(e) => setMilestoneLabel(e.target.value)}
+                    />
+                    <button
+                      className="btn btn-primary"
+                      disabled={savingMilestone}
+                      onClick={handleSaveMilestone}
+                    >
+                      <Save size={14} />
+                      {savingMilestone ? '保存中...' : '保存里程碑'}
+                    </button>
+                  </div>
+                )}
+
+                <div className="snapshot-list">
+                  {snapshots.map((snap) => (
+                    <div key={snap.id} className="snapshot-card">
+                      <div className="snapshot-card-top">
+                        <strong>第 {snap.versionNo} 版</strong>
+                        <span className={`snap-kind kind-${snap.snapshotKind}`}>
+                          {SNAPSHOT_KIND_LABELS[snap.snapshotKind] ?? snap.snapshotKind}
+                        </span>
+                        <span className="muted-text">第 {snap.docEpoch} 纪元</span>
+                      </div>
+                      {snap.label && <div className="snapshot-label">{snap.label}</div>}
+                      {snap.plainTextExcerpt && (
+                        <div className="snapshot-excerpt">{snap.plainTextExcerpt}</div>
+                      )}
+                      <div className="snapshot-meta">
+                        <span>{snap.createdByName ?? '系统自动'}</span>
+                        <span>{formatByteSize(snap.yjsByteSize)}</span>
+                        <span>{new Date(snap.createdAt).toLocaleTimeString('zh-CN')}</span>
+                      </div>
+                      <div className="snapshot-actions">
+                        <button
+                          className="btn-link"
+                          onClick={() => handlePreviewSnapshot(snap.id)}
+                        >
+                          沙箱只读预览
+                        </button>
+                        {canEditBody && (
+                          <button
+                            className="btn-link danger"
+                            disabled={restoring}
+                            onClick={() => setPendingRestoreId(snap.id)}
+                          >
+                            安全回滚
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <CommentsPanel ydoc={ydoc} canComment={canComment} currentUser={user} />
+            )}
+          </aside>
+        )}
+      </div>
+
+      {previewData && (
+        <SnapshotPreviewModal
+          preview={previewData}
+          canRestore={canEditBody}
+          restoring={restoring}
+          onClose={() => setPreviewData(null)}
+          onRestore={(id) => {
+            setPreviewData(null);
+            setPendingRestoreId(id);
+          }}
+        />
+      )}
+
+      {showAcl && (
+        <AclModal
+          docId={docMeta.id}
+          docTitle={titleDraft}
+          currentUserId={user.id}
+          isOwner={role === 'owner'}
+          onClose={() => setShowAcl(false)}
+        />
+      )}
+
+      {showShortcuts && (
+        <ShortcutsModal
+          activeDocType={docMeta.docType}
+          onClose={() => setShowShortcuts(false)}
+        />
+      )}
+
+      {showDeleteConfirm && (
+        <ConfirmModal
+          title="移入回收站"
+          description={`确定要将「${titleDraft}」移入回收站吗？移入后在线协作者将断开连接，你随时可以在左侧「回收站」中一键恢复。`}
+          confirmLabel="确认移入回收站"
+          danger
+          busy={deleting}
+          onCancel={() => setShowDeleteConfirm(false)}
+          onConfirm={handleConfirmDelete}
+        />
+      )}
+
+      {pendingRestoreId && (
+        <ConfirmModal
+          title="确认安全回滚历史版本"
+          description="回滚前系统会自动对当前内容创建保护点备份，并晋升文档纪元号通知全体在线协作者平滑切换，确保离线旧改动不会覆盖回滚结果。"
+          confirmLabel="确认执行安全回滚"
+          danger
+          busy={restoring}
+          onCancel={() => setPendingRestoreId(null)}
+          onConfirm={() => void executeRestoreSnapshot(pendingRestoreId)}
+        />
+      )}
+
+      {typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('perf') === '1' && (
+          <PerfTelemetryHud
+            ydoc={ydoc}
+            docId={docMeta.id}
+            docTitle={titleDraft}
+            docType={docMeta.docType}
+            onlineCount={peers.length}
+          />
+        )}
+    </div>
+  );
+}
+
+export const CollaborativeWorkspace = memo(CollaborativeWorkspaceImpl);

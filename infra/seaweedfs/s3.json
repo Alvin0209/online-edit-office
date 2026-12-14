@@ -1,0 +1,14 @@
+{
+  "identities": [
+    {
+      "name": "online-office-app",
+      "credentials": [
+        {
+          "accessKey": "office_s3_access",
+          "secretKey": "office_s3_secret_dev_only"
+        }
+      ],
+      "actions": ["Admin", "Read", "List", "Tagging", "Write"]
+    }
+  ]
+}

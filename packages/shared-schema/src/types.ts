@@ -1,0 +1,351 @@
+export type DocType = 'doc' | 'sheet' | 'slide' | 'pdf';
+
+export type DocRole = 'owner' | 'editor' | 'commenter' | 'viewer';
+
+export type SnapshotKind =
+  | 'initial'
+  | 'auto_checkpoint'
+  | 'named_version'
+  | 'pre_restore_backup'
+  | 'approval_freeze';
+
+export const YDOC_ROOTS = {
+  META: 'meta',
+  COMMENTS: 'comments',
+  ASSETS: 'assets',
+  PROSEMIRROR: 'prosemirror',
+  WORKBOOK: 'workbook',
+  SLIDES: 'slides',
+  PDF_LAYERS: 'pdfLayers',
+} as const;
+
+export const WS_CLOSE_CODES = {
+  ROLE_REVOKED: 4401,
+  FORBIDDEN_WRITE: 4403,
+  EPOCH_MISMATCH: 4409,
+} as const;
+
+export const STATELESS_EVENTS = {
+  EPOCH_RESET: 'EPOCH_RESET',
+  ROLE_UPDATED: 'ROLE_UPDATED',
+  SNAPSHOT_SAVED: 'SNAPSHOT_SAVED',
+  WAL_SAVED: 'WAL_SAVED',
+} as const;
+
+export interface CollabJwtPayload {
+  sub: string;
+  name: string;
+  avatarColor: string;
+  docId: string;
+  docType: DocType;
+  role: DocRole;
+  docEpoch: number;
+  iat?: number;
+  exp?: number;
+}
+
+export interface AssetManifestItem {
+  assetId: string;
+  sha256: string;
+  mimeType: string;
+  byteSize: number;
+  refType: 'image' | 'attachment' | 'pdf_base' | 'stamp';
+  objectKey?: string;
+}
+
+export interface CommentAnchor {
+  kind: 'doc_mark' | 'sheet_range' | 'pdf_rect';
+  markId?: string;
+  sheetId?: string;
+  startRowId?: string;
+  endRowId?: string;
+  startColId?: string;
+  endColId?: string;
+  pageNumber?: number;
+  rects?: NormalizedRect[];
+}
+
+export interface NormalizedRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export type PdfAnnotationType =
+  | 'highlight'
+  | 'underline'
+  | 'strikeout'
+  | 'ink'
+  | 'freetext'
+  | 'rect'
+  | 'stamp';
+
+export interface PdfAnnotationData {
+  id: string;
+  pageNumber: number;
+  type: PdfAnnotationType;
+  rects: NormalizedRect[];
+  inkPaths?: Array<Array<[number, number]>>;
+  textQuote?: {
+    exact: string;
+    prefix: string;
+    suffix: string;
+  };
+  style: {
+    color: string;
+    opacity: number;
+    strokeWidth?: number;
+    fontSize?: number;
+  };
+  content?: string;
+  commentThreadId?: string;
+  authorId: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SheetCellData {
+  v?: string | number | boolean | null;
+  f?: string;
+  si?: string;
+  s?: string;
+  t?: number;
+}
+
+export type SlideElementType =
+  | 'title'
+  | 'text'
+  | 'card'
+  | 'shape'
+  | 'image'
+  | 'line'
+  | 'table'
+  | 'chart';
+
+export type SlideShapeKind =
+  | 'rect'
+  | 'roundRect'
+  | 'ellipse'
+  | 'triangle'
+  | 'diamond'
+  | 'hexagon'
+  | 'octagon'
+  | 'plus'
+  | 'star5'
+  | 'rightArrow'
+  | 'leftArrow'
+  | 'upArrow'
+  | 'downArrow'
+  | 'chevron'
+  | 'pentagon'
+  | 'parallelogram'
+  | 'line'
+  | 'connector'
+  | 'custom';
+
+export interface SlideTextRun {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strike?: boolean;
+  color?: string;
+  fontSize?: number;
+  fontFamily?: string;
+  letterSpacing?: number;
+  href?: string;
+  slideJumpIndex?: number;
+}
+
+export interface SlideParagraph {
+  runs: SlideTextRun[];
+  align?: 'left' | 'center' | 'right' | 'justify';
+  bullet?: string;
+  level?: number;
+  spaceBefore?: number;
+  spaceAfter?: number;
+  lineHeight?: number;
+  lineHeightPx?: number;
+  marginLeft?: number;
+  indent?: number;
+}
+
+export interface SlideTableBorderSide {
+  color?: string;
+  width?: number;
+  dash?: 'solid' | 'dashed' | 'dotted';
+  none?: boolean;
+}
+
+export interface SlideTableCell {
+  text: string;
+  paragraphs?: SlideParagraph[];
+  bgColor?: string;
+  borderColor?: string;
+  borderTop?: SlideTableBorderSide;
+  borderRight?: SlideTableBorderSide;
+  borderBottom?: SlideTableBorderSide;
+  borderLeft?: SlideTableBorderSide;
+  padding?: [number, number, number, number];
+  colSpan?: number;
+  rowSpan?: number;
+  valign?: 'top' | 'middle' | 'bottom';
+  hidden?: boolean;
+}
+
+export interface SlideTableData {
+  colWidths: number[];
+  rowHeights: number[];
+  rows: SlideTableCell[][];
+}
+
+export interface SlideChartSeries {
+  name: string;
+  color?: string;
+  values: number[];
+  pointColors?: Array<string | undefined>;
+}
+
+export interface SlideChartData {
+  chartType: 'bar' | 'col' | 'line' | 'pie' | 'doughnut' | 'area';
+  title?: string;
+  categories: string[];
+  series: SlideChartSeries[];
+  /** When true, horizontal bar categories are rendered top-to-bottom in index order; false = PowerPoint minMax (idx 0 at bottom) */
+  catReverseOrder?: boolean;
+  gapWidth?: number;
+  showDataLabels?: boolean;
+  dataLabelFormat?: string;
+  dataLabelColor?: string;
+  dataLabelFontSize?: number;
+  dataLabelBold?: boolean;
+  axisColor?: string;
+  gridColor?: string;
+  catLabelColor?: string;
+  catLabelFontSize?: number;
+  valLabelColor?: string;
+  valLabelFontSize?: number;
+  valMin?: number;
+  valMax?: number;
+  showLegend?: boolean;
+  showCatGridlines?: boolean;
+  showValGridlines?: boolean;
+  bgColor?: string;
+  plotBgColor?: string;
+  borderColor?: string;
+}
+
+export interface SlideImageCrop {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+export interface SlideElementData {
+  id: string;
+  type: SlideElementType;
+  /** Position & size in logical slide canvas coordinates (default 960x540 for 16:9) */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  content: string;
+  bgColor?: string;
+  bgGradient?: string;
+  textColor?: string;
+  fontSize?: number;
+  fontFamily?: string;
+  bold?: boolean;
+  italic?: boolean;
+  align?: 'left' | 'center' | 'right' | 'justify';
+  valign?: 'top' | 'middle' | 'bottom';
+  /** Top, Right, Bottom, Left padding in logical px */
+  padding?: [number, number, number, number];
+  /** PowerPoint bodyPr wrap="none" — keep single-line without wrapping */
+  noWrap?: boolean;
+  /** Rich multi-paragraph / multi-run text formatting */
+  paragraphs?: SlideParagraph[];
+  /** Shape & vector styling */
+  shapeKind?: SlideShapeKind;
+  borderColor?: string;
+  borderWidth?: number;
+  borderDash?: 'solid' | 'dashed' | 'dotted';
+  borderRadius?: number;
+  shadow?: string;
+  rotation?: number;
+  flipH?: boolean;
+  flipV?: boolean;
+  opacity?: number;
+  /** Custom OOXML geometry SVG path */
+  customSvgPath?: string;
+  customSvgViewBox?: [number, number];
+  /** Line / connector arrowheads */
+  lineStartArrow?: boolean;
+  lineEndArrow?: boolean;
+  /** Embedded image asset reference & optional OOXML srcRect crop ratios (0..1) */
+  imageAssetId?: string;
+  imageUrl?: string;
+  imageFit?: 'fill' | 'contain' | 'cover';
+  imageCrop?: SlideImageCrop;
+  /** Shape-level click hyperlink or internal slide jump */
+  href?: string;
+  slideJumpIndex?: number;
+  /** Native PowerPoint table */
+  table?: SlideTableData;
+  /** Native PowerPoint DrawingML chart */
+  chart?: SlideChartData;
+  /** Marks decorative shapes inherited from slideMaster / slideLayout */
+  fromMaster?: boolean;
+}
+
+export interface SlidePageData {
+  id: string;
+  title: string;
+  background: string;
+  backgroundGradient?: string;
+  backgroundImageUrl?: string;
+  slideWidth?: number;
+  slideHeight?: number;
+  notes?: string;
+  elements: SlideElementData[];
+}
+
+export interface UnifiedDocEnvelope {
+  envelopeVersion: '1.0.0';
+  docId: string;
+  docType: DocType;
+  schemaVersion: '1.0';
+  docEpoch: number;
+  versionNo: number;
+  createdAt: string;
+  crdtState: {
+    engine: 'yjs';
+    encoding: 'yjs-v2-zstd' | 'yjs-v2';
+    stateVectorB64: string;
+    storageMode: 'inline' | 'object_ref';
+    inlineBase64?: string;
+    objectKey?: string;
+    byteSize: number;
+    sha256: string;
+  };
+  canonicalView?: {
+    format: string;
+    storageMode: 'inline' | 'object_ref';
+    objectKey?: string;
+    plainTextExcerpt: string;
+  };
+  assetManifest: AssetManifestItem[];
+}
+
+export interface StatelessControlMessage {
+  type: (typeof STATELESS_EVENTS)[keyof typeof STATELESS_EVENTS];
+  docId: string;
+  newEpoch?: number;
+  versionNo?: number;
+  restoredBy?: string;
+  role?: DocRole;
+  seq?: number;
+  timestamp: number;
+}

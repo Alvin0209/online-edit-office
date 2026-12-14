@@ -1,0 +1,1210 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { HocuspocusProvider } from '@hocuspocus/provider';
+import {
+  type DocRole,
+  type SlideElementData,
+  type SlidePageData,
+  SlidesYjsModel,
+  YDOC_ROOTS,
+} from '@online-office/shared-schema';
+import * as Y from 'yjs';
+import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
+  Bold,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  Maximize2,
+  Minus,
+  Palette,
+  Play,
+  Plus,
+  Redo2,
+  Square,
+  Trash2,
+  Type,
+  Undo2,
+  Upload,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { api } from '../api';
+import { fileToBase64, stripExtension } from '../fileUploadUtils';
+import { type ResizeHandleDir, SlideSurface } from './SlideSurface';
+
+interface SlideDeckPaneProps {
+  ydoc: Y.Doc;
+  provider: HocuspocusProvider;
+  docId: string;
+  docTitle: string;
+  role: DocRole;
+  canEdit: boolean;
+  userId: string;
+  userName: string;
+  userColor: string;
+  onPptReplaced?: (msg: string) => void;
+}
+
+const BG_PRESETS = [
+  { label: '经典白', value: '#FFFFFF' },
+  { label: '深海蓝', value: '#0F172A' },
+  { label: '晨雾灰', value: '#F8FAFC' },
+  { label: '浅天蓝', value: '#EFF6FF' },
+  { label: '薄荷绿', value: '#ECFDF5' },
+  { label: '暖米黄', value: '#FFFBEB' },
+];
+
+const THUMB_PREVIEW_WIDTH = 158;
+
+function isTypingInInput(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable;
+}
+
+interface SlideThumbProps {
+  page: SlidePageData;
+  index: number;
+  active: boolean;
+  canEdit: boolean;
+  canDelete: boolean;
+  peers?: Array<{ name: string; color: string }>;
+  onSelect: (slideId: string) => void;
+  onDuplicate: (slideId: string) => void;
+  onDelete: (slideId: string) => void;
+}
+
+const SlideThumbItem = memo(function SlideThumbItem({
+  page,
+  index,
+  active,
+  canEdit,
+  canDelete,
+  peers,
+  onSelect,
+  onDuplicate,
+  onDelete,
+}: SlideThumbProps) {
+  const slideW = page.slideWidth ?? 960;
+  const thumbScale = THUMB_PREVIEW_WIDTH / slideW;
+  return (
+    <div
+      className={`slide-thumb-card ${active ? 'active' : ''}`}
+      onClick={() => onSelect(page.id)}
+    >
+      <div className="slide-thumb-header">
+        <span className="slide-thumb-num">{index + 1}</span>
+        {canEdit && (
+          <div className="slide-thumb-actions" onClick={(e) => e.stopPropagation()}>
+            <button
+              className="icon-btn-dark"
+              title="复制当前页（Ctrl+D）"
+              onClick={() => onDuplicate(page.id)}
+            >
+              <Copy size={12} />
+            </button>
+            {canDelete && (
+              <button
+                className="icon-btn-dark danger"
+                title="删除当前页"
+                onClick={() => onDelete(page.id)}
+              >
+                <Trash2 size={12} />
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+      <div className="slide-thumb-live-frame">
+        <SlideSurface page={page} scale={thumbScale} interactive={false} />
+      </div>
+      {peers && peers.length > 0 && (
+        <div className="slide-thumb-peers">
+          {peers.map((p, i) => (
+            <span
+              key={i}
+              className="mini-peer-dot"
+              style={{ backgroundColor: p.color }}
+              title={`${p.name} 正在查看此页`}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
+function SlideDeckPaneImpl({
+  ydoc,
+  provider,
+  docId,
+  docTitle,
+  role,
+  canEdit,
+  userId,
+  userName,
+  userColor,
+  onPptReplaced,
+}: SlideDeckPaneProps) {
+  const model = useMemo(() => new SlidesYjsModel(ydoc), [ydoc]);
+  const [slides, setSlides] = useState<SlidePageData[]>([]);
+  const [activeSlideId, setActiveSlideId] = useState<string | null>(null);
+  const [selectedElId, setSelectedElId] = useState<string | null>(null);
+  const [editingElId, setEditingElId] = useState<string | null>(null);
+  const [presenting, setPresenting] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [importingPpt, setImportingPpt] = useState(false);
+  const [zoomMode, setZoomMode] = useState<'fit' | number>('fit');
+  const [stageBoxSize, setStageBoxSize] = useState({ width: 960, height: 600 });
+  const [presentViewport, setPresentViewport] = useState(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+  }));
+  const [peerSlides, setPeerSlides] = useState<
+    Record<string, Array<{ name: string; color: string }>>
+  >({});
+  // Local text draft cache for 0ms keystroke latency before 40ms Yjs coalesced commit
+  const [textDrafts, setTextDrafts] = useState<Record<string, string>>({});
+
+  const undoManagerRef = useRef<Y.UndoManager | null>(null);
+  const stageScrollRef = useRef<HTMLDivElement | null>(null);
+  const pptFileInputRef = useRef<HTMLInputElement | null>(null);
+  const docTitleRef = useRef(docTitle);
+  docTitleRef.current = docTitle;
+
+  const textFlushTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  // 60FPS zero-rerender GPU drag state
+  const dragRef = useRef<{
+    slideId: string;
+    elId: string;
+    node: HTMLElement;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+    scale: number;
+    slideW: number;
+    slideH: number;
+    dxLogical: number;
+    dyLogical: number;
+    finalX: number;
+    finalY: number;
+    rafId: number | null;
+  } | null>(null);
+
+  // 60FPS live 8-handle resize state
+  const resizeRef = useRef<{
+    slideId: string;
+    elId: string;
+    dir: ResizeHandleDir;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+    origW: number;
+    origH: number;
+    scale: number;
+    lastRect: { x: number; y: number; w: number; h: number };
+  } | null>(null);
+
+  useEffect(() => {
+    const slidesRoot = ydoc.getMap(YDOC_ROOTS.SLIDES);
+    const um = new Y.UndoManager(slidesRoot, {
+      trackedOrigins: new Set(['local-slide']),
+    });
+    undoManagerRef.current = um;
+
+    const refresh = () => {
+      const list = model.listSlides();
+      setSlides(list);
+      setActiveSlideId((prev) =>
+        prev && list.some((s) => s.id === prev) ? prev : (list[0]?.id ?? null),
+      );
+    };
+
+    refresh();
+    slidesRoot.observeDeep(refresh);
+    return () => {
+      slidesRoot.unobserveDeep(refresh);
+      textFlushTimersRef.current.forEach((t) => clearTimeout(t));
+      textFlushTimersRef.current.clear();
+      um.destroy();
+    };
+  }, [ydoc, model]);
+
+  // Measure center stage viewport via ResizeObserver for pixel-exact 1:1 auto-fit scaling
+  useEffect(() => {
+    const container = stageScrollRef.current;
+    if (!container) return;
+    const updateSize = () => {
+      setStageBoxSize({
+        width: Math.max(320, container.clientWidth - 56),
+        height: Math.max(240, container.clientHeight - 108),
+      });
+    };
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(container);
+    return () => ro.disconnect();
+  }, []);
+
+  // Track window resize for fullscreen F5 presentation scaling
+  useEffect(() => {
+    if (!presenting) return;
+    const onResize = () =>
+      setPresentViewport({ width: window.innerWidth, height: window.innerHeight });
+    onResize();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [presenting]);
+
+  useEffect(() => {
+    provider.awareness?.setLocalStateField('user', {
+      name: userName,
+      color: userColor,
+    });
+    provider.awareness?.setLocalStateField('activeSlideId', activeSlideId);
+  }, [provider, activeSlideId, userName, userColor]);
+
+  useEffect(() => {
+    let lastSig = '';
+    const updatePeers = () => {
+      const states = provider.awareness?.getStates();
+      if (!states) return;
+      const bySlide: Record<string, Array<{ name: string; color: string }>> = {};
+      states.forEach((st) => {
+        const sid = st.activeSlideId as string | undefined;
+        const u = st.user as { name?: string; color?: string } | undefined;
+        if (sid && u?.name) {
+          if (!bySlide[sid]) bySlide[sid] = [];
+          bySlide[sid].push({ name: u.name, color: u.color ?? '#2563EB' });
+        }
+      });
+      const sig = JSON.stringify(bySlide);
+      if (sig !== lastSig) {
+        lastSig = sig;
+        setPeerSlides(bySlide);
+      }
+    };
+    provider.awareness?.on('change', updatePeers);
+    updatePeers();
+    return () => {
+      provider.awareness?.off('change', updatePeers);
+    };
+  }, [provider]);
+
+  const activeIndex = slides.findIndex((s) => s.id === activeSlideId);
+  const activeSlide = activeIndex >= 0 ? slides[activeIndex] : slides[0] ?? null;
+  const slideW = activeSlide?.slideWidth ?? 960;
+  const slideH = activeSlide?.slideHeight ?? 540;
+
+  const fitScale = useMemo(() => {
+    const sw = stageBoxSize.width / slideW;
+    const sh = stageBoxSize.height / slideH;
+    return Math.max(0.35, Math.min(1.5, Math.min(sw, sh)));
+  }, [stageBoxSize, slideW, slideH]);
+
+  const stageScale = zoomMode === 'fit' ? fitScale : zoomMode;
+
+  const presentScale = useMemo(() => {
+    const availW = Math.max(320, presentViewport.width - 48);
+    const availH = Math.max(240, presentViewport.height - 120);
+    return Math.min(availW / slideW, availH / slideH);
+  }, [presentViewport, slideW, slideH]);
+
+  const selectedEl = useMemo(
+    () => activeSlide?.elements.find((e) => e.id === selectedElId) ?? null,
+    [activeSlide, selectedElId],
+  );
+
+  // Full native PowerPoint / WPS Presentation keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (presenting) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setPresenting(false);
+        } else if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') {
+          e.preventDefault();
+          if (activeIndex < slides.length - 1) setActiveSlideId(slides[activeIndex + 1].id);
+        } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+          e.preventDefault();
+          if (activeIndex > 0) setActiveSlideId(slides[activeIndex - 1].id);
+        } else if (e.key === 'Home' && slides.length > 0) {
+          e.preventDefault();
+          setActiveSlideId(slides[0].id);
+        } else if (e.key === 'End' && slides.length > 0) {
+          e.preventDefault();
+          setActiveSlideId(slides[slides.length - 1].id);
+        }
+        return;
+      }
+
+      if (e.key === 'F5') {
+        e.preventDefault();
+        if (!e.shiftKey && slides.length > 0) setActiveSlideId(slides[0].id);
+        setPresenting(true);
+        return;
+      }
+
+      const mod = e.ctrlKey || e.metaKey;
+      const typing = isTypingInInput(e.target);
+
+      if (e.key === 'Escape') {
+        if (editingElId) {
+          setEditingElId(null);
+        } else if (typing && e.target instanceof HTMLElement) {
+          e.target.blur();
+        } else {
+          setSelectedElId(null);
+        }
+        return;
+      }
+
+      if (e.key === 'PageDown' && !typing) {
+        e.preventDefault();
+        if (activeIndex < slides.length - 1) {
+          setActiveSlideId(slides[activeIndex + 1].id);
+          setSelectedElId(null);
+          setEditingElId(null);
+        }
+        return;
+      }
+      if (e.key === 'PageUp' && !typing) {
+        e.preventDefault();
+        if (activeIndex > 0) {
+          setActiveSlideId(slides[activeIndex - 1].id);
+          setSelectedElId(null);
+          setEditingElId(null);
+        }
+        return;
+      }
+
+      if (!canEdit) return;
+
+      if (e.key === 'Enter' && !typing && selectedEl && selectedEl.type !== 'image' && selectedEl.type !== 'line' && selectedEl.type !== 'table') {
+        e.preventDefault();
+        setEditingElId(selectedEl.id);
+        return;
+      }
+
+      if (mod && !typing) {
+        const key = e.key.toLowerCase();
+        if (key === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          undoManagerRef.current?.undo();
+          return;
+        }
+        if (key === 'y' || (key === 'z' && e.shiftKey)) {
+          e.preventDefault();
+          undoManagerRef.current?.redo();
+          return;
+        }
+      }
+
+      if (mod && e.key.toLowerCase() === 'm' && !e.shiftKey) {
+        e.preventDefault();
+        const created = model.addSlide(
+          { title: `第 ${slides.length + 1} 页`, slideWidth: slideW, slideHeight: slideH },
+          activeIndex >= 0 ? activeIndex + 1 : undefined,
+        );
+        setActiveSlideId(created.id);
+        setSelectedElId(null);
+        setEditingElId(null);
+        return;
+      }
+
+      if (mod && e.key.toLowerCase() === 'd' && activeSlide) {
+        e.preventDefault();
+        if (selectedEl) {
+          const { id: _ignore, ...rest } = selectedEl;
+          const cloned = model.addElement(activeSlide.id, {
+            ...rest,
+            x: Math.min(slideW - 60, selectedEl.x + 20),
+            y: Math.min(slideH - 40, selectedEl.y + 20),
+          });
+          if (cloned) setSelectedElId(cloned.id);
+        } else {
+          const copy = model.duplicateSlide(activeSlide.id);
+          if (copy) setActiveSlideId(copy.id);
+        }
+        return;
+      }
+
+      if (mod && activeSlide && selectedEl) {
+        const key = e.key.toLowerCase();
+        if (key === 'b') {
+          e.preventDefault();
+          const nextBold = !selectedEl.bold;
+          model.updateElement(activeSlide.id, selectedEl.id, {
+            bold: nextBold,
+            paragraphs: selectedEl.paragraphs?.map((p) => ({
+              ...p,
+              runs: p.runs.map((r) => ({ ...r, bold: nextBold })),
+            })),
+          });
+          return;
+        }
+        if (e.key === ']' || e.key === '[') {
+          e.preventDefault();
+          const delta = e.key === ']' ? 2 : -2;
+          const nextSz = Math.max(8, Math.min(72, Math.round((selectedEl.fontSize ?? 16) + delta)));
+          model.updateElement(activeSlide.id, selectedEl.id, {
+            fontSize: nextSz,
+            paragraphs: selectedEl.paragraphs?.map((p) => ({
+              ...p,
+              runs: p.runs.map((r) => ({
+                ...r,
+                fontSize: Math.max(8, Math.min(72, Math.round((r.fontSize ?? selectedEl.fontSize ?? 16) + delta))),
+              })),
+            })),
+          });
+          return;
+        }
+      }
+
+      if (!typing && activeSlide && selectedEl) {
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          e.preventDefault();
+          model.deleteElement(activeSlide.id, selectedEl.id);
+          setSelectedElId(null);
+          setEditingElId(null);
+          return;
+        }
+        const step = e.shiftKey ? 10 : 2;
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          model.updateElement(activeSlide.id, selectedEl.id, { x: Math.max(0, selectedEl.x - step) });
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          model.updateElement(activeSlide.id, selectedEl.id, { x: Math.min(slideW - 20, selectedEl.x + step) });
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          model.updateElement(activeSlide.id, selectedEl.id, { y: Math.max(0, selectedEl.y - step) });
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          model.updateElement(activeSlide.id, selectedEl.id, { y: Math.min(slideH - 20, selectedEl.y + step) });
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [presenting, activeIndex, activeSlide, selectedEl, editingElId, slides, canEdit, model, slideW, slideH]);
+
+  // 60FPS GPU drag inside scaled logical coordinate space
+  const handleElementPointerDown = useCallback(
+    (e: React.PointerEvent, el: SlideElementData) => {
+      if (!canEdit || presenting || !activeSlide || editingElId === el.id) return;
+      if ((e.target as HTMLElement).tagName === 'TEXTAREA') return;
+      e.stopPropagation();
+      setSelectedElId(el.id);
+      if (editingElId && editingElId !== el.id) setEditingElId(null);
+
+      const node = e.currentTarget as HTMLElement;
+      node.style.willChange = 'transform';
+      dragRef.current = {
+        slideId: activeSlide.id,
+        elId: el.id,
+        node,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        origX: el.x,
+        origY: el.y,
+        scale: stageScale,
+        slideW,
+        slideH,
+        dxLogical: 0,
+        dyLogical: 0,
+        finalX: el.x,
+        finalY: el.y,
+        rafId: null,
+      };
+      node.setPointerCapture(e.pointerId);
+    },
+    [canEdit, presenting, activeSlide, editingElId, stageScale, slideW, slideH],
+  );
+
+  const handleElementPointerMove = useCallback((e: React.PointerEvent) => {
+    const d = dragRef.current;
+    if (!d) return;
+    const rawDx = (e.clientX - d.startClientX) / d.scale;
+    const rawDy = (e.clientY - d.startClientY) / d.scale;
+    const nextX = Math.max(-40, Math.min(d.slideW - 10, Math.round((d.origX + rawDx) * 10) / 10));
+    const nextY = Math.max(-40, Math.min(d.slideH - 10, Math.round((d.origY + rawDy) * 10) / 10));
+    d.finalX = nextX;
+    d.finalY = nextY;
+    d.dxLogical = nextX - d.origX;
+    d.dyLogical = nextY - d.origY;
+
+    if (d.rafId === null) {
+      d.rafId = requestAnimationFrame(() => {
+        if (!dragRef.current) return;
+        dragRef.current.rafId = null;
+        dragRef.current.node.style.translate = `${dragRef.current.dxLogical}px ${dragRef.current.dyLogical}px`;
+      });
+    }
+  }, []);
+
+  const handleElementPointerUp = useCallback(() => {
+    const d = dragRef.current;
+    if (!d) return;
+    dragRef.current = null;
+    if (d.rafId !== null) cancelAnimationFrame(d.rafId);
+    d.node.style.translate = '';
+    d.node.style.willChange = '';
+    if (d.finalX !== d.origX || d.finalY !== d.origY) {
+      model.updateElement(d.slideId, d.elId, { x: d.finalX, y: d.finalY });
+    }
+  }, [model]);
+
+  // 8-handle live resize
+  const handleResizePointerDown = useCallback(
+    (e: React.PointerEvent, el: SlideElementData, dir: ResizeHandleDir) => {
+      if (!canEdit || !activeSlide) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      resizeRef.current = {
+        slideId: activeSlide.id,
+        elId: el.id,
+        dir,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        origX: el.x,
+        origY: el.y,
+        origW: el.w,
+        origH: el.h,
+        scale: stageScale,
+        lastRect: { x: el.x, y: el.y, w: el.w, h: el.h },
+      };
+
+      const onMove = (ev: PointerEvent) => {
+        const r = resizeRef.current;
+        if (!r) return;
+        const dx = (ev.clientX - r.startClientX) / r.scale;
+        const dy = (ev.clientY - r.startClientY) / r.scale;
+        let { origX: nx, origY: ny, origW: nw, origH: nh } = r;
+
+        if (r.dir.includes('e')) nw = Math.max(16, r.origW + dx);
+        if (r.dir.includes('s')) nh = Math.max(12, r.origH + dy);
+        if (r.dir.includes('w')) {
+          const clampedDx = Math.min(dx, r.origW - 16);
+          nx = r.origX + clampedDx;
+          nw = r.origW - clampedDx;
+        }
+        if (r.dir.includes('n')) {
+          const clampedDy = Math.min(dy, r.origH - 12);
+          ny = r.origY + clampedDy;
+          nh = r.origH - clampedDy;
+        }
+        r.lastRect = {
+          x: Math.round(nx * 10) / 10,
+          y: Math.round(ny * 10) / 10,
+          w: Math.round(nw * 10) / 10,
+          h: Math.round(nh * 10) / 10,
+        };
+        model.updateElement(r.slideId, r.elId, r.lastRect);
+      };
+
+      const onUp = () => {
+        resizeRef.current = null;
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    },
+    [canEdit, activeSlide, stageScale, model],
+  );
+
+  const handleTextChange = useCallback(
+    (slideId: string, el: SlideElementData, val: string) => {
+      const draftKey = `${slideId}:${el.id}`;
+      setTextDrafts((prev) => ({ ...prev, [draftKey]: val }));
+
+      const prevTimer = textFlushTimersRef.current.get(draftKey);
+      if (prevTimer) clearTimeout(prevTimer);
+
+      const timer = setTimeout(() => {
+        textFlushTimersRef.current.delete(draftKey);
+        // Clear stale imported paragraphs so edited text renders cleanly with the element's style
+        model.updateElement(slideId, el.id, { content: val, paragraphs: undefined });
+        if (el.type === 'title') {
+          model.updateSlide(slideId, {
+            title: val.split('\n')[0].slice(0, 30) || '未命名页',
+          });
+        }
+        setTextDrafts((prev) => {
+          if (!(draftKey in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[draftKey];
+          return copy;
+        });
+      }, 45);
+      textFlushTimersRef.current.set(draftKey, timer);
+    },
+    [model],
+  );
+
+  const handleAddElement = (type: 'title' | 'text' | 'card') => {
+    if (!activeSlide || !canEdit) return;
+    const isDark = activeSlide.background === '#0F172A';
+    const created = model.addElement(activeSlide.id, {
+      type,
+      x: 100 + (activeSlide.elements.length % 4) * 28,
+      y: 100 + (activeSlide.elements.length % 4) * 24,
+      w: type === 'title' ? 720 : type === 'card' ? 280 : 380,
+      h: type === 'title' ? 62 : type === 'card' ? 190 : 100,
+      content:
+        type === 'title'
+          ? '双击编辑新标题文本'
+          : type === 'card'
+            ? '要点卡片标题\n\n双击此处编辑详细内容...'
+            : '双击编辑正文内容',
+      bgColor: type === 'card' ? '#EFF6FF' : undefined,
+      borderColor: type === 'card' ? '#BFDBFE' : undefined,
+      borderWidth: type === 'card' ? 1 : undefined,
+      borderRadius: type === 'card' ? 10 : undefined,
+      textColor: type === 'card' ? '#1E3A8A' : isDark ? '#F8FAFC' : '#0F172A',
+      fontSize: type === 'title' ? 30 : 16,
+      bold: type === 'title',
+      align: 'left',
+      valign: 'top',
+    });
+    if (created) {
+      setSelectedElId(created.id);
+      setEditingElId(created.id);
+    }
+  };
+
+  const handleReplacePptFile = async (file: File) => {
+    if (!canEdit) return;
+    setImportingPpt(true);
+    try {
+      const base64 = await fileToBase64(file);
+      const res = await api.replacePptAsset(
+        userId,
+        docId,
+        file.name,
+        base64,
+        stripExtension(file.name),
+      );
+      onPptReplaced?.(`已高保真重新导入「${file.name}」（${res.importSummary}）`);
+    } catch (err) {
+      alert(`导入 PPT 失败：${(err as Error).message}`);
+    } finally {
+      setImportingPpt(false);
+    }
+  };
+
+  const handleExportPptx = async () => {
+    setExporting(true);
+    try {
+      const PptxGenJS = (await import('pptxgenjs')).default;
+      const pptx = new PptxGenJS();
+      const firstW = slides[0]?.slideWidth ?? 960;
+      const firstH = slides[0]?.slideHeight ?? 540;
+      pptx.layout = Math.abs(firstW / firstH - 4 / 3) < 0.1 ? 'LAYOUT_4x3' : 'LAYOUT_16x9';
+      pptx.title = docTitleRef.current;
+      const inchW = pptx.layout === 'LAYOUT_4x3' ? 10 : 10;
+      const inchH = pptx.layout === 'LAYOUT_4x3' ? 7.5 : 5.625;
+
+      const cleanHex = (c?: string) => {
+        if (!c) return undefined;
+        const m = c.match(/^#([0-9a-fA-F]{6})$/);
+        return m ? m[1] : undefined;
+      };
+
+      for (const page of slides) {
+        const slide = pptx.addSlide();
+        const pw = page.slideWidth ?? 960;
+        const ph = page.slideHeight ?? 540;
+        const bgHex = cleanHex(page.background);
+        if (bgHex) slide.background = { color: bgHex };
+
+        for (const el of page.elements) {
+          const x = (el.x / pw) * inchW;
+          const y = (el.y / ph) * inchH;
+          const w = Math.max(0.05, (el.w / pw) * inchW);
+          const h = Math.max(0.05, (el.h / ph) * inchH);
+
+          if (el.type === 'line') {
+            slide.addShape(pptx.ShapeType.line, {
+              x,
+              y,
+              w,
+              h: Math.max(0.01, h),
+              line: {
+                color: cleanHex(el.borderColor) ?? '64748B',
+                width: Math.max(0.75, (el.borderWidth ?? 1.5) * 0.75),
+              },
+            });
+            continue;
+          }
+
+          if (el.type === 'table' && el.table) {
+            const tblRows = el.table.rows.map((r) =>
+              r
+                .filter((c) => !c.hidden)
+                .map((c) => ({
+                  text: c.text,
+                  options: {
+                    fill: cleanHex(c.bgColor) ? { color: cleanHex(c.bgColor)! } : undefined,
+                    fontSize: 10,
+                    colspan: c.colSpan,
+                    rowspan: c.rowSpan,
+                  },
+                })),
+            );
+            slide.addTable(tblRows, { x, y, w, h });
+            continue;
+          }
+
+          const fillHex = cleanHex(el.bgColor);
+          const borderHex = cleanHex(el.borderColor);
+          if (fillHex || borderHex) {
+            const shp =
+              el.shapeKind === 'ellipse'
+                ? pptx.ShapeType.ellipse
+                : el.shapeKind === 'roundRect' || (el.borderRadius && el.borderRadius > 0)
+                  ? pptx.ShapeType.roundRect
+                  : pptx.ShapeType.rect;
+            slide.addShape(shp, {
+              x,
+              y,
+              w,
+              h,
+              fill: fillHex ? { color: fillHex } : undefined,
+              line: borderHex
+                ? { color: borderHex, width: Math.max(0.75, (el.borderWidth ?? 1) * 0.75) }
+                : undefined,
+            });
+          }
+
+          if (el.content) {
+            slide.addText(el.content, {
+              x,
+              y,
+              w,
+              h,
+              fontSize: Math.max(8, Math.round((el.fontSize ?? 14) * 0.75)),
+              bold: Boolean(el.bold),
+              color: cleanHex(el.textColor) ?? '0F172A',
+              align: el.align === 'justify' ? 'left' : (el.align ?? 'left'),
+              valign: el.valign ?? 'top',
+            });
+          }
+        }
+        if (page.notes) slide.addNotes(page.notes);
+      }
+      await pptx.writeFile({ fileName: `${docTitleRef.current}.pptx` });
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleSelectThumb = useCallback((sid: string) => {
+    setActiveSlideId(sid);
+    setSelectedElId(null);
+    setEditingElId(null);
+  }, []);
+
+  const handleDuplicateThumb = useCallback(
+    (sid: string) => {
+      const copy = model.duplicateSlide(sid);
+      if (copy) setActiveSlideId(copy.id);
+    },
+    [model],
+  );
+
+  const handleDeleteThumb = useCallback(
+    (sid: string) => {
+      model.deleteSlide(sid);
+    },
+    [model],
+  );
+
+  const applyElementAlign = (align: 'left' | 'center' | 'right') => {
+    if (!activeSlide || !selectedEl || !canEdit) return;
+    model.updateElement(activeSlide.id, selectedEl.id, {
+      align,
+      paragraphs: selectedEl.paragraphs?.map((p) => ({ ...p, align })),
+    });
+  };
+
+  const applyElementBold = () => {
+    if (!activeSlide || !selectedEl || !canEdit) return;
+    const next = !selectedEl.bold;
+    model.updateElement(activeSlide.id, selectedEl.id, {
+      bold: next,
+      paragraphs: selectedEl.paragraphs?.map((p) => ({
+        ...p,
+        runs: p.runs.map((r) => ({ ...r, bold: next })),
+      })),
+    });
+  };
+
+  const applyElementFontDelta = (delta: number) => {
+    if (!activeSlide || !selectedEl || !canEdit) return;
+    const nextSz = Math.max(8, Math.min(72, Math.round((selectedEl.fontSize ?? 16) + delta)));
+    model.updateElement(activeSlide.id, selectedEl.id, {
+      fontSize: nextSz,
+      paragraphs: selectedEl.paragraphs?.map((p) => ({
+        ...p,
+        runs: p.runs.map((r) => ({
+          ...r,
+          fontSize: Math.max(8, Math.min(72, Math.round((r.fontSize ?? selectedEl.fontSize ?? 16) + delta))),
+        })),
+      })),
+    });
+  };
+
+  return (
+    <div className="engine-pane">
+      {/* 演示文稿专属工具栏 */}
+      <div className="editor-toolbar">
+        <div className="toolbar-group">
+          <button
+            className="tool-btn"
+            disabled={!canEdit}
+            onClick={() => undoManagerRef.current?.undo()}
+            title="个人独立撤销（Ctrl+Z）"
+          >
+            <Undo2 size={16} />
+          </button>
+          <button
+            className="tool-btn"
+            disabled={!canEdit}
+            onClick={() => undoManagerRef.current?.redo()}
+            title="个人独立重做（Ctrl+Y）"
+          >
+            <Redo2 size={16} />
+          </button>
+        </div>
+
+        <div className="toolbar-divider" />
+
+        <button
+          className="btn btn-ghost btn-sm"
+          disabled={!canEdit}
+          title="新建一页幻灯片（Ctrl+M）"
+          onClick={() => {
+            const s = model.addSlide(
+              { title: `第 ${slides.length + 1} 页`, slideWidth: slideW, slideHeight: slideH },
+              activeIndex >= 0 ? activeIndex + 1 : undefined,
+            );
+            setActiveSlideId(s.id);
+          }}
+        >
+          <Plus size={14} /> 新建页
+        </button>
+        <button
+          className="btn btn-ghost btn-sm"
+          disabled={!canEdit || !activeSlide}
+          onClick={() => handleAddElement('title')}
+        >
+          <Type size={14} /> 标题
+        </button>
+        <button
+          className="btn btn-ghost btn-sm"
+          disabled={!canEdit || !activeSlide}
+          onClick={() => handleAddElement('text')}
+        >
+          <Type size={14} /> 文本框
+        </button>
+        <button
+          className="btn btn-ghost btn-sm"
+          disabled={!canEdit || !activeSlide}
+          onClick={() => handleAddElement('card')}
+        >
+          <Square size={14} /> 卡片
+        </button>
+
+        {/* 选中元素快捷格式条 */}
+        {canEdit && selectedEl && activeSlide && (
+          <>
+            <div className="toolbar-divider" />
+            <div className="toolbar-group">
+              <button
+                className={`tool-btn ${selectedEl.bold ? 'active' : ''}`}
+                title="加粗（Ctrl+B）"
+                onClick={applyElementBold}
+              >
+                <Bold size={14} />
+              </button>
+              <button
+                className="tool-btn"
+                title="缩小字号（Ctrl+[）"
+                onClick={() => applyElementFontDelta(-2)}
+              >
+                <Minus size={13} />
+              </button>
+              <span className="slide-zoom-label">{Math.round(selectedEl.fontSize ?? 16)}px</span>
+              <button
+                className="tool-btn"
+                title="增大字号（Ctrl+]）"
+                onClick={() => applyElementFontDelta(2)}
+              >
+                <Plus size={13} />
+              </button>
+              <button
+                className={`tool-btn ${selectedEl.align === 'left' ? 'active' : ''}`}
+                title="左对齐"
+                onClick={() => applyElementAlign('left')}
+              >
+                <AlignLeft size={14} />
+              </button>
+              <button
+                className={`tool-btn ${selectedEl.align === 'center' ? 'active' : ''}`}
+                title="居中对齐"
+                onClick={() => applyElementAlign('center')}
+              >
+                <AlignCenter size={14} />
+              </button>
+              <button
+                className={`tool-btn ${selectedEl.align === 'right' ? 'active' : ''}`}
+                title="右对齐"
+                onClick={() => applyElementAlign('right')}
+              >
+                <AlignRight size={14} />
+              </button>
+              <button
+                className="tool-btn"
+                title="删除选中元素（Delete）"
+                onClick={() => {
+                  model.deleteElement(activeSlide.id, selectedEl.id);
+                  setSelectedElId(null);
+                  setEditingElId(null);
+                }}
+              >
+                <Trash2 size={14} />
+              </button>
+            </div>
+          </>
+        )}
+
+        {canEdit && activeSlide && !selectedEl && (
+          <div className="bg-picker-group" title="切换当前页背景">
+            <Palette size={14} />
+            {BG_PRESETS.map((bg) => (
+              <button
+                key={bg.value}
+                className={`bg-swatch ${activeSlide.background === bg.value ? 'active' : ''}`}
+                style={{ backgroundColor: bg.value }}
+                title={bg.label}
+                onClick={() =>
+                  model.updateSlide(activeSlide.id, {
+                    background: bg.value,
+                    backgroundGradient: undefined,
+                    backgroundImageUrl: undefined,
+                  })
+                }
+              />
+            ))}
+          </div>
+        )}
+
+        <div className="toolbar-divider" />
+
+        {/* 缩放控制：自适应 / 放大 / 缩小 */}
+        <div className="toolbar-group">
+          <button
+            className="tool-btn"
+            title="缩小画布"
+            onClick={() => setZoomMode(Math.max(0.4, Number((stageScale - 0.15).toFixed(2))))}
+          >
+            <ZoomOut size={15} />
+          </button>
+          <button
+            className="slide-zoom-btn"
+            title="点击恢复自适应窗口大小"
+            onClick={() => setZoomMode('fit')}
+          >
+            <Maximize2 size={11} /> {Math.round(stageScale * 100)}%
+          </button>
+          <button
+            className="tool-btn"
+            title="放大画布"
+            onClick={() => setZoomMode(Math.min(2, Number((stageScale + 0.15).toFixed(2))))}
+          >
+            <ZoomIn size={15} />
+          </button>
+        </div>
+
+        <div className="toolbar-right-group">
+          {!canEdit && (
+            <span className="readonly-chip">
+              {role === 'commenter' ? '评论者模式：幻灯片只读' : '只读预览模式'}
+            </span>
+          )}
+          <input
+            ref={pptFileInputRef}
+            type="file"
+            accept=".pptx"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleReplacePptFile(f);
+              e.target.value = '';
+            }}
+          />
+          {canEdit && (
+            <button
+              className="btn btn-ghost btn-sm"
+              disabled={importingPpt}
+              title="上传本地 .pptx 高保真重新解析替换当前演示文稿"
+              onClick={() => pptFileInputRef.current?.click()}
+            >
+              <Upload size={14} /> {importingPpt ? '解析导入中...' : '重新导入 PPT'}
+            </button>
+          )}
+          <button
+            className="btn btn-primary btn-sm"
+            title="全屏放映（F5 从头放映 / Shift+F5 从当前页放映）"
+            onClick={() => setPresenting(true)}
+          >
+            <Play size={14} /> 全屏放映
+          </button>
+          <button
+            className="btn btn-ghost btn-sm"
+            disabled={exporting}
+            onClick={handleExportPptx}
+          >
+            <Download size={14} /> {exporting ? '正在导出...' : '导出 PPT'}
+          </button>
+        </div>
+      </div>
+
+      {/* 左侧实时微缩胶片栏 + 中央 1:1 比例画布 */}
+      <div className="slide-workspace">
+        <div className="slide-thumbnails">
+          {slides.map((page, idx) => (
+            <SlideThumbItem
+              key={page.id}
+              page={page}
+              index={idx}
+              active={activeSlide?.id === page.id}
+              canEdit={canEdit}
+              canDelete={slides.length > 1}
+              peers={peerSlides[page.id]}
+              onSelect={handleSelectThumb}
+              onDuplicate={handleDuplicateThumb}
+              onDelete={handleDeleteThumb}
+            />
+          ))}
+        </div>
+
+        <div
+          ref={stageScrollRef}
+          className="slide-stage-area"
+          onClick={() => {
+            setSelectedElId(null);
+            setEditingElId(null);
+          }}
+        >
+          {activeSlide && (
+            <>
+              <div className="slide-stage-card">
+                <SlideSurface
+                  page={activeSlide}
+                  scale={stageScale}
+                  interactive
+                  canEdit={canEdit}
+                  selectedElId={selectedElId}
+                  editingElId={editingElId}
+                  textDrafts={textDrafts}
+                  onSelectElement={(id) => {
+                    setSelectedElId(id);
+                    if (id !== editingElId) setEditingElId(null);
+                  }}
+                  onStartEdit={(id) => setEditingElId(id)}
+                  onEndEdit={() => setEditingElId(null)}
+                  onTextChange={handleTextChange}
+                  onElementPointerDown={handleElementPointerDown}
+                  onElementPointerMove={handleElementPointerMove}
+                  onElementPointerUp={handleElementPointerUp}
+                  onResizePointerDown={handleResizePointerDown}
+                  onJumpToSlide={(targetIdx) => {
+                    if (slides[targetIdx]) {
+                      setActiveSlideId(slides[targetIdx].id);
+                      setSelectedElId(null);
+                      setEditingElId(null);
+                    }
+                  }}
+                />
+              </div>
+
+              <div
+                className="slide-notes-bar"
+                style={{ width: `${Math.max(460, Math.round(slideW * stageScale))}px` }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <label>演讲者备注：</label>
+                <input
+                  type="text"
+                  disabled={!canEdit}
+                  value={activeSlide.notes ?? ''}
+                  placeholder="在此输入本页演讲备注（双击画布元素可编辑文字，拖拽四角可缩放）..."
+                  onChange={(e) => model.updateSlide(activeSlide.id, { notes: e.target.value })}
+                />
+                <span className="slide-status-counter">
+                  第 {activeIndex + 1} / {slides.length} 页
+                </span>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* 全屏放映遮罩（1:1 真实高保真矢量缩放） */}
+      {presenting && activeSlide && (
+        <div className="present-overlay">
+          <div className="present-topbar">
+            <span>
+              正在放映：{docTitle} · 第 {activeIndex + 1} / {slides.length} 页（方向键 / 空格翻页，Esc 退出）
+            </span>
+            <button className="btn btn-ghost" onClick={() => setPresenting(false)}>
+              <X size={16} /> 退出放映
+            </button>
+          </div>
+          <div className="present-stage-wrap">
+            <SlideSurface
+              page={activeSlide}
+              scale={presentScale}
+              interactive={false}
+              presentMode
+              onJumpToSlide={(targetIdx) => {
+                if (slides[targetIdx]) setActiveSlideId(slides[targetIdx].id);
+              }}
+            />
+          </div>
+          <div className="present-controls">
+            <button
+              className="btn btn-ghost"
+              disabled={activeIndex <= 0}
+              onClick={() => setActiveSlideId(slides[activeIndex - 1].id)}
+            >
+              <ChevronLeft size={16} /> 上一页
+            </button>
+            <button
+              className="btn btn-ghost"
+              disabled={activeIndex >= slides.length - 1}
+              onClick={() => setActiveSlideId(slides[activeIndex + 1].id)}
+            >
+              下一页 <ChevronRight size={16} />
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export const SlideDeckPane = memo(SlideDeckPaneImpl);
