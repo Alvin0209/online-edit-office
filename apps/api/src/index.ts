@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { ServerResponse } from 'node:http';
 import cors from '@fastify/cors';
 import Fastify from 'fastify';
 import { Redis } from 'ioredis';
@@ -53,6 +54,66 @@ valkeyPub.on('error', () => {
 await app.register(cors, {
   origin: true,
   credentials: true,
+});
+
+// ============================================================================
+// Lightweight Real-Time Workspace Event Bus (SSE) for instant multi-tab sync
+// ============================================================================
+export interface WorkspaceStreamEvent {
+  type: 'doc.moved' | 'doc.updated' | 'doc.created' | 'doc.deleted' | 'doc.restored' | 'org.changed';
+  actorId: string;
+  actorName: string;
+  ts: number;
+  docIds?: string[];
+  docId?: string;
+  docTitles?: string[];
+  parentFolderId?: string | null;
+  orgPath?: string[];
+  nodeId?: string;
+  nodeName?: string;
+  action?: string;
+}
+
+const sseClients = new Set<ServerResponse>();
+
+function broadcastWorkspaceEvent(ev: WorkspaceStreamEvent): void {
+  if (sseClients.size === 0) return;
+  const payload = `event: workspace\ndata: ${JSON.stringify(ev)}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(payload);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
+setInterval(() => {
+  if (sseClients.size === 0) return;
+  for (const res of sseClients) {
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}, 25_000).unref();
+
+app.get('/api/events', async (req, reply) => {
+  reply.hijack();
+  const raw = reply.raw;
+  raw.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+    'Access-Control-Allow-Origin': req.headers.origin || '*',
+  });
+  raw.write(`event: ready\ndata: ${JSON.stringify({ ok: true, ts: Date.now() })}\n\n`);
+  sseClients.add(raw);
+  req.raw.on('close', () => {
+    sseClients.delete(raw);
+  });
 });
 
 interface AuthUser {
@@ -280,6 +341,15 @@ app.post<{
     [id, DEFAULT_WORKSPACE_ID, parentId, name, nodeType, sortOrder, user.id],
   );
   const row = res.rows[0];
+  broadcastWorkspaceEvent({
+    type: 'org.changed',
+    action: 'created',
+    nodeId: row.id,
+    nodeName: row.name,
+    actorId: user.id,
+    actorName: user.name,
+    ts: Date.now(),
+  });
   return reply.code(201).send({
     node: {
       id: row.id,
@@ -304,7 +374,7 @@ app.patch<{
     sortOrder?: number;
   };
 }>('/api/org-nodes/:nodeId', async (req) => {
-  await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
   const { nodeId } = req.params;
   if (!UUID_RE.test(nodeId)) {
     throw Object.assign(new Error('组织节点 ID 无效'), { statusCode: 400 });
@@ -369,6 +439,15 @@ app.patch<{
     values,
   );
   const row = updated.rows[0];
+  broadcastWorkspaceEvent({
+    type: 'org.changed',
+    action: 'updated',
+    nodeId: row.id,
+    nodeName: row.name,
+    actorId: user.id,
+    actorName: user.name,
+    ts: Date.now(),
+  });
   return {
     ok: true,
     node: {
@@ -391,31 +470,53 @@ app.delete<{ Params: { nodeId: string } }>('/api/org-nodes/:nodeId', async (req)
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const existing = await client.query<{ id: string; parent_id: string | null }>(
-      `SELECT id, parent_id FROM org_nodes WHERE id = $1 AND workspace_id = $2`,
-      [nodeId, DEFAULT_WORKSPACE_ID],
-    );
-    const target = existing.rows[0];
-    if (!target) {
-      await client.query('ROLLBACK');
-      throw Object.assign(new Error('组织节点不存在'), { statusCode: 404 });
-    }
-
-    // Safely move all documents in this node + descendants up to target.parent_id (or NULL)
-    const moved = await client.query(
+    // Lock all org_nodes in subtree in deterministic id order (FOR UPDATE)
+    // so concurrent document moves (FOR KEY SHARE on target org_node) serialize cleanly.
+    const subtreeRes = await client.query<{ id: string; parent_id: string | null; name: string }>(
       `WITH RECURSIVE subtree AS (
-         SELECT id FROM org_nodes WHERE id = $1
+         SELECT id FROM org_nodes WHERE id = $1 AND workspace_id = $2
          UNION ALL
          SELECT o.id FROM org_nodes o JOIN subtree s ON o.parent_id = s.id
        )
-       UPDATE documents
+       SELECT id, parent_id, name
+         FROM org_nodes
+        WHERE id IN (SELECT id FROM subtree)
+        ORDER BY id ASC
+        FOR UPDATE`,
+      [nodeId, DEFAULT_WORKSPACE_ID],
+    );
+    const target = subtreeRes.rows.find((r) => r.id === nodeId);
+    if (!target) {
+      await client.query('ROLLBACK');
+      throw Object.assign(new Error('组织节点不存在或已被删除'), { statusCode: 404 });
+    }
+    const subtreeIds = subtreeRes.rows.map((r) => r.id);
+
+    // Lock affected documents in deterministic id order (global lock order: org_nodes -> documents)
+    const moved = await client.query<{ id: string }>(
+      `UPDATE documents
           SET parent_folder_id = $2, updated_by = $3, updated_at = now()
-        WHERE parent_folder_id IN (SELECT id FROM subtree)`,
-      [nodeId, target.parent_id, user.id],
+        WHERE id IN (
+          SELECT id FROM documents WHERE parent_folder_id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE
+        )
+       RETURNING id`,
+      [subtreeIds, target.parent_id, user.id],
     );
 
     await client.query(`DELETE FROM org_nodes WHERE id = $1`, [nodeId]);
     await client.query('COMMIT');
+
+    broadcastWorkspaceEvent({
+      type: 'org.changed',
+      action: 'deleted',
+      nodeId,
+      nodeName: target.name,
+      docIds: moved.rows.map((r) => r.id),
+      parentFolderId: target.parent_id,
+      actorId: user.id,
+      actorName: user.name,
+      ts: Date.now(),
+    });
     return { ok: true, movedDocCount: moved.rowCount ?? 0, fallbackParentId: target.parent_id };
   } catch (err) {
     await client.query('ROLLBACK');
@@ -557,6 +658,14 @@ app.post<{
     templateId: req.body?.templateId,
     parentFolderId,
   });
+  broadcastWorkspaceEvent({
+    type: 'doc.created',
+    docId: created.id,
+    parentFolderId: created.parentFolderId,
+    actorId: user.id,
+    actorName: user.name,
+    ts: Date.now(),
+  });
   return reply.code(201).send(created);
 });
 
@@ -605,38 +714,171 @@ app.post<{
     fileBase64,
     parentFolderId,
   });
+  broadcastWorkspaceEvent({
+    type: 'doc.created',
+    docId: created.id,
+    parentFolderId: created.parentFolderId,
+    actorId: user.id,
+    actorName: user.name,
+    ts: Date.now(),
+  });
   return reply.code(201).send(created);
 });
 
 // Batch move multiple documents into an organization node (or null for unassigned)
+// Enforces atomic FOR KEY SHARE (org_nodes) -> FOR UPDATE ORDER BY id (documents) lock hierarchy
+// plus optional optimistic lock (expectedParentFolders) returning HTTP 409 MOVE_CONFLICT.
 app.post<{
   Body: {
     docIds?: string[];
     parentFolderId?: string | null;
+    expectedParentFolders?: Record<string, string | null>;
+    forceMove?: boolean;
   };
-}>('/api/docs/batch-move', async (req) => {
+}>('/api/docs/batch-move', async (req, reply) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
   const docIds = Array.isArray(req.body?.docIds)
-    ? req.body.docIds.filter((id) => typeof id === 'string' && UUID_RE.test(id))
+    ? Array.from(new Set(req.body.docIds.filter((id) => typeof id === 'string' && UUID_RE.test(id))))
     : [];
   if (docIds.length === 0) {
     throw Object.assign(new Error('请先选择需要移动的文档'), { statusCode: 400 });
   }
 
-  const targetNodeId = await normalizeValidOrgNodeId(req.body?.parentFolderId ?? null);
+  const rawTarget = req.body?.parentFolderId ?? null;
+  if (rawTarget !== null && rawTarget !== '' && !UUID_RE.test(rawTarget)) {
+    throw Object.assign(new Error('组织节点 ID 格式无效'), { statusCode: 400 });
+  }
+  const targetNodeId = rawTarget === '' ? null : rawTarget;
+  const expectedMap = req.body?.expectedParentFolders;
+  const forceMove = Boolean(req.body?.forceMove);
 
-  const res = await pool.query(
-    `UPDATE documents d
-        SET parent_folder_id = $1, updated_by = $2, updated_at = now()
-       FROM doc_acl a
-      WHERE d.id = a.doc_id
-        AND a.user_id = $2
-        AND a.role IN ('owner', 'editor')
-        AND d.id = ANY($3::uuid[])
-        AND d.deleted_at IS NULL`,
-    [targetNodeId, user.id, docIds],
-  );
-  return { ok: true, movedCount: res.rowCount ?? 0, parentFolderId: targetNodeId };
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // Lock rank 1: FOR KEY SHARE on target org node
+    if (targetNodeId !== null) {
+      const nodeCheck = await client.query(
+        `SELECT id FROM org_nodes WHERE id = $1 AND workspace_id = $2 FOR KEY SHARE`,
+        [targetNodeId, DEFAULT_WORKSPACE_ID],
+      );
+      if (nodeCheck.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return reply.code(409).send({
+          statusCode: 409,
+          code: 'ORG_NODE_DELETED',
+          message: '目标部门或目录刚被其他成员删除，请刷新组织架构后重试',
+        });
+      }
+    }
+
+    // Lock rank 2: lock permitted documents in deterministic id order
+    const lockedDocs = await client.query<{
+      id: string;
+      title: string;
+      parent_folder_id: string | null;
+      updated_by: string | null;
+      updated_at: string;
+      moved_by_name: string | null;
+    }>(
+      `SELECT d.id, d.title, d.parent_folder_id, d.updated_by, d.updated_at, u.name AS moved_by_name
+         FROM documents d
+         JOIN doc_acl a ON d.id = a.doc_id
+         LEFT JOIN users u ON u.id = d.updated_by
+        WHERE a.user_id = $1
+          AND a.role IN ('owner', 'editor')
+          AND d.id = ANY($2::uuid[])
+          AND d.deleted_at IS NULL
+        ORDER BY d.id ASC
+        FOR UPDATE OF d`,
+      [user.id, docIds],
+    );
+
+    if (expectedMap && !forceMove) {
+      const mismatched = lockedDocs.rows.filter((row) => {
+        if (!(row.id in expectedMap)) return false;
+        return (row.parent_folder_id ?? null) !== (expectedMap[row.id] ?? null);
+      });
+      if (mismatched.length > 0) {
+        const allNodes = await fetchWorkspaceOrgNodes();
+        const pathMap = buildOrgPathMap(allNodes);
+        const conflicts = mismatched.map((m) => {
+          const path = m.parent_folder_id ? (pathMap.get(m.parent_folder_id) ?? []) : [];
+          return {
+            docId: m.id,
+            docTitle: m.title,
+            currentParentFolderId: m.parent_folder_id,
+            currentOrgPath: path,
+            movedById: m.updated_by,
+            movedByName: m.moved_by_name ?? '其他成员',
+            updatedAt: m.updated_at,
+          };
+        });
+        await client.query('ROLLBACK');
+        const first = conflicts[0];
+        const firstPathLabel =
+          first.currentOrgPath.length > 0 ? first.currentOrgPath.join(' / ') : '未归类文档';
+        return reply.code(409).send({
+          statusCode: 409,
+          code: 'MOVE_CONFLICT',
+          message:
+            conflicts.length === 1
+              ? `文档「${first.docTitle}」刚刚已被 ${first.movedByName} 移至「${firstPathLabel}」`
+              : `有 ${conflicts.length} 份文档的归属刚刚已被其他成员变更（如「${first.docTitle}」已被 ${first.movedByName} 移至「${firstPathLabel}」）`,
+          conflicts,
+          currentParentFolderId: first.currentParentFolderId,
+          currentOrgPath: first.currentOrgPath,
+          movedByName: first.movedByName,
+        });
+      }
+    }
+
+    const movableIds = lockedDocs.rows.map((r) => r.id);
+    const movableTitles = lockedDocs.rows.map((r) => r.title);
+    let movedCount = 0;
+    if (movableIds.length > 0) {
+      const upd = await client.query(
+        `UPDATE documents
+            SET parent_folder_id = $1, updated_by = $2, updated_at = now()
+          WHERE id = ANY($3::uuid[])`,
+        [targetNodeId, user.id, movableIds],
+      );
+      movedCount = upd.rowCount ?? 0;
+    }
+
+    await client.query('COMMIT');
+
+    const allNodes = await fetchWorkspaceOrgNodes();
+    const pathMap = buildOrgPathMap(allNodes);
+    const orgPath = targetNodeId ? (pathMap.get(targetNodeId) ?? []) : [];
+
+    if (movedCount > 0) {
+      broadcastWorkspaceEvent({
+        type: 'doc.moved',
+        docIds: movableIds,
+        docTitles: movableTitles,
+        parentFolderId: targetNodeId,
+        orgPath,
+        actorId: user.id,
+        actorName: user.name,
+        ts: Date.now(),
+      });
+    }
+
+    return { ok: true, movedCount, parentFolderId: targetNodeId, orgPath };
+  } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
+    if (err?.code === '23503') {
+      return reply.code(409).send({
+        statusCode: 409,
+        code: 'ORG_NODE_DELETED',
+        message: '目标部门或目录刚被其他成员删除，请刷新组织架构后重试',
+      });
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
 });
 
 app.get<{ Params: { docId: string } }>('/api/docs/:docId/open', async (req) => {
@@ -714,8 +956,14 @@ app.get<{ Params: { docId: string } }>('/api/docs/:docId/open', async (req) => {
 
 app.patch<{
   Params: { docId: string };
-  Body: { title?: string; isStarred?: boolean; parentFolderId?: string | null };
-}>('/api/docs/:docId', async (req) => {
+  Body: {
+    title?: string;
+    isStarred?: boolean;
+    parentFolderId?: string | null;
+    expectedParentFolderId?: string | null;
+    forceMove?: boolean;
+  };
+}>('/api/docs/:docId', async (req, reply) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
   const { docId } = req.params;
   await requireDocRole(docId, user.id, ['owner', 'editor']);
@@ -737,25 +985,137 @@ app.patch<{
     sets.push(`is_starred = $${values.length}`);
   }
 
-  if (req.body && 'parentFolderId' in req.body) {
-    const nextParentId = await normalizeValidOrgNodeId(req.body.parentFolderId ?? null);
+  const hasMove = Boolean(req.body && 'parentFolderId' in req.body);
+  let nextParentId: string | null = null;
+  if (hasMove) {
+    const rawTarget = req.body?.parentFolderId ?? null;
+    if (rawTarget !== null && rawTarget !== '' && !UUID_RE.test(rawTarget)) {
+      throw Object.assign(new Error('组织节点 ID 格式无效'), { statusCode: 400 });
+    }
+    nextParentId = rawTarget === '' ? null : rawTarget;
     values.push(nextParentId);
     sets.push(`parent_folder_id = $${values.length}`);
   }
 
-  const res = await pool.query<{ title: string; is_starred: boolean; parent_folder_id: string | null }>(
-    `UPDATE documents SET ${sets.join(', ')} WHERE id = $1 AND deleted_at IS NULL RETURNING title, is_starred, parent_folder_id`,
-    values,
-  );
-  if (!res.rows[0]) {
-    throw Object.assign(new Error('文档不存在'), { statusCode: 404 });
+  const hasExpectedFolder = Boolean(req.body && 'expectedParentFolderId' in req.body);
+  const forceMove = Boolean(req.body?.forceMove);
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // Lock rank 1: FOR KEY SHARE on target org node
+    if (hasMove && nextParentId !== null) {
+      const nodeCheck = await client.query(
+        `SELECT id FROM org_nodes WHERE id = $1 AND workspace_id = $2 FOR KEY SHARE`,
+        [nextParentId, DEFAULT_WORKSPACE_ID],
+      );
+      if (nodeCheck.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return reply.code(409).send({
+          statusCode: 409,
+          code: 'ORG_NODE_DELETED',
+          message: '目标部门或目录刚被其他成员删除，请刷新组织架构后重试',
+        });
+      }
+    }
+
+    // Lock rank 2: lock target document row FOR UPDATE
+    const curRes = await client.query<{
+      id: string;
+      title: string;
+      parent_folder_id: string | null;
+      updated_by: string | null;
+      updated_at: string;
+      moved_by_name: string | null;
+    }>(
+      `SELECT d.id, d.title, d.parent_folder_id, d.updated_by, d.updated_at, u.name AS moved_by_name
+         FROM documents d
+         LEFT JOIN users u ON u.id = d.updated_by
+        WHERE d.id = $1 AND d.deleted_at IS NULL
+        FOR UPDATE OF d`,
+      [docId],
+    );
+    const cur = curRes.rows[0];
+    if (!cur) {
+      await client.query('ROLLBACK');
+      throw Object.assign(new Error('文档不存在'), { statusCode: 404 });
+    }
+
+    // Optimistic concurrency guard for concurrent document migration
+    if (hasMove && hasExpectedFolder && !forceMove) {
+      const expected = req.body?.expectedParentFolderId ?? null;
+      if ((cur.parent_folder_id ?? null) !== expected) {
+        const allNodes = await fetchWorkspaceOrgNodes();
+        const pathMap = buildOrgPathMap(allNodes);
+        const currentOrgPath = cur.parent_folder_id ? (pathMap.get(cur.parent_folder_id) ?? []) : [];
+        const pathLabel = currentOrgPath.length > 0 ? currentOrgPath.join(' / ') : '未归类文档';
+        const movedByName = cur.moved_by_name ?? '其他成员';
+        await client.query('ROLLBACK');
+        return reply.code(409).send({
+          statusCode: 409,
+          code: 'MOVE_CONFLICT',
+          message: `文档「${cur.title}」刚刚已被 ${movedByName} 移至「${pathLabel}」`,
+          docId: cur.id,
+          docTitle: cur.title,
+          currentParentFolderId: cur.parent_folder_id,
+          currentOrgPath,
+          movedById: cur.updated_by,
+          movedByName,
+          updatedAt: cur.updated_at,
+        });
+      }
+    }
+
+    const res = await client.query<{
+      title: string;
+      is_starred: boolean;
+      parent_folder_id: string | null;
+      updated_at: string;
+    }>(
+      `UPDATE documents SET ${sets.join(', ')} WHERE id = $1 AND deleted_at IS NULL RETURNING title, is_starred, parent_folder_id, updated_at`,
+      values,
+    );
+    await client.query('COMMIT');
+
+    const row = res.rows[0];
+    const allNodes = await fetchWorkspaceOrgNodes();
+    const pathMap = buildOrgPathMap(allNodes);
+    const orgPath = row.parent_folder_id ? (pathMap.get(row.parent_folder_id) ?? []) : [];
+
+    broadcastWorkspaceEvent({
+      type: hasMove ? 'doc.moved' : 'doc.updated',
+      docId,
+      docIds: [docId],
+      docTitles: [row.title],
+      parentFolderId: row.parent_folder_id,
+      orgPath,
+      actorId: user.id,
+      actorName: user.name,
+      ts: Date.now(),
+    });
+
+    return {
+      ok: true,
+      title: row.title,
+      isStarred: row.is_starred,
+      parentFolderId: row.parent_folder_id,
+      orgPath,
+      updatedAt: row.updated_at,
+    };
+  } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
+    if (err?.code === '23503') {
+      return reply.code(409).send({
+        statusCode: 409,
+        code: 'ORG_NODE_DELETED',
+        message: '目标部门或目录刚被其他成员删除，请刷新组织架构后重试',
+      });
+    }
+    throw err;
+  } finally {
+    client.release();
   }
-  return {
-    ok: true,
-    title: res.rows[0].title,
-    isStarred: res.rows[0].is_starred,
-    parentFolderId: res.rows[0].parent_folder_id,
-  };
 });
 
 // Soft delete -> move to Recycle Bin
@@ -775,6 +1135,13 @@ app.delete<{ Params: { docId: string } }>('/api/docs/:docId', async (req) => {
   }
 
   await callCollabInternal(`/internal/docs/${docId}/close-room`, {});
+  broadcastWorkspaceEvent({
+    type: 'doc.deleted',
+    docId,
+    actorId: user.id,
+    actorName: user.name,
+    ts: Date.now(),
+  });
   return { ok: true };
 });
 
@@ -793,6 +1160,13 @@ app.post<{ Params: { docId: string } }>('/api/docs/:docId/recover', async (req) 
   if (res.rowCount === 0) {
     throw Object.assign(new Error('回收站中未找到该文档'), { statusCode: 404 });
   }
+  broadcastWorkspaceEvent({
+    type: 'doc.restored',
+    docId,
+    actorId: user.id,
+    actorName: user.name,
+    ts: Date.now(),
+  });
   return { ok: true };
 });
 
