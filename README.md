@@ -2,111 +2,186 @@
 
 # Online Edit Office · 云协办公
 
-**100% 纯宽松开源协议（MIT / Apache-2.0 / BSD）的多人实时协同办公全家桶（Word / Excel / PPT / PDF）**
+**100% 纯宽松开源协议（MIT / Apache-2.0 / BSD）的企业级多人实时协同办公全家桶**
 
-[简体中文](./README.md) | [English](./README.en.md)
+*Word 协同文档 · Excel 公式表格（独立 Worker + 10 套开源模板）· PPT 矢量演示 · PDF 阅读批注*
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg)](https://nodejs.org/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6.svg)](https://www.typescriptlang.org/)
-[![Yjs CRDT](https://img.shields.io/badge/CRDT-Yjs%20%2B%20Hocuspocus-7C3AED.svg)](https://yjs.dev/)
+[简体中文](./README.md) · [English](./README.en.md)
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
+[![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-纯宽松开源协议矩阵)
+[![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6.svg?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![Yjs CRDT](https://img.shields.io/badge/CRDT-Yjs%20%2B%20Hocuspocus-7C3AED.svg?style=flat-square)](https://yjs.dev/)
+[![PRs Welcome](https://img.shields.io/badge/PRs-Welcome-F59E0B.svg?style=flat-square)](#-参与贡献)
+
+<p>
+  <a href="#-界面预览">界面预览</a> •
+  <a href="#-核心特性">核心特性</a> •
+  <a href="#-系统架构">系统架构</a> •
+  <a href="#-多人并发压测数据">并发压测</a> •
+  <a href="#-快速开始">快速开始</a> •
+  <a href="#-纯宽松开源协议矩阵">协议矩阵</a>
+</p>
+
+<br />
+
+<img src="./docs/screenshots/ppt-workspace.png" alt="Online Edit Office 工作台全景与 PPT 矢量演示" width="100%" />
 
 </div>
 
 ---
 
-## 项目简介
+## ✨ 为什么选择 Online Edit Office？
 
-**Online Edit Office（云协办公）** 是一套面向企业与团队自托管的高性能在线多人协同办公平台，完整覆盖 **Word 文档、Excel 电子表格、PPT 演示文稿、PDF 批注阅读器** 四大办公引擎。
+企业自建在线协同办公平台时，常常面临两大痛点：**商业闭源套件授权昂贵**，或 **AGPL/SSPL 协议带来闭源二次开发传染风险**。
 
-全栈严格选用 **纯宽松开源协议（MIT / Apache-2.0 / BSD-3-Clause / ISC / PostgreSQL License）**，零 AGPL/GPL/SSPL 传染风险与商业插件绑定；以 **本机桌面软件级 1:1 高保真排版还原与 60FPS 流畅度** 为核心目标，内置 CRDT 无冲突协同、独立 Web Worker 公式计算、10 套开源企业级 Excel 模板、历史快照与纪元号（Epoch）防污染安全回滚。
+**Online Edit Office（云协办公）** 从底层存储到前端四大引擎，**100% 严选 MIT / Apache-2.0 / BSD-3-Clause / ISC / PostgreSQL License 纯宽松开源组件**，无任何 GPL/AGPL 传染风险或商业插件绑定；以 **「本机桌面办公软件级 1:1 高保真还原 + 60FPS 流畅协同」** 为设计基准，开箱即可用于企业私有化部署与二次集成。
 
----
-
-## 核心特性
-
-### 1. 四大高保真协同办公引擎
-
-- **Word 协同文档（TipTap OSS + 自研高保真 `.docx` 解析/导出）**
-  - 支持真实 **A4 纸张视图** / 流式视图切换、缩放（75%–150%）、可折叠 **左侧文档大纲**（点击平滑跳转）与实时字数统计。
-  - 原生 OOXML `.docx` 高保真导入与导出，保留样式继承、字体/字号/文字色/荧光高亮、下划线/上下标、段落对齐/首行缩进/行距、超链接、分页符、合并单元格（`colspan`/`rowspan`）与底纹表格、内嵌高清图片（转存 S3）。
-  - 结合 CSS `content-visibility: auto` 与节流大纲解析，十万字长文档多人并发编辑仍流畅不卡顿。
-- **Excel 协同表格（Univer OSS + 独立公式 Web Worker + 10 套开源企业模板）**
-  - 公式引擎运行于独立 **Web Worker** 线程，结合 `requestAnimationFrame` 增量帧同步，五万单元格 + 万级动态公式下滚动与输入保持桌面级响应。
-  - 支持 `.xlsx` 高保真导入与导出（保留填充色、字体、对齐、边框、数字/货币格式、列宽、行高与冻结窗格）。
-  - **内置 10 套纯 MIT 开源中文企业级多表公式模板**：项目进度甘特图、年度部门预算看板、团队 OKR/KPI 考核、销售漏斗 CRM、仓储安全库存预警、研发 Bug 追踪、员工考勤薪资表、商业项目报价单、产线 OEE 日报、团队周排班表（含跨表 `SUMIF`/`COUNTIF`/`IF` 动态公式）。
-- **PPT 协同演示（自研 Yjs 矢量幻灯片引擎 + 1:1 `.pptx` 解析/导出）**
-  - 完整还原真实 `.pptx` 宽屏版式、母版/主题色、矢量形状（六边形/箭头/圆角卡片/流程连线）、内嵌柱状图 SVG、图片裁剪（`srcRect`）、合并单元格表格与逐边边框、页内超链接跳转与演讲者备注。
-  - 支持左侧微缩预览条、快捷键操控、**F5 全屏演示放映** 与标准 `.pptx` 导出。
-- **PDF 协同阅读与批注（PDF.js + `pdf-lib` 矢量固化导出）**
-  - **连续多页视口虚拟化滚动**（`IntersectionObserver` 按需挂载画布，百页 PDF 仅常驻 2–4 个活跃画布）+ 单页模式切换。
-  - 左侧懒加载 **缩略图导航**（带每页批注数角标）与 **原生书签目录**、**原生文本层（`TextLayer`）划选复制**、`Ctrl+F` 跨页全文检索、适应宽度、`Ctrl+滚轮` 缩放、90° 旋转。
-  - 支持多人实时高亮、手绘墨迹（Ramer-Douglas-Peucker 路径抽稀）与中文便利贴批注，并提供 **无批注原件 PDF / 含协同批注 PDF** 双模式导出。
-
-### 2. 企业级多人协同与数据可靠性架构
-
-- **统一 `Y.Doc` 契约与单人隔离撤销**：所有引擎共用单根 `Y.Doc`（`prosemirror` / `workbook` / `slides` / `pdfLayers` / `comments`），基于 `Y.UndoManager` 实现互不干扰的单人撤销/重做。
-- **服务端字段级 RBAC 防越权**：支持 `所有者 / 编辑者 / 评论者 / 仅查看` 四级权限；服务端 `beforeHandleMessage` 实时解析 Yjs 更新包，严禁评论者越权篡改正文。
-- **L1 微批 WAL + L2 Zstd 压缩快照 + Epoch 安全回滚**：高频写入经微批 WAL 落盘与自动 Zstd 压实；版本回滚时自动创建保护点并晋升文档纪元号（Epoch），广播强制在线客户端平滑切换，杜绝离线旧缓存覆盖回滚结果。
-- **离线编辑与自动保存感知**：集成 `y-indexeddb` 按用户隔离本地缓存，顶部实时展示「已自动保存 / 同步中 / 离线已存本地」状态，支持 `Ctrl+S` 主动打点与全套桌面快捷键。
-- **批量导入与回收站**：支持 `.docx` / `.xlsx` / `.pptx` / `.pdf` 拖拽批量上传解析，以及软删除、回收站恢复与永久清理。
-
----
-
-## 技术栈与纯宽松协议清单
-
-| 模块 | 核心组件 | 开源协议 |
+| 对比维度 | Online Edit Office（云协办公） | 常见 AGPL / 商业云文档方案 |
 | :--- | :--- | :--- |
-| 前端框架与构建 | React 19 + TypeScript + Vite 6 | MIT |
-| 协同 CRDT 与同步 | Yjs + Hocuspocus OSS + y-indexeddb | MIT |
-| Word 引擎 | TipTap OSS + ProseMirror + JSZip + Saxes | MIT / ISC |
-| Excel 引擎 | Univer OSS (`@univerjs/presets`) + ExcelJS | Apache-2.0 / MIT |
-| PPT 引擎 | 自研 Yjs 矢量引擎 + PptxGenJS + JSZip + Saxes | MIT / ISC |
-| PDF 引擎 | PDF.js (`pdfjs-dist`) + `pdf-lib` | Apache-2.0 / MIT |
-| 后端 API 与存储 | Fastify 5 + PostgreSQL 16 + Valkey 8 + SeaweedFS (S3) | MIT / PostgreSQL / BSD-3-Clause / Apache-2.0 |
+| **开源协议合规性** | **100% 纯宽松协议（MIT / Apache-2.0 / BSD）**，可自由商用与闭源二次开发 | 常见 AGPLv3 / SSPL 传染限制或商业 License 收费 |
+| **办公全家桶覆盖** | **Word + Excel + PPT + PDF** 单仓库统一 CRDT 协同 | 往往需要多套异构服务拼装 |
+| **前端计算与流畅度** | Excel 独立 **Web Worker 公式线程** + PDF 百页虚拟化 + Word `content-visibility` | 主线程计算易在大表格/长文档下掉帧卡顿 |
+| **安全与版本可靠** | 服务端 **Yjs 二进制字段级 RBAC 防越权** + **Epoch 纪元号防污染回滚** | 依赖前端禁用态，易被篡改或离线覆盖回滚 |
+| **私有化部署成本** | 单条 Docker Compose 命令拉起（PostgreSQL + Valkey + SeaweedFS） | 依赖庞大微服务集群与高内存占用 |
 
 ---
 
-## 多人并发压测表现
+## 📸 界面预览
 
-在单机开发环境下执行 [multi-user-complex-stress.mjs](benchmarks/multi-user-complex-stress.mjs)（25 人并发 × 复杂重负载文档）的实测数据：
+### 1. Word 1:1 高保真 A4 排版与实时大纲
+支持真实 A4 纸张视图、可折叠左侧文档大纲跳转、字号/配色/荧光高亮/超链接、合并单元格与底纹表格、分页符及原生 `.docx` 高保真导入导出。
 
-| 引擎 | 压测复杂数据规模 | 并发人数 | 吞吐 (ops/s) | 端到端 p50 延迟 | 端到端 p95 延迟 | 100% 状态收敛 |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Word** | 150 富文本段落 + 10 表格（约 1.6 万字） | 25 | 1,136.3 | **3.67 ms** | 7.45 ms | ✅ |
-| **Excel** | 50,000+ 单元格 + 10,000+ 动态公式（2 表） | 25 | 1,327.5 | **1.32 ms** | 2.18 ms | ✅ |
-| **PPT** | 20 页 × 40 矢量元素（800+ 节点） | 25 | 209.2 | **7.35 ms** | 10.23 ms | ✅ |
-| **PDF** | 预置 600 条高亮与中文便利贴批注 | 25 | 1,111.3 | **1.22 ms** | 2.24 ms | ✅ |
+<img src="./docs/screenshots/word-editor.png" alt="Word 高保真 A4 排版与文档大纲" width="100%" />
 
-> 在 URL 后追加 `?perf=1`（如 `http://localhost:4120/?perf=1`）可开启内置实时性能探针，实时查看帧率（FPS）、主线程长任务（>50ms）、远端同步帧与 JS 堆内存。
+### 2. Excel 独立公式线程表格 & 10 套开源企业模板库
+公式计算运行在独立 Web Worker 线程中，支持 50,000+ 单元格与跨表动态公式（`SUMIF`/`COUNTIF`/`IF`）实时联动，并内置 10 套纯 MIT 开源中文企业级多表模板一键创建。
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="./docs/screenshots/excel-dashboard.png" alt="Excel 预算看板与动态公式" width="100%" />
+      <p align="center"><sub>Excel 多表联动预算看板（货币/百分比/风控预警公式）</sub></p>
+    </td>
+    <td width="50%">
+      <img src="./docs/screenshots/excel-templates.png" alt="Excel 开源企业级模板库（10 套）" width="100%" />
+      <p align="center"><sub>内置 10 套纯 MIT 开源中文企业级 Excel 模板库</sub></p>
+    </td>
+  </tr>
+</table>
+
+### 3. PDF 连续多页虚拟化阅读器 & 多人协同批注
+支持百页 PDF 视口虚拟化流畅滚动、左侧缩略图（含批注角标）与原生书签目录、原生文本层划选复制、`Ctrl+F` 跨页全文检索、实时高亮/墨迹/中文便利贴批注，以及 **「无批注原件 / 含批注固化版」双模式导出**。
+
+<img src="./docs/screenshots/pdf-reader.png" alt="PDF 连续多页阅读与协同批注" width="100%" />
 
 ---
 
-## 目录结构
+## 🚀 核心特性
 
-```text
-online-edit-office/
-├── apps/
-│   ├── api/                 # Fastify API：文档 CRUD、RBAC 权限、高保真文件导入、快照与 Epoch 回滚
-│   ├── collab/              # Hocuspocus 协同节点：鉴权防越权、L1 微批 WAL、L2 Zstd 压实、Valkey 广播
-│   └── web/                 # React + Vite 协同工作台（默认端口 4120）与独立公式 Web Worker
-├── packages/
-│   └── shared-schema/       # 统一 Y.Doc 契约、Univer/Slide/PDF 桥接模型、10 套 Excel 模板与权限校验
-├── infra/
-│   ├── docker-compose.yml   # PostgreSQL 16 + Valkey 8 + SeaweedFS (S3)
-│   ├── migrations/          # SQL 数据库初始化与升级迁移脚本
-│   └── scripts/             # 数据库迁移与本地基础设施启停脚本
-└── benchmarks/              # 四引擎多人并发压测与重负载种子数据脚本
+### 四大高保真协同引擎
+
+- **📝 Word 协同文档（TipTap OSS + 自研 OOXML `.docx` 解析/导出）**
+  - 真实 **A4 纸张模式** / 流式模式切换、75%–150% 缩放、左侧 **自动文档大纲**（点击平滑滚动）与节流字数统计。
+  - 原生 `.docx` 解析保留样式继承（`styles.xml`）、字体/字号/文字色/荧光高亮、下划线/上下标、段落对齐/首行缩进/行距、超链接、分页符、合并单元格（`gridSpan`/`vMerge`）与底纹表格、内嵌高清图片（自动落盘 S3）。
+  - 结合 CSS `content-visibility: auto`，十万字超长文档边接收多人写入边打字仍保持 0 次长任务卡顿。
+- **📊 Excel 协同表格（Univer OSS + 独立公式 Web Worker + 10 套 MIT 模板）**
+  - 公式计算完全卸载至 **独立 Web Worker**，结合 `requestAnimationFrame` 增量帧同步，五万单元格 + 万级动态公式流畅操作。
+  - `.xlsx` 高保真导入与导出，保留单元格填充色、字体、对齐、边框、数字/货币格式、列宽、行高与冻结窗格。
+  - **10 套精选开源中文模板**：项目进度甘特图、年度部门预算看板、团队 OKR/KPI 考核、销售漏斗 CRM、仓储安全库存预警、研发 Bug 追踪、员工考勤薪资表、商业项目报价单、产线 OEE 日报、团队周排班表。
+- **📽️ PPT 协同演示（自研 Yjs 矢量幻灯片引擎 + 1:1 `.pptx` 解析/导出）**
+  - 完整还原宽屏 `.pptx` 母版/主题色、渐变背景、矢量图形（六边形/箭头/圆角卡片/流程连线）、内嵌柱状图 SVG、图片裁剪（`srcRect`）、逐边边框表格、页内超链接跳转与演讲者备注。
+  - 支持缩略图排序、拖拽微调、**F5 全屏演示放映** 与标准 `.pptx` 导出。
+- **📄 PDF 协同阅读与批注（PDF.js + `pdf-lib` 矢量固化导出）**
+  - **连续多页视口虚拟化滚动**（`IntersectionObserver` 按需挂载，百页 PDF 仅常驻 2 个画布）与单页模式切换。
+  - 懒加载缩略图（带批注数角标）、原生 PDF 书签目录、原生 `TextLayer` 文本划选复制、`Ctrl+F` 跨页搜索、适应宽度、`Ctrl+滚轮` 缩放、90° 旋转。
+  - 多人实时高亮、手绘墨迹（Ramer-Douglas-Peucker 路径抽稀）与中文便利贴，支持 **无批注原件 PDF / 含批注固化版 PDF** 双模式导出。
+
+### 企业级多人协同与数据可靠性
+
+- **统一 `Y.Doc` 契约与单人隔离撤销**：所有引擎共用单根 `Y.Doc`（`prosemirror` / `workbook` / `slides` / `pdfLayers` / `comments`），基于 `Y.UndoManager` 保证多人同时编辑时彼此撤销互不干扰。
+- **服务端二进制级 RBAC 防越权**：内置 `所有者 / 编辑者 / 评论者 / 仅查看` 四级角色；Hocuspocus 在 `beforeHandleMessage` 中解析 Yjs 更新包，严禁评论者修改正文命名空间。
+- **L1 微批 WAL + L2 Zstd 压缩快照 + Epoch 安全回滚**：高频更新微批落盘并自动 Zstd 压实；版本回滚前自动创建保护点并晋升文档纪元号（`doc_epoch`），广播通知全体在线端平滑切换，彻底杜绝离线旧缓存回写覆盖。
+- **离线续写与保存态感知**：按 `user.id` 隔离的 `y-indexeddb` 本地持久化、顶部实时保存状态（已自动保存 / 同步中 / 离线已存本地）、`Ctrl+S` 主动打点、批量多格式拖拽上传与回收站管理。
+
+---
+
+## 🏛️ 系统架构
+
+```mermaid
+flowchart LR
+  subgraph Client["前端协同工作台 (React 19 + Vite 6 · Port 4120)"]
+    UI["统一工作台 / 快捷键 / 保存状态 / 权限管理"]
+    W["Word (TipTap + A4 + 大纲)"]
+    X["Excel (Univer + 公式 Web Worker)"]
+    P["PPT (自研 Yjs 矢量引擎 + F5 放映)"]
+    F["PDF (PDF.js 虚拟滚动 + TextLayer)"]
+    IDB["y-indexeddb (按用户隔离离线缓存)"]
+    UI --> W & X & P & F
+    W & X & P & F <--> IDB
+  end
+
+  subgraph Sync["实时协同同步层 (Hocuspocus OSS · Port 4101)"]
+    HP["WebSocket Gateway + JWT 鉴权"]
+    RBAC["服务端 Yjs 二进制字段级 RBAC 拦截"]
+    WAL["L1 微批 WAL + L2 Zstd 自动压实"]
+    HP --> RBAC --> WAL
+  end
+
+  subgraph API["业务控制面 (Fastify 5 · Port 4000)"]
+    REST["文档 CRUD / ACL / 批量高保真导入 / 模板库"]
+    SNAP["快照预览 & Epoch 纪元安全回滚"]
+  end
+
+  subgraph Infra["纯宽松协议基础设施层"]
+    PG[("PostgreSQL 16\n文档 / ACL / WAL / Zstd 快照")]
+    VK[("Valkey 8\n多节点 Pub/Sub 广播")]
+    S3[("SeaweedFS S3\n原件 / 媒体图片 / 大快照")]
+  end
+
+  Client <-->|"Yjs CRDT 增量帧 / Awareness 光标"| HP
+  Client <-->|"REST API / 上传导入 / 导出"| REST
+  WAL <--> PG
+  HP <--> VK
+  REST & SNAP <--> PG
+  REST & WAL <--> S3
 ```
 
 ---
 
-## 快速开始
+## ⚡ 多人并发压测数据
+
+以下数据均在单机本地环境使用 [benchmarks/multi-user-complex-stress.mjs](./benchmarks/multi-user-complex-stress.mjs) 实测获得，完整分析报告见压测脚本输出：
+
+### 1. 四引擎 25 人并发复杂数据压测（服务端同步与状态收敛）
+
+| 协同引擎 | 预置复杂数据规模 | 并发人数 | 并发吞吐 (ops/s) | 端到端 p50 延迟 | 端到端 p95 延迟 | Zstd 快照落盘 | 100% 状态收敛 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Word** (`.docx`) | 150 富文本段落 + 10 表格（约 16,000 字） | 25 人 | **1,136.3** | **3.67 ms** | 7.45 ms | 35.5 ms (`3.7 KB`) | ✅ 通过 |
+| **Excel** (`.xlsx`) | **50,000+ 单元格 + 10,000+ 动态公式**（2 表） | 25 人 | **1,327.5** | **1.32 ms** | 2.18 ms | 167.6 ms (`222.3 KB`) | ✅ 通过 |
+| **PPT** (`.pptx`) | 20 页 × 40 矢量节点（**800+ 元素**） | 25 人 | **209.2** | **7.35 ms** | 10.23 ms | 43.0 ms (`6.4 KB`) | ✅ 通过 |
+| **PDF** (`.pdf`) | 预置 **600 条高亮与中文便利贴批注** | 25 人 | **1,111.3** | **1.22 ms** | 2.24 ms | 53.0 ms (`16.6 KB`) | ✅ 通过 |
+
+### 2. 48 路实时洪峰下真实浏览器主线程流畅度实测
+
+同时开启 48 个外部 WebSocket 协作者（四引擎各 12 人，2 分钟内累计广播 **30,475 次**实时修改），通过内置 `?perf=1` 性能探针采集 Chromium 原生 `PerformanceObserver('longtask')` 指标：
+
+- **Word 十万字长文档**（13 人在线，6.8s 涌入 402 帧，同时滚屏 + 实时打字）：主线程长任务（>50ms）**0 次**，JS 堆 `149.2 MB`
+- **Excel 五万单元格公式表**（14 人在线，5.9s 涌入 346 帧，持续上下滚屏）：仅 5 次轻微调度（峰值仅 **65 ms**），无白屏无冻结，JS 堆 `120.4 MB`
+- **PDF 百页 + 五百批注**（连续虚拟滚动速翻 20 页）：主线程长任务（>50ms）**0 次**，常驻画布仅 **2 个**，JS 堆 `115.8 MB`
+- **PPT 百页超大型演示文稿**（缩略图快速切页）：切页期主线程长任务 **0 次**，JS 堆 `115.6 MB`
+
+> 💡 **内置实时性能探针**：在任意文档 URL 后拼接 `?perf=1`（如 `http://localhost:4120/?perf=1`），即可在右下角开启实时渲染监控面板，查看 FPS、P95/Max 帧耗时、LongTask 次数、远端同步帧数与 JS 堆内存。
+
+---
+
+## 🛠️ 快速开始
 
 ### 环境要求
 
-- **Node.js 22+（推荐 Node.js 24，原生支持 Zstandard 压缩）**
-- **Docker & Docker Compose**（或本地 PostgreSQL 16 + SeaweedFS S3，Valkey 可选）
+- **Node.js 22+**（强烈推荐 **Node.js 24**，原生支持 Zstandard 压缩）
+- **Docker & Docker Compose**（或本机安装 PostgreSQL 16 + SeaweedFS S3，单节点部署时 Valkey 可选）
 
 ### 一键启动
 
@@ -116,41 +191,80 @@ git clone https://github.com/Alvin0209/online-edit-office.git
 cd online-edit-office
 npm ci
 
-# 2. 生成本地环境变量配置（请勿将包含生产密钥的 .env 提交至仓库）
+# 2. 复制本地环境配置模板（请勿将含真实生产密钥的 .env 提交至版本库）
 cp .env.example .env
 
-# 3. 启动基础设施（PostgreSQL 16 + Valkey 8 + SeaweedFS S3）
+# 3. 启动纯宽松协议基础设施（PostgreSQL 16 + Valkey 8 + SeaweedFS S3）
 npm run infra:up
 
-# 4. 执行数据库迁移
+# 4. 执行数据库 Schema 迁移
 npm run db:migrate
 
-# 5. 构建共享模块并同时启动 Web / API / Collab 服务
+# 5. 构建共享内核并同时启动 Web / API / Collab 三个服务
 npm run dev
 ```
 
 启动完成后，打开浏览器访问 **[http://localhost:4120](http://localhost:4120)**。
 
-> 提示：可同时打开多个浏览器标签页，并在左侧切换演示身份（所有者 / 编辑者 / 评论者 / 仅查看），直接体验多人实时光标跟随、评论者防越权拦截、断网离线续写与历史版本安全回滚。
+> **多人协同快速体验**：打开 2 个以上浏览器标签页，在左侧顶部下拉菜单切换演示身份（`张明（所有者）` / `李华（编辑者）` / `王芳（评论者）` / `赵敏（仅查看）`），即可直观体验实时多光标、单人隔离撤销、评论者防越权拦截、模拟断网离线续写与 Epoch 版本回滚。
 
-### 构建、测试与压测
+### 常用命令
 
 ```bash
-# 全量 TypeScript 编译与前端生产打包
-npm run build
-
-# 运行共享内核 Vitest 单元测试
-npm test
-
-# 运行四引擎 25 人并发复杂数据压测（需先启动服务）
-node benchmarks/multi-user-complex-stress.mjs
-
-# 停止 Docker 基础设施
-npm run infra:down
+npm run build                               # 全工作区 TypeScript 编译与前端生产构建
+npm test                                    # 运行 shared-schema Vitest 单元测试
+node benchmarks/collab-load-test.mjs        # 全链路 E2E 协同与 Epoch 回滚验证
+node benchmarks/multi-user-complex-stress.mjs  # 四引擎 25 人并发复杂数据压测
+npm run infra:down                          # 停止 Docker 基础设施
 ```
 
 ---
 
-## 开源协议
+## 📦 目录结构
 
-本项目基于 [MIT License](./LICENSE) 开源，可自由用于学习、二次开发与商业项目部署。
+```text
+online-edit-office/
+├── apps/
+│   ├── api/                 # Fastify 5 API：文档 CRUD、RBAC、OOXML/PDF 高保真导入、快照与 Epoch 回滚
+│   ├── collab/              # Hocuspocus 协同节点：字段级鉴权、L1 微批 WAL、L2 Zstd 压实、Valkey 广播
+│   └── web/                 # React 19 + Vite 6 协同工作台（端口 4120）与独立公式 Web Worker
+├── packages/
+│   └── shared-schema/       # 统一 Y.Doc 契约、Univer/Slide/PDF 桥接、10 套 Excel 模板与权限校验内核
+├── infra/
+│   ├── docker-compose.yml   # PostgreSQL 16 + Valkey 8 + SeaweedFS S3（支持 DATA_DIR 自定义路径）
+│   ├── migrations/          # SQL 数据库初始化与增量迁移脚本
+│   └── scripts/             # 数据库迁移与本地基础设施脚本
+├── benchmarks/              # 四引擎多人并发压测、重负载灌数与协同收敛测试脚本
+└── docs/screenshots/        # README 展示截图资源
+```
+
+---
+
+## 📜 纯宽松开源协议矩阵
+
+| 层级 | 核心开源项目 | 开源协议 |
+| :--- | :--- | :---: |
+| 前端框架与工程化 | React 19 · TypeScript · Vite 6 · Lucide Icons | MIT / ISC |
+| 实时协同 CRDT | Yjs · Hocuspocus OSS · y-indexeddb | MIT |
+| Word 文档引擎 | TipTap OSS · ProseMirror · JSZip · Saxes | MIT / ISC |
+| Excel 电子表格引擎 | Univer OSS (`@univerjs/presets`) · ExcelJS | Apache-2.0 / MIT |
+| PPT 演示引擎 | 自研 Yjs 矢量引擎 · PptxGenJS · JSZip · Saxes | MIT / ISC |
+| PDF 阅读与批注 | PDF.js (`pdfjs-dist`) · `pdf-lib` | Apache-2.0 / MIT |
+| 后端服务与存储 | Fastify 5 · PostgreSQL 16 · Valkey 8 · SeaweedFS (S3) | MIT / PostgreSQL / BSD-3-Clause / Apache-2.0 |
+
+---
+
+## 🤝 参与贡献
+
+欢迎提交 Issue、Feature Request 或 Pull Request！
+
+1. Fork 本仓库并创建特性分支（`git checkout -b feat/amazing-feature`）
+2. 保持严格 TypeScript 风格，提交前确保 `npm run build` 与 `npm test` 全部通过
+3. 所有新增第三方依赖**必须遵守纯宽松开源协议（MIT / Apache-2.0 / BSD / ISC）**
+4. 提交 Pull Request 并附上改动说明与界面截图
+
+---
+
+## 📄 开源协议
+
+本项目基于 **[MIT License](./LICENSE)** 开源，欢迎自由使用、二次开发与企业私有化部署。如果这个项目对你有帮助，欢迎点一个 ⭐ **Star** 支持！
