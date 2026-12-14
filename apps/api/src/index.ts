@@ -8,6 +8,8 @@ import {
   type DocRole,
   type DocType,
   EXCEL_TEMPLATES,
+  type OrgNodeDto,
+  type OrgNodeType,
   STATELESS_EVENTS,
   extractAssetManifest,
   extractPlainTextExcerpt,
@@ -19,6 +21,7 @@ import {
   stripFileExtension,
 } from './file-importer.js';
 import {
+  DEFAULT_WORKSPACE_ID,
   SEED_USERS,
   callCollabInternal,
   createDocumentWithInitialSnapshot,
@@ -60,6 +63,63 @@ interface AuthUser {
 }
 
 const VALID_DOC_TYPES: DocType[] = ['doc', 'sheet', 'slide', 'pdf'];
+const VALID_ORG_NODE_TYPES: OrgNodeType[] = ['department', 'team', 'folder'];
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+interface RawOrgNodeRow {
+  id: string;
+  parent_id: string | null;
+  name: string;
+  node_type: OrgNodeType;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+async function fetchWorkspaceOrgNodes(): Promise<RawOrgNodeRow[]> {
+  const res = await pool.query<RawOrgNodeRow>(
+    `SELECT id, parent_id, name, node_type, sort_order, created_at, updated_at
+       FROM org_nodes
+      WHERE workspace_id = $1
+      ORDER BY sort_order ASC, created_at ASC`,
+    [DEFAULT_WORKSPACE_ID],
+  );
+  return res.rows;
+}
+
+function buildOrgPathMap(nodes: RawOrgNodeRow[]): Map<string, string[]> {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const cache = new Map<string, string[]>();
+  const resolve = (id: string, guard = new Set<string>()): string[] => {
+    const cached = cache.get(id);
+    if (cached) return cached;
+    const node = byId.get(id);
+    if (!node || guard.has(id)) return [];
+    guard.add(id);
+    const path = node.parent_id ? [...resolve(node.parent_id, guard), node.name] : [node.name];
+    cache.set(id, path);
+    return path;
+  };
+  for (const n of nodes) {
+    resolve(n.id);
+  }
+  return cache;
+}
+
+async function normalizeValidOrgNodeId(raw?: string | null): Promise<string | null> {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (!UUID_RE.test(raw)) {
+    throw Object.assign(new Error('组织节点 ID 格式无效'), { statusCode: 400 });
+  }
+  const check = await pool.query(
+    `SELECT id FROM org_nodes WHERE id = $1 AND workspace_id = $2`,
+    [raw, DEFAULT_WORKSPACE_ID],
+  );
+  if (check.rowCount === 0) {
+    throw Object.assign(new Error('指定的组织部门或目录不存在'), { statusCode: 404 });
+  }
+  return raw;
+}
 
 const DEFAULT_TITLES: Record<DocType, string> = {
   doc: '未命名 Word 文档',
@@ -108,12 +168,271 @@ app.get('/api/users', async () => {
   return { users: res.rows };
 });
 
+// ============================================================================
+// Organization Architecture Tree (Department -> Team -> Folder)
+// ============================================================================
+app.get('/api/org-nodes', async (req) => {
+  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  const rawNodes = await fetchWorkspaceOrgNodes();
+
+  const countRes = await pool.query<{ parent_folder_id: string | null; cnt: string }>(
+    `SELECT d.parent_folder_id, COUNT(*)::text AS cnt
+       FROM documents d
+       JOIN doc_acl a ON a.doc_id = d.id AND a.user_id = $1
+      WHERE d.workspace_id = $2 AND d.deleted_at IS NULL
+      GROUP BY d.parent_folder_id`,
+    [user.id, DEFAULT_WORKSPACE_ID],
+  );
+
+  const directCountMap = new Map<string, number>();
+  let unassignedDocCount = 0;
+  let allDocCount = 0;
+
+  for (const row of countRes.rows) {
+    const c = Number(row.cnt) || 0;
+    allDocCount += c;
+    if (row.parent_folder_id) {
+      directCountMap.set(row.parent_folder_id, c);
+    } else {
+      unassignedDocCount += c;
+    }
+  }
+
+  // Compute recursive subtree doc count cleanly in O(N)
+  const childrenMap = new Map<string, string[]>();
+  for (const n of rawNodes) {
+    if (n.parent_id) {
+      const arr = childrenMap.get(n.parent_id) ?? [];
+      arr.push(n.id);
+      childrenMap.set(n.parent_id, arr);
+    }
+  }
+  const totalCache = new Map<string, number>();
+  const calcTotal = (id: string, guard = new Set<string>()): number => {
+    const hit = totalCache.get(id);
+    if (hit !== undefined) return hit;
+    if (guard.has(id)) return 0;
+    guard.add(id);
+    let sum = directCountMap.get(id) ?? 0;
+    for (const childId of childrenMap.get(id) ?? []) {
+      sum += calcTotal(childId, guard);
+    }
+    totalCache.set(id, sum);
+    return sum;
+  };
+
+  const nodes: OrgNodeDto[] = rawNodes.map((n) => ({
+    id: n.id,
+    parentId: n.parent_id,
+    name: n.name,
+    nodeType: n.node_type,
+    sortOrder: n.sort_order,
+    directDocCount: directCountMap.get(n.id) ?? 0,
+    totalDocCount: calcTotal(n.id),
+    createdAt: n.created_at,
+    updatedAt: n.updated_at,
+  }));
+
+  return { nodes, allDocCount, unassignedDocCount };
+});
+
+app.post<{
+  Body: {
+    name?: string;
+    parentId?: string | null;
+    nodeType?: OrgNodeType;
+  };
+}>('/api/org-nodes', async (req, reply) => {
+  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  const name = (req.body?.name ?? '').trim();
+  if (!name) {
+    throw Object.assign(new Error('组织/目录名称不能为空'), { statusCode: 400 });
+  }
+  const parentId = await normalizeValidOrgNodeId(req.body?.parentId ?? null);
+
+  let nodeType: OrgNodeType =
+    req.body?.nodeType && VALID_ORG_NODE_TYPES.includes(req.body.nodeType)
+      ? req.body.nodeType
+      : 'department';
+
+  if (!req.body?.nodeType && parentId) {
+    const parentRow = await pool.query<{ node_type: OrgNodeType }>(
+      `SELECT node_type FROM org_nodes WHERE id = $1`,
+      [parentId],
+    );
+    const pType = parentRow.rows[0]?.node_type;
+    nodeType = pType === 'department' ? 'team' : 'folder';
+  }
+
+  const maxSortRes = await pool.query<{ max_sort: number }>(
+    `SELECT COALESCE(MAX(sort_order), 0) AS max_sort
+       FROM org_nodes
+      WHERE workspace_id = $1 AND parent_id IS NOT DISTINCT FROM $2`,
+    [DEFAULT_WORKSPACE_ID, parentId],
+  );
+  const sortOrder = (maxSortRes.rows[0]?.max_sort ?? 0) + 10;
+  const id = crypto.randomUUID();
+
+  const res = await pool.query<RawOrgNodeRow>(
+    `INSERT INTO org_nodes (id, workspace_id, parent_id, name, node_type, sort_order, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     RETURNING id, parent_id, name, node_type, sort_order, created_at, updated_at`,
+    [id, DEFAULT_WORKSPACE_ID, parentId, name, nodeType, sortOrder, user.id],
+  );
+  const row = res.rows[0];
+  return reply.code(201).send({
+    node: {
+      id: row.id,
+      parentId: row.parent_id,
+      name: row.name,
+      nodeType: row.node_type,
+      sortOrder: row.sort_order,
+      directDocCount: 0,
+      totalDocCount: 0,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    } satisfies OrgNodeDto,
+  });
+});
+
+app.patch<{
+  Params: { nodeId: string };
+  Body: {
+    name?: string;
+    parentId?: string | null;
+    nodeType?: OrgNodeType;
+    sortOrder?: number;
+  };
+}>('/api/org-nodes/:nodeId', async (req) => {
+  await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  const { nodeId } = req.params;
+  if (!UUID_RE.test(nodeId)) {
+    throw Object.assign(new Error('组织节点 ID 无效'), { statusCode: 400 });
+  }
+
+  const existingRes = await pool.query<RawOrgNodeRow>(
+    `SELECT id, parent_id, name, node_type, sort_order, created_at, updated_at
+       FROM org_nodes WHERE id = $1 AND workspace_id = $2`,
+    [nodeId, DEFAULT_WORKSPACE_ID],
+  );
+  if (!existingRes.rows[0]) {
+    throw Object.assign(new Error('组织节点不存在'), { statusCode: 404 });
+  }
+
+  const sets: string[] = ['updated_at = now()'];
+  const values: unknown[] = [nodeId];
+
+  if (typeof req.body?.name === 'string') {
+    const trimmed = req.body.name.trim();
+    if (!trimmed) throw Object.assign(new Error('组织/目录名称不能为空'), { statusCode: 400 });
+    values.push(trimmed);
+    sets.push(`name = $${values.length}`);
+  }
+
+  if (req.body?.nodeType && VALID_ORG_NODE_TYPES.includes(req.body.nodeType)) {
+    values.push(req.body.nodeType);
+    sets.push(`node_type = $${values.length}`);
+  }
+
+  if (typeof req.body?.sortOrder === 'number' && Number.isFinite(req.body.sortOrder)) {
+    values.push(Math.round(req.body.sortOrder));
+    sets.push(`sort_order = $${values.length}`);
+  }
+
+  if (req.body && 'parentId' in req.body) {
+    const nextParentId = await normalizeValidOrgNodeId(req.body.parentId ?? null);
+    if (nextParentId === nodeId) {
+      throw Object.assign(new Error('不能将节点移动到自身下方'), { statusCode: 400 });
+    }
+    if (nextParentId) {
+      const cycleCheck = await pool.query(
+        `WITH RECURSIVE descendants AS (
+           SELECT id FROM org_nodes WHERE id = $1
+           UNION ALL
+           SELECT o.id FROM org_nodes o JOIN descendants d ON o.parent_id = d.id
+         )
+         SELECT 1 FROM descendants WHERE id = $2`,
+        [nodeId, nextParentId],
+      );
+      if (cycleCheck.rowCount && cycleCheck.rowCount > 0) {
+        throw Object.assign(new Error('不能将上级组织移动到其下级节点中'), { statusCode: 400 });
+      }
+    }
+    values.push(nextParentId);
+    sets.push(`parent_id = $${values.length}`);
+  }
+
+  const updated = await pool.query<RawOrgNodeRow>(
+    `UPDATE org_nodes SET ${sets.join(', ')}
+      WHERE id = $1
+      RETURNING id, parent_id, name, node_type, sort_order, created_at, updated_at`,
+    values,
+  );
+  const row = updated.rows[0];
+  return {
+    ok: true,
+    node: {
+      id: row.id,
+      parentId: row.parent_id,
+      name: row.name,
+      nodeType: row.node_type,
+      sortOrder: row.sort_order,
+    },
+  };
+});
+
+app.delete<{ Params: { nodeId: string } }>('/api/org-nodes/:nodeId', async (req) => {
+  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  const { nodeId } = req.params;
+  if (!UUID_RE.test(nodeId)) {
+    throw Object.assign(new Error('组织节点 ID 无效'), { statusCode: 400 });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const existing = await client.query<{ id: string; parent_id: string | null }>(
+      `SELECT id, parent_id FROM org_nodes WHERE id = $1 AND workspace_id = $2`,
+      [nodeId, DEFAULT_WORKSPACE_ID],
+    );
+    const target = existing.rows[0];
+    if (!target) {
+      await client.query('ROLLBACK');
+      throw Object.assign(new Error('组织节点不存在'), { statusCode: 404 });
+    }
+
+    // Safely move all documents in this node + descendants up to target.parent_id (or NULL)
+    const moved = await client.query(
+      `WITH RECURSIVE subtree AS (
+         SELECT id FROM org_nodes WHERE id = $1
+         UNION ALL
+         SELECT o.id FROM org_nodes o JOIN subtree s ON o.parent_id = s.id
+       )
+       UPDATE documents
+          SET parent_folder_id = $2, updated_by = $3, updated_at = now()
+        WHERE parent_folder_id IN (SELECT id FROM subtree)`,
+      [nodeId, target.parent_id, user.id],
+    );
+
+    await client.query(`DELETE FROM org_nodes WHERE id = $1`, [nodeId]);
+    await client.query('COMMIT');
+    return { ok: true, movedDocCount: moved.rowCount ?? 0, fallbackParentId: target.parent_id };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+});
+
 app.get<{
   Querystring: {
     scope?: 'active' | 'trash';
     docType?: string;
     q?: string;
     starred?: string;
+    orgNodeId?: string;
+    includeSubtree?: string;
   };
 }>('/api/docs', async (req) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
@@ -124,6 +443,8 @@ app.get<{
       : null;
   const search = (req.query.q ?? '').trim();
   const starredOnly = req.query.starred === 'true';
+  const orgNodeId = (req.query.orgNodeId ?? '').trim();
+  const includeSubtree = req.query.includeSubtree !== 'false';
 
   const params: unknown[] = [user.id];
   const conditions: string[] = [
@@ -142,21 +463,50 @@ app.get<{
     conditions.push('d.is_starred = TRUE');
   }
 
-  const res = await pool.query(
-    `SELECT d.id, d.doc_type AS "docType", d.title, d.doc_epoch AS "docEpoch",
-            d.latest_version_no AS "latestVersionNo", d.is_starred AS "isStarred",
-            d.base_asset_id AS "baseAssetId",
-            d.updated_at AS "updatedAt", d.created_at AS "createdAt",
-            d.deleted_at AS "deletedAt", a.role,
-            u.name AS "updatedByName"
-       FROM documents d
-       JOIN doc_acl a ON a.doc_id = d.id AND a.user_id = $1
-       JOIN users u ON u.id = d.updated_by
-      WHERE ${conditions.join(' AND ')}
-      ORDER BY ${scope === 'trash' ? 'd.deleted_at DESC' : 'd.is_starred DESC, d.updated_at DESC'}`,
-    params,
-  );
-  return { user, documents: res.rows };
+  let ctePrefix = '';
+  if (scope === 'active' && orgNodeId) {
+    if (orgNodeId === 'unassigned') {
+      conditions.push('d.parent_folder_id IS NULL');
+    } else if (UUID_RE.test(orgNodeId)) {
+      params.push(orgNodeId);
+      const pIdx = params.length;
+      if (includeSubtree) {
+        ctePrefix = `WITH RECURSIVE org_subtree AS (
+          SELECT id FROM org_nodes WHERE id = $${pIdx}
+          UNION ALL
+          SELECT o.id FROM org_nodes o JOIN org_subtree s ON o.parent_id = s.id
+        ) `;
+        conditions.push('d.parent_folder_id IN (SELECT id FROM org_subtree)');
+      } else {
+        conditions.push(`d.parent_folder_id = $${pIdx}`);
+      }
+    }
+  }
+
+  const [res, orgNodes] = await Promise.all([
+    pool.query(
+      `${ctePrefix}SELECT d.id, d.doc_type AS "docType", d.title, d.doc_epoch AS "docEpoch",
+              d.latest_version_no AS "latestVersionNo", d.is_starred AS "isStarred",
+              d.base_asset_id AS "baseAssetId", d.parent_folder_id AS "parentFolderId",
+              d.updated_at AS "updatedAt", d.created_at AS "createdAt",
+              d.deleted_at AS "deletedAt", a.role,
+              u.name AS "updatedByName"
+         FROM documents d
+         JOIN doc_acl a ON a.doc_id = d.id AND a.user_id = $1
+         JOIN users u ON u.id = d.updated_by
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY ${scope === 'trash' ? 'd.deleted_at DESC' : 'd.is_starred DESC, d.updated_at DESC'}`,
+      params,
+    ),
+    fetchWorkspaceOrgNodes(),
+  ]);
+
+  const pathMap = buildOrgPathMap(orgNodes);
+  const documents = res.rows.map((row) => ({
+    ...row,
+    orgPath: row.parentFolderId ? (pathMap.get(row.parentFolderId) ?? []) : [],
+  }));
+  return { user, documents };
 });
 
 app.post<{
@@ -167,6 +517,8 @@ app.post<{
     pdfBase64?: string;
     fileName?: string;
     fileBase64?: string;
+    templateId?: string;
+    parentFolderId?: string | null;
   };
 }>('/api/docs', async (req, reply) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
@@ -187,6 +539,8 @@ app.post<{
     }
   }
 
+  const parentFolderId = await normalizeValidOrgNodeId(req.body?.parentFolderId ?? null);
+
   const title =
     (req.body?.title ?? '').trim() ||
     (req.body?.fileName ? stripFileExtension(req.body.fileName) : '') ||
@@ -200,7 +554,8 @@ app.post<{
     pdfBase64: req.body?.pdfBase64,
     fileName: req.body?.fileName,
     fileBase64: req.body?.fileBase64,
-    templateId: (req.body as { templateId?: string } | undefined)?.templateId,
+    templateId: req.body?.templateId,
+    parentFolderId,
   });
   return reply.code(201).send(created);
 });
@@ -217,6 +572,7 @@ app.post<{
     fileBase64: string;
     title?: string;
     docType?: DocType;
+    parentFolderId?: string | null;
   };
 }>('/api/docs/import', async (req, reply) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
@@ -238,6 +594,7 @@ app.post<{
     );
   }
 
+  const parentFolderId = await normalizeValidOrgNodeId(req.body?.parentFolderId ?? null);
   const title = (req.body?.title ?? '').trim() || stripFileExtension(fileName) || DEFAULT_TITLES[docType];
 
   const created = await createDocumentWithInitialSnapshot({
@@ -246,8 +603,40 @@ app.post<{
     creatorId: user.id,
     fileName,
     fileBase64,
+    parentFolderId,
   });
   return reply.code(201).send(created);
+});
+
+// Batch move multiple documents into an organization node (or null for unassigned)
+app.post<{
+  Body: {
+    docIds?: string[];
+    parentFolderId?: string | null;
+  };
+}>('/api/docs/batch-move', async (req) => {
+  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  const docIds = Array.isArray(req.body?.docIds)
+    ? req.body.docIds.filter((id) => typeof id === 'string' && UUID_RE.test(id))
+    : [];
+  if (docIds.length === 0) {
+    throw Object.assign(new Error('请先选择需要移动的文档'), { statusCode: 400 });
+  }
+
+  const targetNodeId = await normalizeValidOrgNodeId(req.body?.parentFolderId ?? null);
+
+  const res = await pool.query(
+    `UPDATE documents d
+        SET parent_folder_id = $1, updated_by = $2, updated_at = now()
+       FROM doc_acl a
+      WHERE d.id = a.doc_id
+        AND a.user_id = $2
+        AND a.role IN ('owner', 'editor')
+        AND d.id = ANY($3::uuid[])
+        AND d.deleted_at IS NULL`,
+    [targetNodeId, user.id, docIds],
+  );
+  return { ok: true, movedCount: res.rowCount ?? 0, parentFolderId: targetNodeId };
 });
 
 app.get<{ Params: { docId: string } }>('/api/docs/:docId/open', async (req) => {
@@ -260,24 +649,31 @@ app.get<{ Params: { docId: string } }>('/api/docs/:docId/open', async (req) => {
     'viewer',
   ]);
 
-  const docRes = await pool.query<{
-    id: string;
-    doc_type: DocType;
-    title: string;
-    doc_epoch: number;
-    latest_version_no: number;
-    is_starred: boolean;
-    base_asset_id: string | null;
-    updated_at: string;
-  }>(
-    `SELECT id, doc_type, title, doc_epoch, latest_version_no, is_starred, base_asset_id, updated_at
-       FROM documents WHERE id = $1 AND deleted_at IS NULL`,
-    [docId],
-  );
+  const [docRes, orgNodes] = await Promise.all([
+    pool.query<{
+      id: string;
+      doc_type: DocType;
+      title: string;
+      doc_epoch: number;
+      latest_version_no: number;
+      is_starred: boolean;
+      base_asset_id: string | null;
+      parent_folder_id: string | null;
+      updated_at: string;
+    }>(
+      `SELECT id, doc_type, title, doc_epoch, latest_version_no, is_starred, base_asset_id, parent_folder_id, updated_at
+         FROM documents WHERE id = $1 AND deleted_at IS NULL`,
+      [docId],
+    ),
+    fetchWorkspaceOrgNodes(),
+  ]);
   const doc = docRes.rows[0];
   if (!doc) {
     throw Object.assign(new Error('文档不存在或已被移入回收站'), { statusCode: 404 });
   }
+
+  const pathMap = buildOrgPathMap(orgNodes);
+  const orgPath = doc.parent_folder_id ? (pathMap.get(doc.parent_folder_id) ?? []) : [];
 
   const jwtPayload: CollabJwtPayload = {
     sub: user.id,
@@ -300,6 +696,8 @@ app.get<{ Params: { docId: string } }>('/api/docs/:docId/open', async (req) => {
       latestVersionNo: doc.latest_version_no,
       isStarred: doc.is_starred,
       baseAssetId: doc.base_asset_id,
+      parentFolderId: doc.parent_folder_id,
+      orgPath,
       updatedAt: doc.updated_at,
     },
     role,
@@ -316,7 +714,7 @@ app.get<{ Params: { docId: string } }>('/api/docs/:docId/open', async (req) => {
 
 app.patch<{
   Params: { docId: string };
-  Body: { title?: string; isStarred?: boolean };
+  Body: { title?: string; isStarred?: boolean; parentFolderId?: string | null };
 }>('/api/docs/:docId', async (req) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
   const { docId } = req.params;
@@ -339,14 +737,25 @@ app.patch<{
     sets.push(`is_starred = $${values.length}`);
   }
 
-  const res = await pool.query<{ title: string; is_starred: boolean }>(
-    `UPDATE documents SET ${sets.join(', ')} WHERE id = $1 AND deleted_at IS NULL RETURNING title, is_starred`,
+  if (req.body && 'parentFolderId' in req.body) {
+    const nextParentId = await normalizeValidOrgNodeId(req.body.parentFolderId ?? null);
+    values.push(nextParentId);
+    sets.push(`parent_folder_id = $${values.length}`);
+  }
+
+  const res = await pool.query<{ title: string; is_starred: boolean; parent_folder_id: string | null }>(
+    `UPDATE documents SET ${sets.join(', ')} WHERE id = $1 AND deleted_at IS NULL RETURNING title, is_starred, parent_folder_id`,
     values,
   );
   if (!res.rows[0]) {
     throw Object.assign(new Error('文档不存在'), { statusCode: 404 });
   }
-  return { ok: true, title: res.rows[0].title, isStarred: res.rows[0].is_starred };
+  return {
+    ok: true,
+    title: res.rows[0].title,
+    isStarred: res.rows[0].is_starred,
+    parentFolderId: res.rows[0].parent_folder_id,
+  };
 });
 
 // Soft delete -> move to Recycle Bin
@@ -503,6 +912,48 @@ app.post<{
     title: req.body.title,
   });
   return { ok: true, ...result };
+});
+
+// Upload image/media asset to SeaweedFS S3 (used by Word paste/upload & PPT insert image)
+const ALLOWED_IMAGE_MIME = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'image/svg+xml',
+]);
+
+app.post<{
+  Body: { fileName?: string; mimeType?: string; dataBase64?: string };
+}>('/api/assets/upload', async (req, reply) => {
+  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  const mimeType = (req.body?.mimeType ?? 'image/png').toLowerCase();
+  if (!ALLOWED_IMAGE_MIME.has(mimeType)) {
+    throw Object.assign(new Error('仅支持上传 PNG / JPG / WebP / GIF / SVG 图片格式'), {
+      statusCode: 400,
+    });
+  }
+  const rawBase64 = (req.body?.dataBase64 ?? '').replace(/^data:[^;]+;base64,/, '');
+  if (!rawBase64) {
+    throw Object.assign(new Error('缺少图片数据'), { statusCode: 400 });
+  }
+  const buffer = Buffer.from(rawBase64, 'base64');
+  if (buffer.byteLength === 0 || buffer.byteLength > 15 * 1024 * 1024) {
+    throw Object.assign(new Error('图片大小需在 1B – 15MB 之间'), { statusCode: 400 });
+  }
+  const stored = await storeAssetBlob({
+    buffer,
+    mimeType,
+    creatorId: user.id,
+    meta: { fileName: req.body?.fileName ?? 'pasted-image.png' },
+  });
+  return reply.code(201).send({
+    assetId: stored.id,
+    url: `/api/assets/${stored.id}`,
+    byteSize: stored.byteSize,
+    mimeType,
+  });
 });
 
 // Serve content-addressed binary assets (supports HTTP Range for PDF.js progressive streaming)

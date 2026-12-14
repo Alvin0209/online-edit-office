@@ -256,6 +256,7 @@ export async function reconstructLatestYDoc(docId: string): Promise<{
   docType: DocType;
   title: string;
   baseAssetId: string | null;
+  parentFolderId: string | null;
 }> {
   const docRes = await pool.query<{
     doc_type: DocType;
@@ -264,8 +265,9 @@ export async function reconstructLatestYDoc(docId: string): Promise<{
     latest_update_seq: string;
     head_snapshot_id: string | null;
     base_asset_id: string | null;
+    parent_folder_id: string | null;
   }>(
-    `SELECT doc_type, title, doc_epoch, latest_update_seq::text, head_snapshot_id, base_asset_id
+    `SELECT doc_type, title, doc_epoch, latest_update_seq::text, head_snapshot_id, base_asset_id, parent_folder_id
        FROM documents
       WHERE id = $1 AND deleted_at IS NULL`,
     [docId],
@@ -316,6 +318,7 @@ export async function reconstructLatestYDoc(docId: string): Promise<{
     docType: docRow.doc_type,
     title: docRow.title,
     baseAssetId: docRow.base_asset_id,
+    parentFolderId: docRow.parent_folder_id,
   };
 }
 
@@ -326,8 +329,16 @@ async function persistNewDocumentFromYDoc(params: {
   creatorId: string;
   ydoc: Y.Doc;
   baseAssetId?: string | null;
+  parentFolderId?: string | null;
   initialLabel?: string;
-}): Promise<{ id: string; docType: DocType; title: string; docEpoch: number; versionNo: number }> {
+}): Promise<{
+  id: string;
+  docType: DocType;
+  title: string;
+  docEpoch: number;
+  versionNo: number;
+  parentFolderId: string | null;
+}> {
   const snapshotId = crypto.randomUUID();
   const encoded = encodeYDocSnapshotZstd(params.ydoc);
   const excerpt = extractPlainTextExcerpt(params.ydoc, 500);
@@ -347,11 +358,12 @@ async function persistNewDocumentFromYDoc(params: {
     await client.query('BEGIN');
     await client.query(
       `INSERT INTO documents
-         (id, workspace_id, doc_type, title, doc_epoch, latest_version_no, latest_update_seq, head_snapshot_id, base_asset_id, created_by, updated_by)
-       VALUES ($1, $2, $3, $4, 1, 1, 0, $5, $6, $7, $7)`,
+         (id, workspace_id, parent_folder_id, doc_type, title, doc_epoch, latest_version_no, latest_update_seq, head_snapshot_id, base_asset_id, created_by, updated_by)
+       VALUES ($1, $2, $3, $4, $5, 1, 1, 0, $6, $7, $8, $8)`,
       [
         params.docId,
         DEFAULT_WORKSPACE_ID,
+        params.parentFolderId ?? null,
         params.docType,
         params.title,
         snapshotId,
@@ -416,6 +428,7 @@ async function persistNewDocumentFromYDoc(params: {
       title: params.title,
       docEpoch: 1,
       versionNo: 1,
+      parentFolderId: params.parentFolderId ?? null,
     };
   } catch (err) {
     await client.query('ROLLBACK');
@@ -439,12 +452,14 @@ export async function createDocumentWithInitialSnapshot(params: {
   fileName?: string;
   fileBase64?: string;
   templateId?: string;
+  parentFolderId?: string | null;
 }): Promise<{
   id: string;
   docType: DocType;
   title: string;
   docEpoch: number;
   versionNo: number;
+  parentFolderId: string | null;
   importSummary?: string;
 }> {
   const docId = crypto.randomUUID();
@@ -566,6 +581,7 @@ export async function createDocumentWithInitialSnapshot(params: {
       creatorId: params.creatorId,
       ydoc,
       baseAssetId,
+      parentFolderId: params.parentFolderId ?? null,
       initialLabel,
     });
     return { ...created, importSummary };
@@ -601,6 +617,7 @@ export async function duplicateDocument(params: {
       creatorId: params.actorId,
       ydoc: src.ydoc,
       baseAssetId: src.baseAssetId,
+      parentFolderId: src.parentFolderId,
       initialLabel: '由原文档复制创建',
     });
   } finally {
