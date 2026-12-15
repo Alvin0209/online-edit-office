@@ -503,7 +503,10 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
       })();
 
       inFlight.set(cacheId, pending);
-      pending.finally(() => inFlight.delete(cacheId));
+      void pending.then(
+        () => { inFlight.delete(cacheId); },
+        () => { inFlight.delete(cacheId); },
+      );
     }
 
     const entry = await pending;
