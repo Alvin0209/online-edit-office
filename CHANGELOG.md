@@ -4,6 +4,18 @@ All notable changes to **Online Edit Office** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-15
+
+### Fixed
+- **Word Document Outline & PDF Bookmark Vertical Squishing**: Added `flex-shrink: 0`, `min-height: 28px`, and active highlight styling to `.doc-outline-item` (and `min-height: 0` to `.doc-outline-sidebar` / `.doc-outline-list`), resolving CSS Flexbox §4.5 vertical collapse on 200K-character Word documents with 220+ headings and long PDF bookmark trees.
+- **Global Flex-Column List & Toolbar Hardening**: Added `min-height: 0` across 14 scrollable flex-column containers and `flex-shrink: 0` across 25 flex-column list items, toolbars, headers, and modal cards (100-slide PPT thumbnails, 100-page PDF thumbnails, 100+ document sidebar cards, org tree rows, batch upload queue, comments/history drawer, and `Ctrl+K` palette).
+- **Word Zoom + `content-visibility: auto` Blank Paragraph Conflict**: Replaced CSS `transform: scale()` / `zoom` on `.editor-paper` with layout-native paper width/padding and `--doc-zoom` typography scaling, eliminating Chromium's off-screen paint skip on zoomed 200K-character documents and improving multi-pass outline jump accuracy.
+- **Safe-Center Canvas Zoom Clipping**: Switched PPT `.slide-stage-area`, PDF `.pdf-scroll-stage` / `.pdf-continuous-stage`, and image `.preview-image-stage` from `center` to `safe center` so zooming above 100% never clips top or left edges beyond scrollbar reach.
+- **Word A4 Content Overflow Protection**: Added `overflow-wrap: break-word`, responsive image max-width, scrollable `pre` code blocks, and `.tableWrapper` horizontal scrolling so wide tables, large images, and long URLs never break out of A4 paper bounds.
+- **Cold-Load Yjs Sync Stall & `?doc=` Deep-Link Race**: Decoupled `HocuspocusProvider` / `Y.Doc` teardown from changing parent callback refs in `CollaborativeWorkspace.tsx`, added immediate `isSynced` check, and added stale-request cancellation (`openSeqRef`) plus explicit deep-link preservation in `App.tsx` (200K-char Word cold load now syncs reliably in ~1.5s).
+- **Stateless URL Preview Error Handling**: Fixed unhandled Promise rejection in `apps/api/src/preview-routes.ts` `inFlight` deduplication cleanup when remote URLs fail or time out.
+- **Complete Dark Mode Polish**: Added `color-scheme: dark` for native dark scrollbars, plus dark contrast fixes for Word/PDF outlines, Word table headers (`th`), blockquotes, PPT speaker notes bar, `Ctrl+K` active icon & `kbd` chips, modals, and drawers.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added
@@ -70,6 +82,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Initial pure permissive-licensed (MIT / Apache-2.0 / BSD / ISC / PostgreSQL) collaborative office monorepo covering **Word (TipTap OSS)**, **Excel (Univer OSS + Formula Web Worker + 10 MIT Templates)**, **PPT (Custom Yjs Vector Engine)**, and **PDF (PDF.js Virtualized Reader & `pdf-lib` Dual Export)**.
 - Unified `Y.Doc` contract, server-side Yjs binary namespace RBAC guard, L1 micro-batched WAL + L2 Zstd snapshot compaction, Epoch-safe version rollback, user-scoped `y-indexeddb` offline persistence, and 4-engine multi-user stress benchmark suite.
 
+[0.3.1]: https://github.com/Alvin0209/online-edit-office/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Alvin0209/online-edit-office/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/Alvin0209/online-edit-office/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Alvin0209/online-edit-office/compare/v0.2.0...v0.2.1
