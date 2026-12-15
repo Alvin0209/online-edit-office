@@ -1,0 +1,647 @@
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import type { HocuspocusProvider } from '@hocuspocus/provider';
+import { Awareness } from 'y-protocols/awareness';
+import * as Y from 'yjs';
+import {
+  AlertCircle,
+  Check,
+  Code2,
+  Copy,
+  Download,
+  ExternalLink,
+  FileSpreadsheet,
+  FileText,
+  FileType2,
+  Image as ImageIcon,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Presentation,
+  RefreshCw,
+  RotateCw,
+  ShieldCheck,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { IS_DEMO_MODE } from '../demo/localDemoBackend';
+import { formatByteSize } from '../i18n';
+
+const DocTipTapPane = lazy(() =>
+  import('./DocTipTapPane').then((m) => ({ default: m.DocTipTapPane })),
+);
+const UniverSheetPane = lazy(() =>
+  import('./UniverSheetPane').then((m) => ({ default: m.UniverSheetPane })),
+);
+const SlideDeckPane = lazy(() =>
+  import('./SlideDeckPane').then((m) => ({ default: m.SlideDeckPane })),
+);
+const PdfAnnotatorPane = lazy(() =>
+  import('./PdfAnnotatorPane').then((m) => ({ default: m.PdfAnnotatorPane })),
+);
+
+type PreviewKind = 'doc' | 'sheet' | 'slide' | 'pdf' | 'image';
+
+interface PreviewResolveResult {
+  ok: boolean;
+  cacheId: string;
+  previewType: PreviewKind;
+  fileName: string;
+  extension: string;
+  mimeType: string;
+  byteSize: number;
+  summary: string;
+  cached: boolean;
+  elapsedMs: number;
+  fileStreamUrl: string;
+  yjsUpdateV2Base64?: string;
+}
+
+const PREVIEW_TYPE_LABELS: Record<PreviewKind, string> = {
+  doc: 'Word 预览',
+  sheet: 'Excel 预览',
+  slide: 'PPT 预览',
+  pdf: 'PDF 预览',
+  image: '图片预览',
+};
+
+function base64ToUint8Array(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function createReadOnlyStubProvider(ydoc: Y.Doc): HocuspocusProvider {
+  const awareness = new Awareness(ydoc);
+  const stub = {
+    awareness,
+    document: ydoc,
+    on: () => stub,
+    off: () => stub,
+    connect: () => {},
+    disconnect: () => {},
+    destroy: () => {
+      awareness.destroy();
+    },
+  };
+  return stub as unknown as HocuspocusProvider;
+}
+
+function postParentEvent(payload: Record<string, unknown>): void {
+  try {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ source: 'online-office-preview', ...payload }, '*');
+    }
+  } catch {
+    // ignore cross-origin postMessage restriction
+  }
+}
+
+function WatermarkOverlay({ text }: { text: string }) {
+  const bgDataUri = useMemo(() => {
+    const safe = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="280" height="190"><text x="50%" y="50%" text-anchor="middle" dominant-baseline="middle" transform="rotate(-24 140 95)" fill="rgba(100,116,139,0.16)" font-family="PingFang SC,Microsoft YaHei,sans-serif" font-size="14" font-weight="600">${safe}</text></svg>`;
+    return `url("data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}")`;
+  }, [text]);
+
+  return (
+    <div
+      className="preview-watermark-layer"
+      aria-hidden="true"
+      style={{ backgroundImage: bgDataUri }}
+    />
+  );
+}
+
+function ImagePreviewPane({ src, fileName }: { src: string; fileName: string }) {
+  const [zoom, setZoom] = useState(1);
+  const [rotation, setRotation] = useState(0);
+
+  return (
+    <div className="engine-pane preview-image-pane">
+      <div className="editor-toolbar preview-image-toolbar">
+        <div className="toolbar-group">
+          <button
+            type="button"
+            className="tool-btn"
+            onClick={() => setZoom((z) => Math.max(0.25, Number((z - 0.2).toFixed(2))))}
+            title="缩小"
+          >
+            <ZoomOut size={16} />
+          </button>
+          <span
+            className="page-indicator"
+            style={{ cursor: 'pointer' }}
+            onClick={() => {
+              setZoom(1);
+              setRotation(0);
+            }}
+            title="点击还原 100%"
+          >
+            {Math.round(zoom * 100)}%
+          </span>
+          <button
+            type="button"
+            className="tool-btn"
+            onClick={() => setZoom((z) => Math.min(4, Number((z + 0.2).toFixed(2))))}
+            title="放大"
+          >
+            <ZoomIn size={16} />
+          </button>
+          <button
+            type="button"
+            className="tool-btn"
+            onClick={() => setRotation((r) => (r + 90) % 360)}
+            title="顺时针旋转 90°"
+          >
+            <RotateCw size={15} />
+          </button>
+        </div>
+        <span className="muted-text">支持滚轮缩放与 90° 旋转</span>
+      </div>
+      <div
+        className="preview-image-stage"
+        onWheel={(e) => {
+          if (e.ctrlKey || e.metaKey) {
+            e.preventDefault();
+            const delta = e.deltaY < 0 ? 0.15 : -0.15;
+            setZoom((z) => Math.max(0.25, Math.min(4, Number((z + delta).toFixed(2)))));
+          }
+        }}
+      >
+        <img
+          src={src}
+          alt={fileName}
+          className="preview-image-el"
+          style={{
+            transform: `scale(${zoom}) rotate(${rotation}deg)`,
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Standalone iframe-ready URL File Preview Page (`/preview?url=...`).
+ *
+ * Supported query params:
+ * - url / urlB64 : Remote file URL (required; if omitted, shows interactive test playground)
+ * - name         : Optional display filename & format hint (helpful for extensionless URLs)
+ * - watermark    : Optional diagonal repeating watermark text
+ * - toolbar      : '1' (default) | '0' (hide slim header for ultra-clean iframe embedding)
+ * - download     : '1' (default) | '0' (hide Download Original button)
+ * - theme        : 'light' (default) | 'dark'
+ * - refresh      : '1' (bypass preview cache)
+ * - sign / exp   : Optional HMAC signature parameters when PREVIEW_SIGN_SECRET is set
+ */
+export function StandalonePreviewPage() {
+  const initialParams = useMemo(() => new URLSearchParams(window.location.search), []);
+
+  const [targetUrl, setTargetUrl] = useState(() => initialParams.get('url') ?? '');
+  const [targetUrlB64, setTargetUrlB64] = useState(() => initialParams.get('urlB64') ?? '');
+  const [fileNameHint, setFileNameHint] = useState(() => initialParams.get('name') ?? '');
+  const [watermark, setWatermark] = useState(() => initialParams.get('watermark') ?? '');
+  const [showToolbar, setShowToolbar] = useState(() => initialParams.get('toolbar') !== '0');
+  const [allowDownload, setAllowDownload] = useState(() => initialParams.get('download') !== '0');
+  const [theme, setTheme] = useState<'light' | 'dark'>(() =>
+    initialParams.get('theme') === 'dark' ? 'dark' : 'light',
+  );
+  const signParam = initialParams.get('sign') ?? '';
+  const expParam = initialParams.get('exp') ?? '';
+
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [resolved, setResolved] = useState<PreviewResolveResult | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  // Playground input states when opened without ?url=
+  const [draftUrl, setDraftUrl] = useState('');
+  const [draftName, setDraftName] = useState('');
+  const [draftWatermark, setDraftWatermark] = useState('');
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const hasTarget = Boolean(targetUrl.trim() || targetUrlB64.trim());
+
+  const fetchPreview = useCallback(
+    async (forceRefresh = false) => {
+      if (!targetUrl.trim() && !targetUrlB64.trim()) return;
+      setLoading(true);
+      setError(null);
+      try {
+        if (IS_DEMO_MODE) {
+          throw new Error(
+            '当前为 GitHub Pages 纯静态演示环境，无后端中转服务。请在本地或内网部署后端（npm run dev 或 npm run dev:preview）后使用 URL 预览接口。',
+          );
+        }
+
+        const qs = new URLSearchParams();
+        if (targetUrlB64.trim()) qs.set('urlB64', targetUrlB64.trim());
+        else qs.set('url', targetUrl.trim());
+        if (fileNameHint.trim()) qs.set('name', fileNameHint.trim());
+        if (forceRefresh || initialParams.get('refresh') === '1') qs.set('refresh', '1');
+        if (signParam) qs.set('sign', signParam);
+        if (expParam) qs.set('exp', expParam);
+
+        const res = await fetch(`/api/preview/resolve?${qs.toString()}`);
+        const text = await res.text();
+        let data: any = null;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          // non-JSON error
+        }
+        if (!res.ok) {
+          throw new Error(data?.message || text || `预览解析失败（HTTP ${res.status}）`);
+        }
+        const parsed = data as PreviewResolveResult;
+        setResolved(parsed);
+        document.title = `${parsed.fileName} - 在线预览 · 云协办公`;
+        postParentEvent({
+          type: 'ready',
+          cacheId: parsed.cacheId,
+          fileName: parsed.fileName,
+          previewType: parsed.previewType,
+          byteSize: parsed.byteSize,
+          elapsedMs: parsed.elapsedMs,
+        });
+      } catch (err) {
+        const msg = (err as Error).message || '文件预览加载失败';
+        setError(msg);
+        setResolved(null);
+        postParentEvent({ type: 'error', message: msg });
+      } finally {
+        setLoading(false);
+      }
+    },
+    [targetUrl, targetUrlB64, fileNameHint, initialParams, signParam, expParam],
+  );
+
+  useEffect(() => {
+    if (hasTarget) {
+      void fetchPreview(false);
+    }
+  }, [hasTarget, fetchPreview]);
+
+  // Build isolated read-only Y.Doc + zero-network stub provider for Office preview engines
+  const officeModel = useMemo(() => {
+    if (!resolved || resolved.previewType === 'image') return null;
+    const ydoc = new Y.Doc({ gc: false });
+    if (resolved.yjsUpdateV2Base64) {
+      Y.applyUpdateV2(ydoc, base64ToUint8Array(resolved.yjsUpdateV2Base64));
+    }
+    const stubProvider = createReadOnlyStubProvider(ydoc);
+    return { ydoc, stubProvider };
+  }, [resolved]);
+
+  useEffect(() => {
+    return () => {
+      if (officeModel) {
+        officeModel.stubProvider.destroy();
+        officeModel.ydoc.destroy();
+      }
+    };
+  }, [officeModel]);
+
+  const toggleFullscreen = () => {
+    if (!document.fullscreenElement) {
+      void document.documentElement.requestFullscreen?.();
+    } else {
+      void document.exitFullscreen?.();
+    }
+  };
+
+  const renderTypeIcon = (kind: PreviewKind) => {
+    if (kind === 'doc') return <FileText size={15} className="icon-doc" />;
+    if (kind === 'sheet') return <FileSpreadsheet size={15} className="icon-sheet" />;
+    if (kind === 'slide') return <Presentation size={15} className="icon-slide" />;
+    if (kind === 'pdf') return <FileType2 size={15} className="icon-pdf" />;
+    return <ImageIcon size={15} style={{ color: '#8B5CF6' }} />;
+  };
+
+  // Interactive Playground & iframe snippet generator when opened at /preview without ?url=
+  if (!hasTarget) {
+    const origin = window.location.origin;
+    const previewPath = window.location.pathname.endsWith('/preview')
+      ? window.location.pathname
+      : '/preview';
+    const sampleUrl = draftUrl.trim() || 'http://10.1.1.20/files/2026年度技术汇报.pptx';
+    const buildPreviewHref = () => {
+      const p = new URLSearchParams();
+      p.set('url', sampleUrl);
+      if (draftName.trim()) p.set('name', draftName.trim());
+      if (draftWatermark.trim()) p.set('watermark', draftWatermark.trim());
+      if (!showToolbar) p.set('toolbar', '0');
+      if (!allowDownload) p.set('download', '0');
+      if (theme === 'dark') p.set('theme', 'dark');
+      return `${origin}${previewPath}?${p.toString()}`;
+    };
+    const previewHref = buildPreviewHref();
+    const iframeSnippet = `<iframe\n  src="${previewHref}"\n  width="100%"\n  height="760"\n  frameborder="0"\n  allowfullscreen\n></iframe>`;
+
+    return (
+      <div className="preview-playground-page">
+        <div className="preview-playground-card">
+          <div className="preview-pg-head">
+            <div className="preview-pg-brand">
+              <ShieldCheck size={22} style={{ color: '#2563EB' }} />
+              <div>
+                <h1>云协办公 · 独立 URL 文件在线预览服务</h1>
+                <p>
+                  传入任意内网或公网文件 URL，即可通过 <code>iframe</code> 无缝嵌入预览 Word / Excel / PPT / PDF / 图片（纯宽松协议，无数据库依赖）
+                </p>
+              </div>
+            </div>
+            <a className="btn btn-ghost btn-sm" href="/">
+              <ExternalLink size={14} /> 返回协同工作台
+            </a>
+          </div>
+
+          <form
+            className="preview-pg-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!draftUrl.trim()) return;
+              const p = new URLSearchParams();
+              p.set('url', draftUrl.trim());
+              if (draftName.trim()) p.set('name', draftName.trim());
+              if (draftWatermark.trim()) p.set('watermark', draftWatermark.trim());
+              if (!showToolbar) p.set('toolbar', '0');
+              if (!allowDownload) p.set('download', '0');
+              if (theme === 'dark') p.set('theme', 'dark');
+              window.history.pushState({}, '', `${previewPath}?${p.toString()}`);
+              setFileNameHint(draftName.trim());
+              setWatermark(draftWatermark.trim());
+              setTargetUrl(draftUrl.trim());
+            }}
+          >
+            <label className="field-label">
+              目标文件 URL（必填，支持 `.docx / .xlsx / .csv / .pptx / .pdf / .md / .txt / .png / .jpg / .svg`）
+            </label>
+            <input
+              type="url"
+              className="text-input"
+              required
+              placeholder="例如：http://10.1.1.20:8080/files/合同模板.docx 或带参数的下载地址"
+              value={draftUrl}
+              onChange={(e) => setDraftUrl(e.target.value)}
+            />
+
+            <div className="preview-pg-grid">
+              <div>
+                <label className="field-label">自定义文件名 / 格式提示（可选，无后缀接口推荐填写）</label>
+                <input
+                  type="text"
+                  className="text-input"
+                  placeholder="例如：采购审批单.xlsx"
+                  value={draftName}
+                  onChange={(e) => setDraftName(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="field-label">动态防截屏水印文案（可选）</label>
+                <input
+                  type="text"
+                  className="text-input"
+                  placeholder="例如：张明 2026-12-15 内部机密"
+                  value={draftWatermark}
+                  onChange={(e) => setDraftWatermark(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="preview-pg-toggles">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={showToolbar}
+                  onChange={(e) => setShowToolbar(e.target.checked)}
+                />
+                显示顶部预览条（`toolbar=1`）
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={allowDownload}
+                  onChange={(e) => setAllowDownload(e.target.checked)}
+                />
+                允许下载原文件（`download=1`）
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={theme === 'dark'}
+                  onChange={(e) => setTheme(e.target.checked ? 'dark' : 'light')}
+                />
+                深色主题（`theme=dark`）
+              </label>
+            </div>
+
+            <div className="preview-pg-actions">
+              <button type="submit" className="btn btn-primary" disabled={!draftUrl.trim()}>
+                立即打开在线预览
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(iframeSnippet);
+                  setCopiedCode(true);
+                  setTimeout(() => setCopiedCode(false), 2000);
+                }}
+              >
+                {copiedCode ? <Check size={14} /> : <Copy size={14} />}
+                {copiedCode ? '已复制 iframe 代码' : '复制 iframe 嵌入代码'}
+              </button>
+            </div>
+          </form>
+
+          <div className="preview-pg-codebox">
+            <div className="preview-pg-code-title">
+              <Code2 size={14} /> 第三方业务系统 iframe 接入示例
+            </div>
+            <pre>{iframeSnippet}</pre>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="preview-shell">
+      {showToolbar && (
+        <header className="preview-topbar">
+          <div className="preview-topbar-left">
+            {resolved ? renderTypeIcon(resolved.previewType) : <ShieldCheck size={16} style={{ color: '#2563EB' }} />}
+            <span className="preview-file-title" title={resolved?.fileName || fileNameHint || targetUrl}>
+              {resolved?.fileName || fileNameHint || '正在加载预览文件...'}
+            </span>
+            {resolved && (
+              <>
+                <span className={`doc-type-badge badge-${resolved.previewType === 'image' ? 'slide' : resolved.previewType}`}>
+                  {PREVIEW_TYPE_LABELS[resolved.previewType]}
+                </span>
+                <span className="muted-text preview-meta-chip">
+                  {formatByteSize(resolved.byteSize)} · {resolved.cached ? '缓存秒开' : `${resolved.elapsedMs}ms 解析`}
+                </span>
+              </>
+            )}
+          </div>
+
+          <div className="preview-topbar-right">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={loading}
+              onClick={() => void fetchPreview(true)}
+              title="忽略缓存并重新从源地址拉取最新文件"
+            >
+              <RefreshCw size={13} /> 刷新
+            </button>
+            {allowDownload && resolved && (
+              <a
+                className="btn btn-ghost btn-sm"
+                href={`${resolved.fileStreamUrl}?download=1`}
+                download={resolved.fileName}
+              >
+                <Download size={13} /> 下载原件
+              </a>
+            )}
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={toggleFullscreen}
+              title={isFullscreen ? '退出全屏' : '全屏预览'}
+            >
+              {isFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+              {isFullscreen ? '退出全屏' : '全屏'}
+            </button>
+          </div>
+        </header>
+      )}
+
+      <div className="preview-body">
+        {loading && (
+          <div className="preview-center-state">
+            <Loader2 size={30} className="spin-icon" style={{ color: '#2563EB' }} />
+            <strong>正在拉取并高保真解析远程文件...</strong>
+            <span className="muted-text">{fileNameHint || targetUrl}</span>
+          </div>
+        )}
+
+        {!loading && error && (
+          <div className="preview-center-state preview-error-state">
+            <AlertCircle size={34} style={{ color: '#DC2626' }} />
+            <strong>文件预览加载失败</strong>
+            <p>{error}</p>
+            <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => void fetchPreview(true)}
+              >
+                <RefreshCw size={13} /> 重新尝试
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => {
+                  setTargetUrl('');
+                  setTargetUrlB64('');
+                  setResolved(null);
+                  setError(null);
+                  window.history.replaceState({}, '', '/preview');
+                }}
+              >
+                更换文件 URL
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!loading && !error && resolved && (
+          <>
+            {resolved.previewType === 'image' ? (
+              <ImagePreviewPane src={resolved.fileStreamUrl} fileName={resolved.fileName} />
+            ) : (
+              officeModel && (
+                <Suspense
+                  fallback={
+                    <div className="preview-center-state">
+                      <Loader2 size={28} className="spin-icon" style={{ color: '#2563EB' }} />
+                      <strong>正在渲染预览引擎...</strong>
+                    </div>
+                  }
+                >
+                  {resolved.previewType === 'doc' && (
+                    <DocTipTapPane
+                      ydoc={officeModel.ydoc}
+                      provider={officeModel.stubProvider}
+                      docId={`preview-${resolved.cacheId}`}
+                      docTitle={resolved.fileName}
+                      userId="preview-viewer"
+                      role="viewer"
+                      canEdit={false}
+                      userName="预览访客"
+                      userColor="#64748B"
+                    />
+                  )}
+                  {resolved.previewType === 'sheet' && (
+                    <UniverSheetPane
+                      ydoc={officeModel.ydoc}
+                      docTitle={resolved.fileName}
+                      role="viewer"
+                      canEdit={false}
+                      dataReady
+                    />
+                  )}
+                  {resolved.previewType === 'slide' && (
+                    <SlideDeckPane
+                      ydoc={officeModel.ydoc}
+                      provider={officeModel.stubProvider}
+                      docId={`preview-${resolved.cacheId}`}
+                      docTitle={resolved.fileName}
+                      userId="preview-viewer"
+                      role="viewer"
+                      canEdit={false}
+                      userName="预览访客"
+                      userColor="#64748B"
+                    />
+                  )}
+                  {resolved.previewType === 'pdf' && (
+                    <PdfAnnotatorPane
+                      ydoc={officeModel.ydoc}
+                      docId={`preview-${resolved.cacheId}`}
+                      docTitle={resolved.fileName}
+                      baseAssetId={null}
+                      pdfUrlOverride={resolved.fileStreamUrl}
+                      role="viewer"
+                      canAnnotate={false}
+                      canReplaceBase={false}
+                      userId="preview-viewer"
+                      userName="预览访客"
+                      userColor="#64748B"
+                      onPdfReplaced={() => {}}
+                    />
+                  )}
+                </Suspense>
+              )
+            )}
+          </>
+        )}
+
+        {watermark.trim() && <WatermarkOverlay text={watermark.trim()} />}
+      </div>
+    </div>
+  );
+}
