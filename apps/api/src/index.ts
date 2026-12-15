@@ -17,6 +17,7 @@ import {
 } from '@online-office/shared-schema';
 import { encodeYDocSnapshotZstd } from '@online-office/shared-schema/node';
 import { config } from './config.js';
+import { registerPreviewRoutes } from './preview-routes.js';
 import {
   detectDocTypeFromFileName,
   stripFileExtension,
@@ -216,6 +217,9 @@ async function requireDocRole(
   }
   return role;
 }
+
+// Standalone stateless URL Preview module (/api/preview/*)
+registerPreviewRoutes(app);
 
 app.get('/health', async () => {
   await pool.query('SELECT 1');
