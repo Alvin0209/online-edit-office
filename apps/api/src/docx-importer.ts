@@ -541,7 +541,7 @@ export async function parseDocxHighFidelity(params: {
     try {
       const buf = await entry.async('nodebuffer');
       const stored = await storeMediaAsset({ buffer: buf, mimeType });
-      const url = `/api/assets/${stored.id}`;
+      const url = stored.url ?? `/api/assets/${stored.id}`;
       mediaUrlCache.set(rel.target, url);
       imageCount++;
       ydoc.transact(() => {

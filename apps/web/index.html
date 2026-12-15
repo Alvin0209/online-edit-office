@@ -25,10 +25,11 @@
       [data-theme="dark"] .boot-shell { background: #0b1120; }
       [data-theme="dark"] .boot-top, [data-theme="dark"] .boot-paper { background: #111827; border-color: #1f2937; }
       [data-theme="dark"] .boot-top-pill, [data-theme="dark"] .boot-line { background: #1e293b; }
+      .is-preview-boot .boot-sidebar { display: none !important; }
       @keyframes bootPulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
     </style>
     <script>
-      try { if (localStorage.getItem('office_theme') === 'dark') document.documentElement.setAttribute('data-theme', 'dark'); } catch (e) {}
+      try { if (localStorage.getItem('office_theme') === 'dark' || location.search.includes('theme=dark')) document.documentElement.setAttribute('data-theme', 'dark'); if (location.pathname.replace(/\/+$/, '').endsWith('/preview') || location.search.includes('mode=preview')) document.documentElement.classList.add('is-preview-boot'); } catch (e) {}
     </script>
   </head>
   <body>

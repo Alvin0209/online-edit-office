@@ -43,6 +43,8 @@ interface PdfAnnotatorPaneProps {
   docId: string;
   docTitle: string;
   baseAssetId: string | null;
+  /** Direct streaming PDF URL override used by standalone /preview?url=... mode */
+  pdfUrlOverride?: string | null;
   role: DocRole;
   canAnnotate: boolean;
   canReplaceBase: boolean;
@@ -820,6 +822,7 @@ function PdfAnnotatorPaneImpl({
   docId,
   docTitle,
   baseAssetId,
+  pdfUrlOverride,
   role,
   canAnnotate,
   canReplaceBase,
@@ -866,24 +869,34 @@ function PdfAnnotatorPaneImpl({
     else pageElsRef.current.delete(pNum);
   }, []);
 
+  const effectivePdfUrl = pdfUrlOverride || (baseAssetId ? `/api/assets/${baseAssetId}` : null);
+
   // Load PDF via HTTP 206 Range streaming (or browser IndexedDB bytes in static Demo Mode)
   useEffect(() => {
-    if (!baseAssetId) return;
+    if (!effectivePdfUrl && !baseAssetId) return;
     textCacheRef.current.clear();
     let cancelled = false;
     let activeTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
 
     const loadDoc = async () => {
-      if (IS_DEMO_MODE) {
-        const bytes = await loadDemoAssetBytes(baseAssetId);
-        if (cancelled) return;
-        activeTask = pdfjsLib.getDocument({ data: bytes.slice() });
-      } else {
+      if (pdfUrlOverride) {
         activeTask = pdfjsLib.getDocument({
-          url: `/api/assets/${baseAssetId}`,
+          url: pdfUrlOverride,
           disableAutoFetch: true,
           disableStream: false,
         });
+      } else if (IS_DEMO_MODE && baseAssetId) {
+        const bytes = await loadDemoAssetBytes(baseAssetId);
+        if (cancelled) return;
+        activeTask = pdfjsLib.getDocument({ data: bytes.slice() });
+      } else if (effectivePdfUrl) {
+        activeTask = pdfjsLib.getDocument({
+          url: effectivePdfUrl,
+          disableAutoFetch: true,
+          disableStream: false,
+        });
+      } else {
+        return;
       }
       const doc = await activeTask.promise;
       if (cancelled) return;
@@ -939,7 +952,7 @@ function PdfAnnotatorPaneImpl({
       textCacheRef.current.clear();
       if (activeTask) void activeTask.destroy();
     };
-  }, [baseAssetId]);
+  }, [baseAssetId, pdfUrlOverride, effectivePdfUrl]);
 
   // Observe Yjs pdfLayers across all pages (single reactive index map)
   useEffect(() => {
@@ -1193,12 +1206,14 @@ function PdfAnnotatorPaneImpl({
   };
 
   const handleExportCleanPdf = async () => {
-    if (!baseAssetId) return;
+    if (!effectivePdfUrl && !baseAssetId) return;
     setExporting(true);
     try {
-      const baseBytes = IS_DEMO_MODE
-        ? (await loadDemoAssetBytes(baseAssetId)).slice()
-        : await (await fetch(`/api/assets/${baseAssetId}`)).arrayBuffer();
+      const baseBytes = pdfUrlOverride
+        ? await (await fetch(pdfUrlOverride)).arrayBuffer()
+        : IS_DEMO_MODE && baseAssetId
+          ? (await loadDemoAssetBytes(baseAssetId)).slice()
+          : await (await fetch(effectivePdfUrl!)).arrayBuffer();
       const blob = new Blob([baseBytes], { type: 'application/pdf' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -1212,13 +1227,15 @@ function PdfAnnotatorPaneImpl({
   };
 
   const handleExportFlattenedPdf = async () => {
-    if (!baseAssetId) return;
+    if (!effectivePdfUrl && !baseAssetId) return;
     setExporting(true);
     try {
       const { PDFDocument, rgb } = await import('pdf-lib');
-      const baseBytes = IS_DEMO_MODE
-        ? (await loadDemoAssetBytes(baseAssetId)).slice()
-        : await (await fetch(`/api/assets/${baseAssetId}`)).arrayBuffer();
+      const baseBytes = pdfUrlOverride
+        ? await (await fetch(pdfUrlOverride)).arrayBuffer()
+        : IS_DEMO_MODE && baseAssetId
+          ? (await loadDemoAssetBytes(baseAssetId)).slice()
+          : await (await fetch(effectivePdfUrl!)).arrayBuffer();
       const outDoc = await PDFDocument.load(baseBytes);
       const pages = outDoc.getPages();
       const allAnns = pdfModel.listAnnotations();
@@ -1490,7 +1507,7 @@ function PdfAnnotatorPaneImpl({
           )}
           <button
             className="btn btn-ghost btn-sm"
-            disabled={exporting || !baseAssetId}
+            disabled={exporting || (!baseAssetId && !pdfUrlOverride)}
             onClick={handleExportCleanPdf}
             title="仅导出干净的无批注原始 PDF 文件"
           >
@@ -1498,7 +1515,7 @@ function PdfAnnotatorPaneImpl({
           </button>
           <button
             className="btn btn-primary btn-sm"
-            disabled={exporting || !baseAssetId}
+            disabled={exporting || (!baseAssetId && !pdfUrlOverride)}
             onClick={handleExportFlattenedPdf}
             title="将所有高亮、手绘墨迹与中文便利贴批注一并固化导出为 PDF"
           >

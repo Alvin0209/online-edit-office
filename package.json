@@ -1,6 +1,6 @@
 {
   "name": "online-office-monorepo",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "private": true,
   "description": "Pure permissive-licensed collaborative office suite (TipTap, Yjs, Univer, PDF.js)",
   "license": "MIT",
@@ -20,7 +20,8 @@
     "infra:down": "docker compose -f infra/docker-compose.yml down",
     "infra:local:up": "powershell -ExecutionPolicy Bypass -File infra/scripts/start-local-infra.ps1",
     "infra:local:down": "powershell -ExecutionPolicy Bypass -File infra/scripts/stop-local-infra.ps1",
-    "db:migrate": "node infra/scripts/migrate.mjs"
+    "db:migrate": "node infra/scripts/migrate.mjs",
+    "dev:preview": "npm run dev:preview --workspace=@online-office/api"
   },
   "engines": {
     "node": ">=22.0.0"

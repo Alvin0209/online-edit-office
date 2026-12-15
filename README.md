@@ -4,12 +4,12 @@
 
 **100% 纯宽松开源协议（MIT / Apache-2.0 / BSD）的企业级多人实时协同办公全家桶**
 
-*Word 协同文档 · Excel 公式表格（独立 Worker + 10 套开源模板）· PPT 矢量演示 · PDF 阅读批注*
+*Word 协同文档 · Excel 公式表格（独立 Worker + 10 套开源模板）· PPT 矢量演示 · PDF 阅读批注 · 独立 URL 在线预览（iframe 嵌入）*
 
 [简体中文](./README.md) · [English](./README.en.md)
 
 [![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-16A34A.svg?style=flat-square&logo=githubpages&logoColor=white)](https://alvin0209.github.io/online-edit-office/)
-[![Release](https://img.shields.io/badge/Release-v0.2.2-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.3.0-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-纯宽松开源协议矩阵与致谢)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -20,6 +20,7 @@
 <p>
   <a href="https://alvin0209.github.io/online-edit-office/"><strong>🚀 在线免费体验 (Live Demo)</strong></a> •
   <a href="#-界面预览">界面预览</a> •
+  <a href="#-独立-url-文件在线预览模块iframe-一行接入">URL 在线预览</a> •
   <a href="#-核心特性">核心特性</a> •
   <a href="#-系统架构">系统架构</a> •
   <a href="#-多人并发压测数据">并发压测</a> •
@@ -92,6 +93,22 @@
     <td width="50%">
       <img src="./docs/screenshots/dark-mode-workspace.png" alt="全工作台沉浸式深色主题" width="100%" />
       <p align="center"><sub>全工作台沉浸式深色模式（侧栏 / 工具栏 / 缩略图 / 画布统一适配）</sub></p>
+    </td>
+  </tr>
+</table>
+
+### 5. 独立 URL 文件在线预览模块 & 跨源 `iframe` 嵌入（`v0.3.0` 新增）
+专为企业内网 OA / ERP / 门户 / 审批系统打造的无数据库独立预览模块：对方仅需传入文件 URL，即可一行 `<iframe>` 嵌入只读预览 **Word / Excel / PPT / PDF / 图片**，支持动态对角线防截屏水印、`postMessage` 就绪回调与交互式接入代码生成器。
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="./docs/screenshots/preview-iframe.png" alt="跨源 OA 宿主页面 iframe 嵌入 Word 文档与动态水印实测" width="100%" />
+      <p align="center"><sub>外部 OA 宿主页面跨源 iframe 嵌入 Word（含内嵌图表直出 + 动态水印 + postMessage 回调）</sub></p>
+    </td>
+    <td width="50%">
+      <img src="./docs/screenshots/preview-playground.png" alt="独立 URL 预览交互式测试台与 iframe 代码生成器" width="100%" />
+      <p align="center"><sub>访问 <code>/preview</code> 即可打开交互式 URL 预览测试台与一键 iframe 代码生成器</sub></p>
     </td>
   </tr>
 </table>
@@ -197,6 +214,96 @@ flowchart LR
 
 ---
 
+## 🔍 独立 URL 文件在线预览模块（iframe 一行接入）
+
+除完整的协同编辑工作台外，`v0.3.0` 起内置了**完全无状态、零数据库依赖**的独立 URL 文件在线预览模块（对标 kkFileView 的纯宽松协议高保真方案）。内网任意业务系统（OA / ERP / CRM / 门户 / 工单）无需改造自身架构，只需传入目标文件的 HTTP/HTTPS URL，即可通过 `<iframe>` 嵌入实现毫秒级只读预览。
+
+### 核心能力
+
+- **全格式覆盖**：支持 **Word**（`.docx` / `.md` / `.txt` / `.html` / 代码与日志）、**Excel**（`.xlsx` / `.csv` / `.tsv`）、**PPT**（`.pptx`）、**PDF**（`.pdf`，HTTP `206 Range` 流式分片直出）以及 **常见图片**（`.png` / `.jpg` / `.webp` / `.gif` / `.bmp` / `.svg`，支持滚轮缩放与 90° 旋转）。
+- **无后缀内网接口智能嗅探**：针对 `/download?fileId=123` 类无扩展名下载地址，自动按 `name 参数 → Content-Disposition → URL 路径 → 二进制魔数 / JSZip OOXML 内部目录 → Content-Type` 五级级联识别真实格式。
+- **零落盘、零数据库、内存 LRU 缓存**：无需连接 PostgreSQL、Valkey 或 SeaweedFS 即可独立运行；内置内存 LRU 缓存（默认上限 64 份 / 512 MB / 30 分钟 TTL）与高并发同 URL 请求合并去重，`.docx` / `.pptx` 内嵌图片同步由内存路由 `/api/preview/asset/:cacheId/:assetId` 毫秒直出。
+- **动态防截屏水印 & 宿主通信**：支持 URL 实时传入动态对角线水印（如当前登录人姓名 + 日期），并通过 `window.parent.postMessage` 向宿主页面推送 `ready` / `error` 生命周期事件。
+
+### 1. 一行 `iframe` 接入（内网直传 URL 模式）
+
+```html
+<!-- 将目标文件 URL 使用 encodeURIComponent 编码后传入 ?url= 即可 -->
+<iframe
+  id="office-preview"
+  src="http://你的预览服务地址:4120/preview?url=http%3A%2F%2F10.1.1.20%3A8080%2Ffiles%2F2026%E5%B9%B4%E5%BA%A6%E6%8A%A5%E5%91%8A.docx&watermark=%E5%BC%A0%E6%98%8E%202026-12-15%20%E5%86%85%E9%83%A8%E8%B5%84%E6%96%99"
+  width="100%"
+  height="780"
+  frameborder="0"
+  allowfullscreen
+></iframe>
+
+<script>
+  // 可选：监听预览页发出的就绪 / 异常回调，用于控制宿主 loading 状态
+  window.addEventListener('message', (event) => {
+    if (event.data?.source !== 'online-office-preview') return;
+    if (event.data.type === 'ready') {
+      console.log('预览就绪:', event.data.fileName, event.data.previewType, event.data.cached);
+    } else if (event.data.type === 'error') {
+      console.error('预览失败:', event.data.message);
+    }
+  });
+</script>
+```
+
+> 💡 **交互式测试台**：在浏览器直接打开 `http://localhost:4120/preview`（不带 `?url=` 参数），即可使用内置的**URL 预览测试台与 `<iframe>` 代码生成器**，可视化勾选水印、工具栏、深色主题并一键复制嵌入代码。
+
+### 2. URL Query 参数说明
+
+| 参数 | 必填 | 默认值 | 说明 |
+| :--- | :---: | :---: | :--- |
+| `url` | 是（与 `urlB64` 二选一） | — | 目标文件 HTTP/HTTPS 下载地址（需 `encodeURIComponent` 编码） |
+| `urlB64` | 否 | — | URL-safe Base64 编码的文件地址（适合 URL 本身含复杂多重查询参数，避免二次转义问题） |
+| `name` | 否 | 自动识别 | 自定义展示文件名与格式提示（例如 `采购审批单.xlsx`），无后缀下载接口强烈建议传入 |
+| `watermark` | 否 | 无 | 动态对角线防截屏水印文本（如 `张明 2026-12-15 内部机密`），纯 SVG 浮层且 `pointer-events: none` 不拦截滚动 |
+| `toolbar` | 否 | `1` | 是否显示顶部轻量预览条（`0` 隐藏顶部栏，适合深度无缝融入宿主页面） |
+| `download` | 否 | `1` | 是否显示顶部「下载原件」按钮（`0` 禁止顶部下载入口） |
+| `theme` | 否 | `light` | 预览页主题：`light`（浅色）或 `dark`（深色） |
+| `refresh` | 否 | `0` | 设为 `1` 时绕过服务端 LRU 缓存，强制重新拉取远程文件 |
+| `sign` / `exp` | 否 | — | 当服务端启用可选环境变量 `PREVIEW_SIGN_SECRET` 时生效的 HMAC-SHA256 防盗链签名与 Unix 过期时间戳 |
+
+### 3. 后端 REST API 接口
+
+| 接口 | 方法 | 说明 |
+| :--- | :---: | :--- |
+| `/api/preview/resolve` | `GET` / `POST` | 拉取并解析远程 URL 文件，返回 `previewType`、`fileName`、`fileStreamUrl` 及 Office 文档的 `yjsUpdateV2Base64`；`POST` Body 支持透传自定义鉴权请求头 `headers` |
+| `/api/preview/file/:cacheId` | `GET` | 流式输出缓存的原文件字节流，支持标准 **HTTP `206 Partial Content` Range**（PDF.js 分片加载），附加 `?download=1` 触发原件下载，响应头自带 `Content-Security-Policy: frame-ancestors *` |
+| `/api/preview/asset/:cacheId/:assetId` | `GET` | 内存直出 `.docx` / `.pptx` 解析提取的嵌入式图片资源 |
+| `/api/preview/health` | `GET` | 健康检查与当前 LRU 缓存条目数、内存占用及支持格式列表 |
+
+### 4. 独立无数据库模式启动（轻量微服务部署）
+
+如果你的内网只需要**纯预览服务**而不想部署 PostgreSQL / Valkey / SeaweedFS，可直接单独启动无状态预览后端与前端静态页：
+
+```bash
+# 仅构建共享内核与 API
+npm run build -w @online-office/shared-schema
+npm run build -w @online-office/api
+
+# 零数据库依赖启动独立预览服务（默认监听 http://0.0.0.0:4050）
+npm run start:preview    # 生产运行（或 npm run dev:preview 开发热重载）
+```
+
+可选 `.env` 调优与加固配置（内网默认开箱即用，均非必填）：
+
+```env
+PREVIEW_PORT=4050                 # 独立预览进程端口（挂载在主 API 时默认复用 4000 端口）
+PREVIEW_MAX_FILE_MB=50            # 单文件最大拉取体积限制（MB）
+PREVIEW_FETCH_TIMEOUT_MS=20000    # 拉取远程文件超时时间（毫秒）
+PREVIEW_CACHE_TTL_MS=1800000      # 内存 LRU 缓存有效期（毫秒，默认 30 分钟）
+PREVIEW_ALLOWED_HOSTS=            # 可选域名/IP 白名单（逗号分隔，支持 *.corp.local；留空不限制）
+PREVIEW_SIGN_SECRET=              # 可选 HMAC-SHA256 签名密钥（留空允许直接传 url 免签预览）
+```
+
+> 📘 更多 Vue / React 封装组件示例、Nginx 内网反向代理配置及鉴权签名脚本，请参阅 **[GitHub Wiki · 独立 URL 预览模块指南](https://github.com/Alvin0209/online-edit-office/wiki/URL-Preview-Module)**。
+
+---
+
 ## 🌐 在线免部署体验（GitHub Pages）
 
 不想配置本地环境？直接访问依托 GitHub Pages 托管的纯浏览器在线演示版：
@@ -245,6 +352,7 @@ npm run dev
 
 ```bash
 npm run build                               # 全工作区 TypeScript 编译与前端生产构建
+npm run dev:preview                         # 零数据库启动独立 URL 预览微服务（端口 4050）
 npm test                                    # 运行 shared-schema Vitest 单元测试
 node benchmarks/collab-load-test.mjs        # 全链路 E2E 协同与 Epoch 回滚验证
 node benchmarks/multi-user-complex-stress.mjs  # 四引擎 25 人并发复杂数据压测
@@ -258,9 +366,9 @@ npm run infra:down                          # 停止 Docker 基础设施
 ```text
 online-edit-office/
 ├── apps/
-│   ├── api/                 # Fastify 5 API：文档 CRUD、RBAC、OOXML/PDF 高保真导入、快照与 Epoch 回滚
+│   ├── api/                 # Fastify 5 API：文档 CRUD、RBAC、OOXML/PDF 导入、快照回滚与独立 URL 预览模块
 │   ├── collab/              # Hocuspocus 协同节点：字段级鉴权、L1 微批 WAL、L2 Zstd 压实、Valkey 广播
-│   └── web/                 # React 19 + Vite 6 协同工作台（端口 4120）与独立公式 Web Worker
+│   └── web/                 # React 19 + Vite 6 协同工作台 + 独立 /preview 预览页（端口 4120）与公式 Worker
 ├── packages/
 │   └── shared-schema/       # 统一 Y.Doc 契约、Univer/Slide/PDF 桥接、10 套 Excel 模板与权限校验内核
 ├── infra/

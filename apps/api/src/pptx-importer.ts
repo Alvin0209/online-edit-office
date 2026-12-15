@@ -22,6 +22,7 @@ export interface StoredMediaAsset {
   objectKey: string;
   byteSize: number;
   mimeType: string;
+  url?: string;
 }
 
 export type StoreMediaAssetFn = (params: {
@@ -1519,7 +1520,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
       const blipFill = findChild(bgPr, 'blipFill');
       const rId = findChild(blipFill, 'blip')?.attrs['r:embed'] ?? findChild(blipFill, 'blip')?.attrs.embed;
       const asset = await resolveMediaAsset(partPath, rId);
-      if (asset) return { imageUrl: `/api/assets/${asset.id}` };
+      if (asset) return { imageUrl: asset.url ?? `/api/assets/${asset.id}` };
     }
     const bgRef = findChild(bg, 'bgRef');
     if (bgRef) {
@@ -1642,7 +1643,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
           flipH: xfrm?.attrs.flipH === '1' || undefined,
           flipV: xfrm?.attrs.flipV === '1' || undefined,
           imageAssetId: asset.id,
-          imageUrl: `/api/assets/${asset.id}`,
+          imageUrl: asset.url ?? `/api/assets/${asset.id}`,
           imageFit: 'fill',
           imageCrop,
           href: picLink.href,
@@ -2060,7 +2061,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
           customSvgPath: customGeom?.d,
           customSvgViewBox: customGeom?.viewBox,
           imageAssetId: imageAsset?.id,
-          imageUrl: imageAsset ? `/api/assets/${imageAsset.id}` : undefined,
+          imageUrl: imageAsset ? imageAsset.url ?? `/api/assets/${imageAsset.id}` : undefined,
           href: shapeLink.href,
           slideJumpIndex: shapeLink.slideJumpIndex,
           fromMaster: isMasterOrLayout || undefined,
