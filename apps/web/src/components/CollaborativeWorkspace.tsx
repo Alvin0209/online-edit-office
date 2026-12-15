@@ -173,6 +173,14 @@ function CollaborativeWorkspaceImpl({
     [onNotify],
   );
 
+  // Keep latest parent callbacks in refs so identity changes NEVER destroy the live Y.Doc / HocuspocusProvider
+  const onEpochReloadRef = useRef(onEpochReloadRequired);
+  onEpochReloadRef.current = onEpochReloadRequired;
+  const onDocDeletedRef = useRef(onDocDeleted);
+  onDocDeletedRef.current = onDocDeleted;
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
+
   const { ydoc, provider, idbKey } = useMemo(() => {
     const doc = new Y.Doc({ gc: true });
     const key = `online-office:${user.id}:${docMeta.id}:epoch-${docMeta.docEpoch}`;
@@ -201,6 +209,14 @@ function CollaborativeWorkspaceImpl({
     setTitleDraft(docMeta.title);
     setIsStarred(docMeta.isStarred);
   }, [docMeta.title, docMeta.isStarred]);
+
+  // Destroy provider & Y.Doc ONLY when the document/session identity itself actually changes or unmounts
+  useEffect(() => {
+    return () => {
+      provider.destroy();
+      ydoc.destroy();
+    };
+  }, [provider, ydoc]);
 
   useEffect(() => {
     if (IS_DEMO_MODE) return;
@@ -353,7 +369,7 @@ function CollaborativeWorkspaceImpl({
       epochReloadingRef.current = true;
       provider.disconnect();
       indexedDB.deleteDatabase(idbKey);
-      onEpochReloadRequired(msg);
+      onEpochReloadRef.current(msg);
     };
 
     const handleStateless = ({ payload }: { payload: string }) => {
@@ -378,15 +394,15 @@ function CollaborativeWorkspaceImpl({
 
     const handleClose = ({ event }: { event: { code: number; reason: string } }) => {
       if (event.code === 4410) {
-        onDocDeleted(docMeta.id);
+        onDocDeletedRef.current(docMeta.id);
       } else if (event.code === WS_CLOSE_CODES.EPOCH_MISMATCH) {
         triggerEpochReset(
           '检测到文档已发生历史版本回滚，已拦截本地旧纪元离线缓存以避免脏数据复活，正在拉取最新状态。',
         );
       } else if (event.code === WS_CLOSE_CODES.ROLE_REVOKED) {
-        onEpochReloadRequired('你的文档权限已更新，正在重新校验权限并连接...');
+        onEpochReloadRef.current('你的文档权限已更新，正在重新校验权限并连接...');
       } else if (event.code === WS_CLOSE_CODES.FORBIDDEN_WRITE) {
-        showToast(`写入已被服务端拦截：${translateServerReason(event.reason)}`, 6000);
+        showToastRef.current(`写入已被服务端拦截：${translateServerReason(event.reason)}`, 6000);
       }
     };
 
@@ -396,12 +412,15 @@ function CollaborativeWorkspaceImpl({
           '检测到文档已发生历史版本回滚，已拦截本地旧纪元离线缓存以避免脏数据复活，正在拉取最新状态。',
         );
       } else {
-        onEpochReloadRequired(`权限校验已更新（${translateServerReason(reason)}），正在重新连接...`);
+        onEpochReloadRef.current(`权限校验已更新（${translateServerReason(reason)}），正在重新连接...`);
       }
     };
 
     provider.on('status', handleStatus);
     provider.on('synced', handleSynced);
+    if ((provider as unknown as { isSynced?: boolean }).isSynced) {
+      handleSynced({ state: true });
+    }
     provider.on('stateless', handleStateless);
     provider.on('close', handleClose);
     provider.on('authenticationFailed', handleAuthFailed);
@@ -420,10 +439,8 @@ function CollaborativeWorkspaceImpl({
       provider.off('close', handleClose);
       provider.off('authenticationFailed', handleAuthFailed);
       provider.awareness?.off('change', handleAwareness);
-      provider.destroy();
-      ydoc.destroy();
     };
-  }, [provider, ydoc, idbKey, docMeta.id, user.name, user.avatarColor, onEpochReloadRequired, onDocDeleted, showToast]);
+  }, [provider, ydoc, idbKey, docMeta.id, user.name, user.avatarColor]);
 
   const refreshSnapshots = useCallback(async () => {
     try {

@@ -1620,14 +1620,12 @@ function PdfAnnotatorPaneImpl({
                   outline.map((item, idx) => (
                     <button
                       key={idx}
-                      className={`doc-outline-item level-${Math.min(4, item.level + 1)}`}
+                      className={`doc-outline-item pdf-outline-item level-${Math.min(4, item.level + 1)}${pageNumber === item.pageNumber ? ' active' : ''}`}
                       onClick={() => jumpToPage(item.pageNumber)}
                       title={`${item.title}（第 ${item.pageNumber} 页）`}
                     >
-                      <span>{item.title}</span>
-                      <span className="muted-text" style={{ marginLeft: 6 }}>
-                        P{item.pageNumber}
-                      </span>
+                      <span className="pdf-outline-title">{item.title}</span>
+                      <span className="pdf-outline-page">P{item.pageNumber}</span>
                     </button>
                   ))
                 )}
