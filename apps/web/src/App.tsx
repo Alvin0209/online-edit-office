@@ -326,20 +326,27 @@ export function App() {
     [loadDocs, loadOrgNodes],
   );
 
+  const openSeqRef = useRef(0);
   const openDocument = useCallback(
     async (uid: string, docId: string, opts?: { skipHistory?: boolean }) => {
+      const seq = ++openSeqRef.current;
       setLoading(true);
       try {
         const session = await api.openDoc(uid, docId);
+        if (seq !== openSeqRef.current) return;
         setActiveSession(session);
         setSelectedDocId(docId);
         if (!opts?.skipHistory) {
           writeDocIdToUrl(docId, false);
         }
       } catch (err) {
-        setGlobalBanner(`打开文档失败：${(err as Error).message}`);
+        if (seq === openSeqRef.current) {
+          setGlobalBanner(`打开文档失败：${(err as Error).message}`);
+        }
       } finally {
-        setLoading(false);
+        if (seq === openSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [setGlobalBanner],
@@ -454,28 +461,42 @@ export function App() {
     void loadOrgNodes(currentUserId);
   }, [currentUserId, loadOrgNodes]);
 
+  const activeSessionRef = useRef(activeSession);
+  activeSessionRef.current = activeSession;
+
   useEffect(() => {
     localStorage.setItem('office_demo_user', currentUserId);
+    let cancelled = false;
     const timer = setTimeout(() => {
       loadDocs(currentUserId, { scope, filter: filterTab, q: searchQuery, org: selectedOrg })
         .then((list) => {
-          if (scope === 'trash') {
+          if (cancelled || scope === 'trash') {
             return;
           }
-          if (selectedDocId && list.some((d) => d.id === selectedDocId)) {
-            if (activeSession?.user.id !== currentUserId || activeSession?.document.id !== selectedDocId) {
-              void openDocument(currentUserId, selectedDocId);
+          const desiredDocId = selectedDocRef.current ?? readDocIdFromUrl();
+          const curSession = activeSessionRef.current;
+          if (desiredDocId && list.some((d) => d.id === desiredDocId)) {
+            if (curSession?.user.id !== currentUserId || curSession?.document.id !== desiredDocId) {
+              void openDocument(currentUserId, desiredDocId, { skipHistory: true });
             }
-          } else if (list.length > 0 && !activeSession) {
-            void openDocument(currentUserId, list[0].id);
+          } else if (desiredDocId && !curSession) {
+            // Preserve explicit URL deep-link (?doc=...) even if outside current filter
+            void openDocument(currentUserId, desiredDocId, { skipHistory: true });
+          } else if (list.length > 0 && !curSession) {
+            void openDocument(currentUserId, list[0].id, { skipHistory: true });
           } else if (list.length === 0 && filterTab === 'all' && !searchQuery && selectedOrg === 'all') {
             setActiveSession(null);
             setSelectedDocId(null);
           }
         })
-        .catch((err) => setGlobalBanner(`加载文档列表失败：${(err as Error).message}`));
+        .catch((err) => {
+          if (!cancelled) setGlobalBanner(`加载文档列表失败：${(err as Error).message}`);
+        });
     }, 120);
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [currentUserId, scope, filterTab, searchQuery, selectedOrg]);
 
   const handleCreateSubmit = async (payload: {
