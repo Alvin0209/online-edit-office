@@ -9,7 +9,7 @@
 [简体中文](./README.md) · [English](./README.en.md)
 
 [![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-16A34A.svg?style=flat-square&logo=githubpages&logoColor=white)](https://alvin0209.github.io/online-edit-office/)
-[![Release](https://img.shields.io/badge/Release-v0.2.2-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.3.0-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-permissive-license-matrix--acknowledgments)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -92,6 +92,22 @@ Multi-level `Department → Team → Folder` hierarchy with recursive subtree fi
     <td width="50%">
       <img src="./docs/screenshots/dark-mode-workspace.png" alt="Cohesive Dark Mode Workspace" width="100%" />
       <p align="center"><sub>Cohesive dark mode across sidebar, toolbars, thumbnail rail, and viewport</sub></p>
+    </td>
+  </tr>
+</table>
+
+### 5. Standalone URL File Preview Module & Cross-Origin `iframe` Embed (`v0.3.0`)
+Zero-database stateless file preview module built for intranet OA / ERP / Portal integration: pass any remote file URL via `/preview?url=...` to embed read-only **Word / Excel / PPT / PDF / Image** rendering inside an `<iframe>`, complete with dynamic diagonal watermarks, `postMessage` lifecycle callbacks, and an interactive embed generator.
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="./docs/screenshots/preview-iframe.png" alt="Cross-origin host embedding Word preview with dynamic watermark via iframe" width="100%" />
+      <p align="center"><sub>Cross-Origin Host Portal Embedding <code>report.docx</code> (Inline Chart + Diagonal Watermark + <code>postMessage</code> Ready Event)</sub></p>
+    </td>
+    <td width="50%">
+      <img src="./docs/screenshots/preview-playground.png" alt="Standalone URL Preview Playground and iframe Code Generator" width="100%" />
+      <p align="center"><sub>Built-In <code>/preview</code> Interactive Playground & One-Click <code>&lt;iframe&gt;</code> Code Generator</sub></p>
     </td>
   </tr>
 </table>
@@ -193,6 +209,91 @@ With 48 live external WebSocket writers streaming **30,475 concurrent edits** ac
 - **PPT 100-slide deck** (rapid slide switching): **0 LongTasks (>50ms)**, JS Heap `115.6 MB`
 
 > 💡 **Built-in Performance Telemetry HUD**: Append `?perf=1` to any URL (e.g. `http://localhost:4120/?perf=1`) to display real-time FPS, P95/Max frame time, LongTask count, remote Yjs frames, and JS heap usage.
+
+---
+
+## 🔍 Standalone URL File Preview Module (One-Line `iframe`)
+
+Starting in `v0.3.0`, Online Edit Office ships a **stateless, zero-database** standalone URL preview module (a pure permissive-licensed alternative to kkFileView). Any internal web app (OA, ERP, CRM, ticketing, enterprise portal) can embed read-only previews of remote HTTP/HTTPS file URLs with a single `<iframe>` tag.
+
+### Highlights
+
+- **Full Format Coverage**: **Word** (`.docx`, `.md`, `.txt`, `.html`, code/logs), **Excel** (`.xlsx`, `.csv`, `.tsv`), **PPT** (`.pptx`), **PDF** (`.pdf` with HTTP `206 Range` byte-range streaming), and **Images** (`.png`, `.jpg`, `.webp`, `.gif`, `.bmp`, `.svg` with wheel zoom & 90° rotation).
+- **Extensionless URL Format Sniffing**: Automatically identifies real file formats for extensionless download endpoints (e.g. `/download?fileId=123`) using a 5-step cascade: `name` hint → `Content-Disposition` → URL path → magic bytes & JSZip OOXML structure inspection → `Content-Type`.
+- **Zero-DB In-Memory LRU Cache**: Runs with zero PostgreSQL / Valkey / SeaweedFS dependencies; built-in LRU cache (up to 64 files / 512 MB / 30 min TTL), in-flight concurrent request deduplication, and in-memory media asset serving (`/api/preview/asset/:cacheId/:assetId`) for embedded `.docx`/`.pptx` images.
+- **Dynamic Watermarks & `postMessage` Bridge**: Pass any diagonal anti-screenshot watermark text in the query string (`?watermark=...`) and receive structured `ready` / `error` callbacks via `window.parent.postMessage`.
+
+### 1. One-Line `iframe` Integration
+
+```html
+<iframe
+  id="office-preview"
+  src="http://your-preview-host:4120/preview?url=http%3A%2F%2F10.1.1.20%3A8080%2Ffiles%2FQ4-Report.docx&watermark=Alice%202026-12-15%20Internal"
+  width="100%"
+  height="780"
+  frameborder="0"
+  allowfullscreen
+></iframe>
+
+<script>
+  window.addEventListener('message', (event) => {
+    if (event.data?.source !== 'online-office-preview') return;
+    if (event.data.type === 'ready') {
+      console.log('Preview ready:', event.data.fileName, event.data.previewType, event.data.cached);
+    } else if (event.data.type === 'error') {
+      console.error('Preview failed:', event.data.message);
+    }
+  });
+</script>
+```
+
+> 💡 **Interactive Playground**: Open `http://localhost:4120/preview` without `?url=` to test any URL interactively and copy ready-to-paste `<iframe>` embed snippets.
+
+### 2. URL Query Parameters
+
+| Parameter | Required | Default | Description |
+| :--- | :---: | :---: | :--- |
+| `url` | Yes (or `urlB64`) | — | URL-encoded HTTP/HTTPS target file URL |
+| `urlB64` | No | — | URL-safe Base64 encoded file URL (avoids double-escaping when source URLs contain nested query parameters) |
+| `name` | No | Auto-detected | Display filename & format hint (e.g. `Approval.xlsx`), recommended for extensionless download endpoints |
+| `watermark` | No | None | Repeating diagonal SVG watermark overlay text (`pointer-events: none`, never blocks scrolling) |
+| `toolbar` | No | `1` | Show lightweight preview header bar (`0` hides top bar for seamless chrome-free embedding) |
+| `download` | No | `1` | Show "Download Original" button in the preview bar (`0` hides download button) |
+| `theme` | No | `light` | Color theme: `light` or `dark` |
+| `refresh` | No | `0` | Set to `1` to bypass server LRU cache and re-fetch the remote file |
+| `sign` / `exp` | No | — | Optional HMAC-SHA256 signature & Unix expiration timestamp when `PREVIEW_SIGN_SECRET` is configured |
+
+### 3. Preview REST API Endpoints
+
+| Endpoint | Method | Description |
+| :--- | :---: | :--- |
+| `/api/preview/resolve` | `GET` / `POST` | Fetches & parses the target URL; returns `previewType`, `fileName`, `fileStreamUrl`, and `yjsUpdateV2Base64` for Office docs (`POST` supports custom upstream `headers`) |
+| `/api/preview/file/:cacheId` | `GET` | Streams cached file bytes with **HTTP `206 Partial Content` Range** support for PDF.js, `?download=1` attachment mode, and `Content-Security-Policy: frame-ancestors *` |
+| `/api/preview/asset/:cacheId/:assetId` | `GET` | Serves embedded images extracted from `.docx` / `.pptx` directly from memory |
+| `/api/preview/health` | `GET` | Health check reporting LRU cache entry count, memory usage, and supported extensions |
+
+### 4. Standalone Zero-DB Microservice Mode
+
+To deploy **only** the stateless URL preview backend without PostgreSQL, Valkey, or SeaweedFS:
+
+```bash
+npm run build -w @online-office/shared-schema
+npm run build -w @online-office/api
+npm run start:preview   # Starts standalone stateless preview API on PREVIEW_PORT=4050 (dev: npm run dev:preview)
+```
+
+Optional `.env` configuration (intranet-ready out of the box):
+
+```env
+PREVIEW_PORT=4050                 # Standalone preview port (defaults to sharing :4000 inside full API)
+PREVIEW_MAX_FILE_MB=50            # Max remote file size in MB
+PREVIEW_FETCH_TIMEOUT_MS=20000    # Remote fetch timeout in ms
+PREVIEW_CACHE_TTL_MS=1800000      # In-memory LRU cache TTL in ms (30 min default)
+PREVIEW_ALLOWED_HOSTS=            # Optional comma-separated host allowlist (supports *.corp.local; empty = unrestricted)
+PREVIEW_SIGN_SECRET=              # Optional HMAC-SHA256 signing secret (empty = direct ?url= preview)
+```
+
+> 📘 See **[GitHub Wiki · URL Preview Module Guide](https://github.com/Alvin0209/online-edit-office/wiki/URL-Preview-Module)** for React/Vue wrapper snippets, Nginx intranet proxy templates, and HMAC signing recipes.
 
 ---
 

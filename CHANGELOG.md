@@ -4,6 +4,19 @@ All notable changes to **Online Edit Office** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-15
+
+### Added
+- **Standalone URL File Preview Module (`iframe` Integration)**:
+  - Stateless backend preview module (`apps/api/src/preview-routes.ts`) and zero-database standalone microservice entrypoint (`apps/api/src/preview-standalone.ts`, `npm run dev:preview` / `npm run start:preview` on `PREVIEW_PORT=4050`).
+  - REST endpoints `GET/POST /api/preview/resolve`, `GET /api/preview/file/:cacheId` (with full **HTTP `206 Partial Content` Range** streaming for PDF.js and `Content-Security-Policy: frame-ancestors *`), `GET /api/preview/asset/:cacheId/:assetId`, and `GET /api/preview/health`.
+  - 5-stage smart format detection cascade (`name` hint → `Content-Disposition` → URL path → binary magic bytes & JSZip OOXML structure inspection → `Content-Type`) supporting extensionless intranet download URLs.
+  - In-memory LRU cache (64 entries / 512 MB cap / 30 min TTL) with concurrent in-flight request deduplication, plus optional `.env` security knobs (`PREVIEW_ALLOWED_HOSTS`, `PREVIEW_SIGN_SECRET`, `PREVIEW_MAX_FILE_MB`, `PREVIEW_FETCH_TIMEOUT_MS`).
+  - Dedicated lightweight frontend preview route (`/preview` / `?mode=preview`, `StandalonePreviewPage.tsx`, 5.2 KB gzipped entry) supporting read-only **Word / Excel / PPT / PDF** plus built-in zoomable/rotatable **Image Previewer** (`.png/.jpg/.webp/.gif/.bmp/.svg`).
+  - URL query options: `url`, `urlB64`, `name`, `watermark` (diagonal SVG overlay with `pointer-events: none`), `toolbar=0|1`, `download=0|1`, `theme=light|dark`, `refresh=1`, `sign`, and `exp`.
+  - Cross-origin `window.parent.postMessage` lifecycle protocol (`source: 'online-office-preview'`, `type: 'ready' | 'error'`) and interactive `/preview` Playground & `<iframe>` embed code generator.
+- **Custom Media Asset URL Hook**: Extended `StoredMediaAsset` in `pptx-importer.ts` and `docx-importer.ts` with optional `url` so embedded Word/PPT images stream seamlessly from memory in stateless preview mode while keeping S3 `/api/assets/:id` unchanged for collaborative documents.
+
 ## [0.2.2] - 2026-12-14
 
 ### Added
@@ -57,6 +70,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Initial pure permissive-licensed (MIT / Apache-2.0 / BSD / ISC / PostgreSQL) collaborative office monorepo covering **Word (TipTap OSS)**, **Excel (Univer OSS + Formula Web Worker + 10 MIT Templates)**, **PPT (Custom Yjs Vector Engine)**, and **PDF (PDF.js Virtualized Reader & `pdf-lib` Dual Export)**.
 - Unified `Y.Doc` contract, server-side Yjs binary namespace RBAC guard, L1 micro-batched WAL + L2 Zstd snapshot compaction, Epoch-safe version rollback, user-scoped `y-indexeddb` offline persistence, and 4-engine multi-user stress benchmark suite.
 
+[0.3.0]: https://github.com/Alvin0209/online-edit-office/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/Alvin0209/online-edit-office/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Alvin0209/online-edit-office/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Alvin0209/online-edit-office/compare/v0.1.0...v0.2.0
