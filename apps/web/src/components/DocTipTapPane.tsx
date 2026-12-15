@@ -468,6 +468,7 @@ function DocTipTapPaneImpl({
   const [zoom, setZoom] = useState(1);
   const [outlineOpen, setOutlineOpen] = useState(true);
   const [outlineItems, setOutlineItems] = useState<OutlineHeading[]>([]);
+  const [activeHeadingPos, setActiveHeadingPos] = useState<number | null>(null);
   const [wordCount, setWordCount] = useState(0);
   const [showColorMenu, setShowColorMenu] = useState<'text' | 'bg' | null>(null);
   const [exportingDocx, setExportingDocx] = useState(false);
@@ -861,15 +862,24 @@ function DocTipTapPaneImpl({
   const jumpToPos = useCallback(
     (pos: number, to?: number) => {
       if (!editor) return;
-      editor.chain().setTextSelection(to ? { from: pos, to } : pos + 1).run();
-      try {
-        const domPos = editor.view.domAtPos(pos + 1);
-        const targetEl =
-          domPos.node instanceof HTMLElement ? domPos.node : domPos.node.parentElement;
-        targetEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      } catch {
-        editor.chain().scrollIntoView().run();
-      }
+      setActiveHeadingPos(pos);
+      const safePos = Math.min(Math.max(1, pos + 1), Math.max(1, editor.state.doc.content.size - 1));
+      editor.chain().setTextSelection(to ? { from: pos, to } : safePos).run();
+      const scrollNow = (behavior: ScrollBehavior) => {
+        try {
+          const domPos = editor.view.domAtPos(safePos);
+          const targetEl =
+            domPos.node instanceof HTMLElement ? domPos.node : domPos.node.parentElement;
+          targetEl?.scrollIntoView({ behavior, block: 'center' });
+        } catch {
+          editor.chain().scrollIntoView().run();
+        }
+      };
+      // Instant first jump forces Chromium content-visibility: auto to lay out the target region immediately
+      scrollNow('auto');
+      // Settle passes align the exact heading dead-center once surrounding blocks expand from intrinsic size
+      requestAnimationFrame(() => scrollNow('auto'));
+      window.setTimeout(() => scrollNow('auto'), 100);
     },
     [editor],
   );
@@ -1537,7 +1547,7 @@ function DocTipTapPaneImpl({
                 outlineItems.map((h, i) => (
                   <button
                     key={`${h.pos}-${i}`}
-                    className={`doc-outline-item level-${Math.min(4, h.level)}`}
+                    className={`doc-outline-item level-${Math.min(4, h.level)}${activeHeadingPos === h.pos ? ' active' : ''}`}
                     onClick={() => jumpToPos(h.pos)}
                     title={h.text}
                   >
@@ -1554,10 +1564,20 @@ function DocTipTapPaneImpl({
             className={`editor-paper ${pageMode === 'a4' ? 'paper-a4' : 'paper-flow'}`}
             style={
               zoom !== 1
-                ? {
-                    transform: `scale(${zoom})`,
-                    transformOrigin: 'top center',
-                  }
+                ? ({
+                    '--doc-zoom': String(zoom),
+                    ...(pageMode === 'a4'
+                      ? {
+                          width: `${Math.round(794 * zoom)}px`,
+                          maxWidth: `${Math.round(794 * zoom)}px`,
+                          padding: `${Math.round(72 * zoom)}px ${Math.round(76 * zoom)}px`,
+                        }
+                      : {
+                          width: `min(${Math.round(1040 * zoom)}px, 100%)`,
+                          maxWidth: `${Math.round(1040 * zoom)}px`,
+                          padding: `${Math.round(36 * zoom)}px ${Math.round(48 * zoom)}px`,
+                        }),
+                  } as React.CSSProperties)
                 : undefined
             }
           >
