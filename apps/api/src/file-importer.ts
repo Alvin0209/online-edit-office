@@ -12,6 +12,7 @@ import {
   type StoreMediaAssetFn,
   populateSlideYDocFromPptxHighFidelity,
 } from './pptx-importer.js';
+import { populateSheetYDocFromXlsxHighFidelity } from './xlsx-importer.js';
 
 export interface ImportedFileStats {
   fileName: string;
@@ -34,6 +35,7 @@ const EXTENSION_TO_DOC_TYPE: Record<string, DocType> = {
   '.html': 'doc',
   '.htm': 'doc',
   '.xlsx': 'sheet',
+  '.xlsm': 'sheet',
   '.csv': 'sheet',
   '.tsv': 'sheet',
   '.pptx': 'slide',
@@ -829,16 +831,26 @@ export async function populateYDocFromUploadedFile(params: {
   }
 
   if (params.docType === 'sheet') {
-    const summary = await populateSheetYDocFromFile(
-      params.ydoc,
-      params.docId,
-      params.title,
-      ext || '.xlsx',
-      params.fileBuffer,
-    );
+    const sheetExt = ext || '.xlsx';
+    const summary =
+      sheetExt === '.csv' || sheetExt === '.tsv'
+        ? await populateSheetYDocFromFile(
+            params.ydoc,
+            params.docId,
+            params.title,
+            sheetExt,
+            params.fileBuffer,
+          )
+        : await populateSheetYDocFromXlsxHighFidelity({
+            ydoc: params.ydoc,
+            docId: params.docId,
+            title: params.title,
+            buffer: params.fileBuffer,
+            storeMediaAsset: params.storeMediaAsset,
+          });
     return {
       fileName: params.fileName,
-      extension: ext || '.xlsx',
+      extension: sheetExt,
       byteSize: params.fileBuffer.byteLength,
       summary,
     };

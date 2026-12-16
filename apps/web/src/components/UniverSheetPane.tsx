@@ -1,9 +1,24 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import type { HocuspocusProvider } from '@hocuspocus/provider';
 import { createUniver, defaultTheme, LocaleType, mergeLocales } from '@univerjs/presets';
-import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
+import { CalculationMode, UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
 import UniverPresetSheetsCoreZhCN from '@univerjs/preset-sheets-core/locales/zh-CN';
 import '@univerjs/preset-sheets-core/lib/index.css';
+import { UniverSheetsDrawingPreset } from '@univerjs/preset-sheets-drawing';
+import UniverPresetSheetsDrawingZhCN from '@univerjs/preset-sheets-drawing/locales/zh-CN';
+import '@univerjs/preset-sheets-drawing/lib/index.css';
+import { UniverSheetsHyperLinkPreset } from '@univerjs/preset-sheets-hyper-link';
+import UniverPresetSheetsHyperLinkZhCN from '@univerjs/preset-sheets-hyper-link/locales/zh-CN';
+import '@univerjs/preset-sheets-hyper-link/lib/index.css';
+import { UniverSheetsConditionalFormattingPreset } from '@univerjs/preset-sheets-conditional-formatting';
+import UniverPresetSheetsConditionalFormattingZhCN from '@univerjs/preset-sheets-conditional-formatting/locales/zh-CN';
+import '@univerjs/preset-sheets-conditional-formatting/lib/index.css';
+import { UniverSheetsFilterPreset } from '@univerjs/preset-sheets-filter';
+import UniverPresetSheetsFilterZhCN from '@univerjs/preset-sheets-filter/locales/zh-CN';
+import '@univerjs/preset-sheets-filter/lib/index.css';
+import { UniverSheetsNotePreset } from '@univerjs/preset-sheets-note';
+import UniverPresetSheetsNoteZhCN from '@univerjs/preset-sheets-note/locales/zh-CN';
+import '@univerjs/preset-sheets-note/lib/index.css';
 import {
   type DocRole,
   type SheetCellData,
@@ -56,6 +71,7 @@ const TRACKED_MUTATIONS = new Set([
 function cellSignature(cell: SheetCellData | null | undefined): string {
   if (!cell) return '';
   if (cell.f) return `f:${cell.f}|s:${cell.s ?? ''}`;
+  if (cell.p) return `p:${String((cell.p as { id?: string }).id ?? '')}|v:${cell.v ?? ''}|s:${cell.s ?? ''}`;
   return `v:${cell.v === undefined || cell.v === null ? '' : String(cell.v)}|t:${cell.t ?? ''}|s:${cell.s ?? ''}`;
 }
 
@@ -190,26 +206,58 @@ function UniverSheetPaneImpl({
       console.warn('[univer] Web Worker init fallback to main thread:', err);
     }
 
+    const isEditable = canEditRef.current;
     const { univer, univerAPI } = createUniver({
       locale: LocaleType.ZH_CN,
       locales: {
-        [LocaleType.ZH_CN]: mergeLocales(UniverPresetSheetsCoreZhCN),
+        [LocaleType.ZH_CN]: mergeLocales(
+          UniverPresetSheetsCoreZhCN,
+          UniverPresetSheetsDrawingZhCN,
+          UniverPresetSheetsHyperLinkZhCN,
+          UniverPresetSheetsConditionalFormattingZhCN,
+          UniverPresetSheetsFilterZhCN,
+          UniverPresetSheetsNoteZhCN,
+        ),
       },
       theme: defaultTheme,
       presets: [
         UniverSheetsCorePreset({
           container,
           workerURL: formulaWorker,
+          header: isEditable,
+          toolbar: isEditable,
+          contextMenu: isEditable,
+          formulaBar: true,
+          footer: {
+            sheetBar: true,
+            statisticBar: true,
+            menus: isEditable,
+            zoomSlider: true,
+            addSheetButtonConfig: { show: isEditable },
+          },
+          formula: {
+            // Honor Excel's exact pre-calculated cached values on open; compute empty/edited formulas dynamically
+            initialFormulaComputing: CalculationMode.WHEN_EMPTY,
+          },
           sheets: {
-            // Disable extra selection CSS/canvas animations for crisp native-Excel snap
             selectionAnimation: false,
+            isRowStylePrecedeColumnStyle: true,
+            disableForceStringMark: true,
           },
         }),
+        UniverSheetsDrawingPreset(),
+        UniverSheetsHyperLinkPreset(),
+        UniverSheetsConditionalFormattingPreset(),
+        UniverSheetsFilterPreset(),
+        UniverSheetsNotePreset(),
       ],
     });
 
+    let initialActiveSheetId: string | undefined;
     const buildInitialWorkbookData = () => {
       const snap = model.toWorkbookSnapshot();
+      const targetUnitId = snap.id || 'wb_1';
+      initialActiveSheetId = snap.activeSheetId;
       const sheetsObj: Record<string, any> = {};
       for (const sid of snap.sheetOrder) {
         const s = snap.sheets[sid];
@@ -217,15 +265,25 @@ function UniverSheetPaneImpl({
         sheetsObj[sid] = {
           id: s.id,
           name: s.name,
-          rowCount: Math.max(200, s.rowCount),
+          rowCount: Math.max(120, s.rowCount),
           columnCount: Math.max(26, s.columnCount),
-          defaultColumnWidth: 132,
-          defaultRowHeight: 28,
+          defaultColumnWidth: s.defaultColumnWidth ?? 116,
+          defaultRowHeight: s.defaultRowHeight ?? 26,
           cellData: s.cellData,
           mergeData: s.mergeData,
           ...(s.columnData ? { columnData: s.columnData } : {}),
           ...(s.rowData ? { rowData: s.rowData } : {}),
           ...(s.freeze ? { freeze: s.freeze } : {}),
+          ...(s.showGridlines !== undefined ? { showGridlines: s.showGridlines } : {}),
+          ...(s.gridlinesColor ? { gridlinesColor: s.gridlinesColor } : {}),
+          ...(s.tabColor ? { tabColor: s.tabColor } : {}),
+          ...(s.hidden !== undefined ? { hidden: s.hidden } : {}),
+          ...(s.zoomRatio !== undefined ? { zoomRatio: s.zoomRatio } : {}),
+          ...(s.rightToLeft !== undefined ? { rightToLeft: s.rightToLeft } : {}),
+          ...(s.defaultStyle !== undefined ? { defaultStyle: s.defaultStyle } : {}),
+          ...(s.rowHeader ? { rowHeader: s.rowHeader } : {}),
+          ...(s.columnHeader ? { columnHeader: s.columnHeader } : {}),
+          ...(s.backgroundImage ? { backgroundImage: s.backgroundImage } : {}),
         };
         for (const [rStr, cols] of Object.entries(s.cellData)) {
           for (const [cStr, cell] of Object.entries(cols)) {
@@ -242,18 +300,45 @@ function UniverSheetPaneImpl({
           cellData: {},
         };
       }
+      // Keep drawing resource unitId synchronized with the instantiated workbook id
+      const normalizedResources = snap.resources?.map((res) => {
+        if (res.name !== 'SHEET_DRAWING_PLUGIN') return res;
+        try {
+          const parsed = JSON.parse(res.data) as Record<string, { data?: Record<string, { unitId?: string }> }>;
+          for (const sheetEntry of Object.values(parsed)) {
+            if (!sheetEntry?.data) continue;
+            for (const drawing of Object.values(sheetEntry.data)) {
+              drawing.unitId = targetUnitId;
+              (drawing as Record<string, unknown>).allowTransform = isEditable;
+            }
+          }
+          return { name: res.name, data: JSON.stringify(parsed) };
+        } catch {
+          return res;
+        }
+      });
       return {
-        id: snap.id || 'wb_1',
+        id: targetUnitId,
         name: docTitleRef.current,
         locale: LocaleType.ZH_CN,
         sheetOrder: Object.keys(sheetsObj),
         sheets: sheetsObj,
+        ...(snap.dateSystem ? { dateSystem: snap.dateSystem as any } : {}),
+        ...(snap.defaultStyle !== undefined ? { defaultStyle: snap.defaultStyle } : {}),
         ...(snap.styles ? { styles: snap.styles } : {}),
+        ...(normalizedResources && normalizedResources.length > 0 ? { resources: normalizedResources } : {}),
       };
     };
 
     const workbook = univerAPI.createWorkbook(buildInitialWorkbookData());
     const unitId = workbook?.getId?.() ?? 'wb_1';
+    if (initialActiveSheetId) {
+      try {
+        workbook?.setActiveSheet?.(initialActiveSheetId);
+      } catch {
+        // Ignore if active sheet is hidden or unavailable
+      }
+    }
     univerApiRef.current = univerAPI;
     unitIdRef.current = unitId;
     setReady(true);
@@ -686,6 +771,7 @@ function UniverSheetPaneImpl({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
+        if (document.querySelector('.preview-shell.no-download')) return;
         e.preventDefault();
         void handleExportXlsx();
       }
@@ -696,33 +782,34 @@ function UniverSheetPaneImpl({
 
   return (
     <div className="engine-pane">
-      <div className="editor-toolbar">
-        <div className="toolbar-group">
-          <button
-            className="tool-btn"
-            disabled={!canEdit}
-            onClick={() => undoManagerRef.current?.undo()}
-            title="个人独立撤销"
-          >
-            <Undo2 size={16} />
-          </button>
-          <button
-            className="tool-btn"
-            disabled={!canEdit}
-            onClick={() => undoManagerRef.current?.redo()}
-            title="个人独立重做"
-          >
-            <Redo2 size={16} />
-          </button>
-        </div>
-        <div className="toolbar-divider" />
-        <button
-          className="btn btn-ghost btn-sm"
-          disabled={!canEdit}
-          onClick={handleInsertSampleRow}
-        >
-          <Plus size={14} /> 追加公式行
-        </button>
+      <div className={`editor-toolbar${!canEdit ? ' sheet-preview-readonly-bar' : ''}`}>
+        {canEdit && (
+          <>
+            <div className="toolbar-group">
+              <button
+                className="tool-btn"
+                onClick={() => undoManagerRef.current?.undo()}
+                title="个人独立撤销"
+              >
+                <Undo2 size={16} />
+              </button>
+              <button
+                className="tool-btn"
+                onClick={() => undoManagerRef.current?.redo()}
+                title="个人独立重做"
+              >
+                <Redo2 size={16} />
+              </button>
+            </div>
+            <div className="toolbar-divider" />
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={handleInsertSampleRow}
+            >
+              <Plus size={14} /> 追加公式行
+            </button>
+          </>
+        )}
         {onOpenTemplates && (
           <button
             className="btn btn-ghost btn-sm"
@@ -766,6 +853,7 @@ function UniverSheetPaneImpl({
             className="btn btn-ghost btn-sm"
             disabled={exporting}
             onClick={handleExportXlsx}
+            title="导出标准 Excel (.xlsx) 文件"
           >
             <Download size={14} /> {exporting ? '正在导出...' : '导出 Excel'}
           </button>

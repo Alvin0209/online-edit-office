@@ -15,6 +15,20 @@ export interface SheetFreezeConfig {
   startColumn: number;
 }
 
+export interface SheetColumnData {
+  w?: number;
+  hd?: number;
+  s?: string;
+}
+
+export interface SheetRowData {
+  h?: number;
+  ia?: number;
+  ah?: number;
+  hd?: number;
+  s?: string;
+}
+
 export interface SheetSnapshotView {
   id: string;
   name: string;
@@ -22,9 +36,26 @@ export interface SheetSnapshotView {
   columnCount: number;
   cellData: Record<number, Record<number, SheetCellData>>;
   mergeData: MergeRegion[];
-  columnData?: Record<number, { w: number }>;
-  rowData?: Record<number, { h: number }>;
+  columnData?: Record<number, SheetColumnData>;
+  rowData?: Record<number, SheetRowData>;
   freeze?: SheetFreezeConfig;
+  defaultColumnWidth?: number;
+  defaultRowHeight?: number;
+  showGridlines?: number;
+  gridlinesColor?: string;
+  tabColor?: string;
+  hidden?: number;
+  zoomRatio?: number;
+  rightToLeft?: number;
+  defaultStyle?: string | Record<string, unknown>;
+  rowHeader?: { width: number; hidden?: number };
+  columnHeader?: { height: number; hidden?: number };
+  backgroundImage?: Record<string, unknown>;
+}
+
+export interface WorkbookResourceEntry {
+  name: string;
+  data: string;
 }
 
 export interface WorkbookSnapshotView {
@@ -33,6 +64,10 @@ export interface WorkbookSnapshotView {
   sheetOrder: string[];
   sheets: Record<string, SheetSnapshotView>;
   styles?: Record<string, Record<string, unknown>>;
+  dateSystem?: string;
+  activeSheetId?: string;
+  defaultStyle?: string | Record<string, unknown>;
+  resources?: WorkbookResourceEntry[];
 }
 
 let idCounter = 0;
@@ -104,7 +139,7 @@ export class UniverYjsModel {
       const { rowId, colId } = this.ensureExtent(sheet, rowIdx, colIdx);
       const cells = sheet.get('cells') as Y.Map<SheetCellData>;
       const key = `${rowId}:${colId}`;
-      if (cell === null || (cell.v === undefined && cell.f === undefined && cell.s === undefined)) {
+      if (cell === null || (cell.v === undefined && cell.f === undefined && cell.s === undefined && cell.p === undefined)) {
         cells.delete(key);
       } else {
         cells.set(key, cell);
@@ -238,21 +273,23 @@ export class UniverYjsModel {
         }
       });
 
-      const rawColData = meta?.get('columnData');
-      const columnData =
-        rawColData instanceof Y.AbstractType
-          ? (rawColData.toJSON() as Record<number, { w: number }>)
-          : (rawColData as Record<number, { w: number }> | undefined);
-      const rawRowData = meta?.get('rowData');
-      const rowData =
-        rawRowData instanceof Y.AbstractType
-          ? (rawRowData.toJSON() as Record<number, { h: number }>)
-          : (rawRowData as Record<number, { h: number }> | undefined);
-      const rawFreeze = meta?.get('freeze');
-      const freeze =
-        rawFreeze instanceof Y.AbstractType
-          ? (rawFreeze.toJSON() as SheetFreezeConfig)
-          : (rawFreeze as SheetFreezeConfig | undefined);
+      const unwrap = <T,>(v: unknown): T | undefined =>
+        v instanceof Y.AbstractType ? (v.toJSON() as T) : (v as T | undefined);
+      const columnData = unwrap<Record<number, SheetColumnData>>(meta?.get('columnData'));
+      const rowData = unwrap<Record<number, SheetRowData>>(meta?.get('rowData'));
+      const freeze = unwrap<SheetFreezeConfig>(meta?.get('freeze'));
+      const defaultColumnWidth = unwrap<number>(meta?.get('defaultColumnWidth'));
+      const defaultRowHeight = unwrap<number>(meta?.get('defaultRowHeight'));
+      const showGridlines = unwrap<number>(meta?.get('showGridlines'));
+      const gridlinesColor = unwrap<string>(meta?.get('gridlinesColor'));
+      const tabColor = unwrap<string>(meta?.get('tabColor'));
+      const hidden = unwrap<number>(meta?.get('hidden'));
+      const zoomRatio = unwrap<number>(meta?.get('zoomRatio'));
+      const rightToLeft = unwrap<number>(meta?.get('rightToLeft'));
+      const defaultStyle = unwrap<string | Record<string, unknown>>(meta?.get('defaultStyle'));
+      const rowHeader = unwrap<{ width: number; hidden?: number }>(meta?.get('rowHeader'));
+      const columnHeader = unwrap<{ height: number; hidden?: number }>(meta?.get('columnHeader'));
+      const backgroundImage = unwrap<Record<string, unknown>>(meta?.get('backgroundImage'));
 
       sheets[sheetId] = {
         id: sheetId,
@@ -261,24 +298,42 @@ export class UniverYjsModel {
         columnCount: Math.max(26, colOrder.length + 10),
         cellData,
         mergeData,
-        columnData,
-        rowData,
-        freeze,
+        ...(columnData ? { columnData } : {}),
+        ...(rowData ? { rowData } : {}),
+        ...(freeze ? { freeze } : {}),
+        ...(defaultColumnWidth !== undefined ? { defaultColumnWidth } : {}),
+        ...(defaultRowHeight !== undefined ? { defaultRowHeight } : {}),
+        ...(showGridlines !== undefined ? { showGridlines } : {}),
+        ...(gridlinesColor ? { gridlinesColor } : {}),
+        ...(tabColor ? { tabColor } : {}),
+        ...(hidden !== undefined ? { hidden } : {}),
+        ...(zoomRatio !== undefined ? { zoomRatio } : {}),
+        ...(rightToLeft !== undefined ? { rightToLeft } : {}),
+        ...(defaultStyle !== undefined ? { defaultStyle } : {}),
+        ...(rowHeader ? { rowHeader } : {}),
+        ...(columnHeader ? { columnHeader } : {}),
+        ...(backgroundImage ? { backgroundImage } : {}),
       };
     }
 
-    const rawStyles = wb.get('styles');
-    const styles =
-      rawStyles instanceof Y.AbstractType
-        ? (rawStyles.toJSON() as Record<string, Record<string, unknown>>)
-        : (rawStyles as Record<string, Record<string, unknown>> | undefined);
+    const unwrapWb = <T,>(v: unknown): T | undefined =>
+      v instanceof Y.AbstractType ? (v.toJSON() as T) : (v as T | undefined);
+    const styles = unwrapWb<Record<string, Record<string, unknown>>>(wb.get('styles'));
+    const resources = unwrapWb<WorkbookResourceEntry[]>(wb.get('resources'));
+    const dateSystem = unwrapWb<string>(wb.get('dateSystem'));
+    const activeSheetId = unwrapWb<string>(wb.get('activeSheetId'));
+    const defaultStyle = unwrapWb<string | Record<string, unknown>>(wb.get('defaultStyle'));
 
     return {
       id: String(wb.get('id') ?? ''),
       name: String(wb.get('name') ?? 'Untitled'),
       sheetOrder,
       sheets,
-      styles,
+      ...(styles ? { styles } : {}),
+      ...(resources ? { resources } : {}),
+      ...(dateSystem !== undefined ? { dateSystem } : {}),
+      ...(activeSheetId ? { activeSheetId } : {}),
+      ...(defaultStyle !== undefined ? { defaultStyle } : {}),
     };
   }
 }
