@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { HocuspocusProvider } from '@hocuspocus/provider';
 import { Awareness } from 'y-protocols/awareness';
 import * as Y from 'yjs';
@@ -53,6 +53,12 @@ interface PreviewResolveResult {
   cached: boolean;
   elapsedMs: number;
   fileStreamUrl: string;
+  watermark?: string;
+  watermarkLocked?: boolean;
+  allowDownload?: boolean;
+  allowPrint?: boolean;
+  showToolbar?: boolean;
+  theme?: 'light' | 'dark';
   yjsUpdateV2Base64?: string;
 }
 
@@ -97,20 +103,169 @@ function postParentEvent(payload: Record<string, unknown>): void {
   }
 }
 
-function WatermarkOverlay({ text }: { text: string }) {
+function WatermarkOverlay({
+  text,
+  theme,
+  containerRef,
+}: {
+  text: string;
+  theme: 'light' | 'dark';
+  containerRef: React.RefObject<HTMLDivElement | null>;
+}) {
   const bgDataUri = useMemo(() => {
-    const safe = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="280" height="190"><text x="50%" y="50%" text-anchor="middle" dominant-baseline="middle" transform="rotate(-24 140 95)" fill="rgba(100,116,139,0.16)" font-family="PingFang SC,Microsoft YaHei,sans-serif" font-size="14" font-weight="600">${safe}</text></svg>`;
+    const safe = text
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+    const fill = theme === 'dark' ? 'rgba(226,232,240,0.18)' : 'rgba(71,85,105,0.17)';
+    const stroke = theme === 'dark' ? 'rgba(15,23,42,0.28)' : 'rgba(255,255,255,0.28)';
+    const width = Math.max(280, Math.min(520, safe.length * 14 + 140));
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="190"><text x="50%" y="50%" text-anchor="middle" dominant-baseline="middle" transform="rotate(-24 ${Math.round(width / 2)} 95)" fill="${fill}" stroke="${stroke}" stroke-width="0.6" paint-order="stroke" font-family="PingFang SC,Microsoft YaHei,sans-serif" font-size="14" font-weight="600">${safe}</text></svg>`;
     return `url("data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}")`;
-  }, [text]);
+  }, [text, theme]);
 
-  return (
-    <div
-      className="preview-watermark-layer"
-      aria-hidden="true"
-      style={{ backgroundImage: bgDataUri }}
-    />
-  );
+  // Self-healing DOM overlay protected by MutationObserver + periodic computedStyle check
+  useEffect(() => {
+    const parent = containerRef.current;
+    if (!parent || !text.trim()) return;
+
+    let overlay: HTMLDivElement | null = null;
+    let disposed = false;
+    let restoring = false;
+
+    const lockedCss = (forPrint = false) =>
+      [
+        `position: ${forPrint ? 'fixed' : 'absolute'} !important`,
+        'inset: 0 !important',
+        'top: 0 !important',
+        'left: 0 !important',
+        'right: 0 !important',
+        'bottom: 0 !important',
+        'width: 100% !important',
+        'height: 100% !important',
+        'display: block !important',
+        'visibility: visible !important',
+        'opacity: 1 !important',
+        'transform: none !important',
+        'filter: none !important',
+        'clip: auto !important',
+        'clip-path: none !important',
+        'pointer-events: none !important',
+        'user-select: none !important',
+        '-webkit-user-select: none !important',
+        'z-index: 2147483000 !important',
+        'background-repeat: repeat !important',
+        'background-position: 0 0 !important',
+        `background-image: ${bgDataUri} !important`,
+        'background-size: auto !important',
+        '-webkit-print-color-adjust: exact !important',
+        'print-color-adjust: exact !important',
+      ].join('; ') + ';';
+
+    const mountOverlay = () => {
+      if (disposed || restoring) return;
+      restoring = true;
+      try {
+        if (overlay && overlay.parentNode) {
+          overlay.parentNode.removeChild(overlay);
+        }
+        const el = document.createElement('div');
+        el.className = 'preview-watermark-layer';
+        el.setAttribute('aria-hidden', 'true');
+        el.setAttribute('data-wm-guard', Math.random().toString(36).slice(2, 8));
+        el.style.cssText = lockedCss();
+        parent.appendChild(el);
+        overlay = el;
+      } finally {
+        restoring = false;
+      }
+    };
+
+    const enforceIntegrity = () => {
+      if (disposed || restoring) return;
+      if (!overlay || overlay.parentNode !== parent) {
+        mountOverlay();
+        return;
+      }
+      const cs = window.getComputedStyle(overlay);
+      const pr = parent.getBoundingClientRect();
+      const or = overlay.getBoundingClientRect();
+      const tampered =
+        cs.display === 'none' ||
+        cs.visibility !== 'visible' ||
+        Number(cs.opacity) < 0.95 ||
+        !cs.backgroundImage ||
+        cs.backgroundImage === 'none' ||
+        cs.clipPath !== 'none' ||
+        cs.transform !== 'none' ||
+        cs.filter !== 'none' ||
+        Number(cs.zIndex) < 2147480000 ||
+        (pr.width > 50 && or.width < pr.width * 0.85) ||
+        (pr.height > 50 && or.height < pr.height * 0.85);
+      if (tampered) {
+        mountOverlay();
+      }
+    };
+
+    mountOverlay();
+
+    const observer = new MutationObserver(() => {
+      if (restoring || disposed) return;
+      const prev = overlay;
+      enforceIntegrity();
+      if (overlay !== prev) attachObservers();
+    });
+
+    const attachObservers = () => {
+      observer.disconnect();
+      observer.observe(parent, { childList: true });
+      if (overlay) {
+        observer.observe(overlay, {
+          attributes: true,
+          attributeFilter: ['style', 'class', 'hidden', 'id', 'aria-hidden'],
+        });
+      }
+    };
+    attachObservers();
+
+    const onBeforePrint = () => {
+      if (overlay && !disposed) {
+        restoring = true;
+        overlay.style.cssText = lockedCss(true);
+        restoring = false;
+      }
+    };
+    const onAfterPrint = () => {
+      if (overlay && !disposed) {
+        restoring = true;
+        overlay.style.cssText = lockedCss(false);
+        restoring = false;
+      }
+    };
+    window.addEventListener('beforeprint', onBeforePrint);
+    window.addEventListener('afterprint', onAfterPrint);
+
+    const timer = window.setInterval(() => {
+      const prev = overlay;
+      enforceIntegrity();
+      if (overlay !== prev) attachObservers();
+    }, 1000);
+
+    return () => {
+      disposed = true;
+      window.removeEventListener('beforeprint', onBeforePrint);
+      window.removeEventListener('afterprint', onAfterPrint);
+      window.clearInterval(timer);
+      observer.disconnect();
+      if (overlay && overlay.parentNode) {
+        overlay.parentNode.removeChild(overlay);
+      }
+      overlay = null;
+    };
+  }, [bgDataUri, containerRef, text]);
+
+  return null;
 }
 
 function ImagePreviewPane({ src, fileName }: { src: string; fileName: string }) {
@@ -204,11 +359,18 @@ export function StandalonePreviewPage() {
   const [watermark, setWatermark] = useState(() => initialParams.get('watermark') ?? '');
   const [showToolbar, setShowToolbar] = useState(() => initialParams.get('toolbar') !== '0');
   const [allowDownload, setAllowDownload] = useState(() => initialParams.get('download') !== '0');
+  const [allowPrint, setAllowPrint] = useState(() => {
+    const p = initialParams.get('print');
+    if (p !== null) return p !== '0' && p !== 'false';
+    return initialParams.get('download') !== '0';
+  });
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     initialParams.get('theme') === 'dark' ? 'dark' : 'light',
   );
+  const [ticketParam, setTicketParam] = useState(() => (initialParams.get('ticket') ?? '').trim());
   const signParam = initialParams.get('sign') ?? '';
   const expParam = initialParams.get('exp') ?? '';
+  const previewBodyRef = useRef<HTMLDivElement | null>(null);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -231,11 +393,23 @@ export function StandalonePreviewPage() {
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  const hasTarget = Boolean(targetUrl.trim() || targetUrlB64.trim());
+  useEffect(() => {
+    if (allowPrint) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [allowPrint]);
+
+  const hasTarget = Boolean(ticketParam || targetUrl.trim() || targetUrlB64.trim());
 
   const fetchPreview = useCallback(
     async (forceRefresh = false) => {
-      if (!targetUrl.trim() && !targetUrlB64.trim()) return;
+      if (!ticketParam && !targetUrl.trim() && !targetUrlB64.trim()) return;
       setLoading(true);
       setError(null);
       try {
@@ -246,12 +420,21 @@ export function StandalonePreviewPage() {
         }
 
         const qs = new URLSearchParams();
-        if (targetUrlB64.trim()) qs.set('urlB64', targetUrlB64.trim());
-        else qs.set('url', targetUrl.trim());
-        if (fileNameHint.trim()) qs.set('name', fileNameHint.trim());
+        if (ticketParam) {
+          qs.set('ticket', ticketParam);
+        } else {
+          if (targetUrlB64.trim()) qs.set('urlB64', targetUrlB64.trim());
+          else qs.set('url', targetUrl.trim());
+          if (fileNameHint.trim()) qs.set('name', fileNameHint.trim());
+          const reqWatermark = signParam ? (initialParams.get('watermark') ?? '') : watermark;
+          const reqDownload = signParam ? (initialParams.get('download') ?? '1') : (allowDownload ? '1' : '0');
+          if (reqWatermark) qs.set('watermark', reqWatermark);
+          qs.set('download', reqDownload);
+          qs.set('print', allowPrint ? '1' : '0');
+          if (signParam) qs.set('sign', signParam);
+          if (expParam) qs.set('exp', expParam);
+        }
         if (forceRefresh || initialParams.get('refresh') === '1') qs.set('refresh', '1');
-        if (signParam) qs.set('sign', signParam);
-        if (expParam) qs.set('exp', expParam);
 
         const res = await fetch(`/api/preview/resolve?${qs.toString()}`);
         const text = await res.text();
@@ -266,6 +449,12 @@ export function StandalonePreviewPage() {
         }
         const parsed = data as PreviewResolveResult;
         setResolved(parsed);
+        // Always honor server-authoritative watermark & permission flags
+        if (typeof parsed.watermark === 'string') setWatermark(parsed.watermark);
+        if (typeof parsed.allowDownload === 'boolean') setAllowDownload(parsed.allowDownload);
+        if (typeof parsed.allowPrint === 'boolean') setAllowPrint(parsed.allowPrint);
+        if (typeof parsed.showToolbar === 'boolean') setShowToolbar(parsed.showToolbar);
+        if (parsed.theme === 'dark' || parsed.theme === 'light') setTheme(parsed.theme);
         document.title = `${parsed.fileName} - 在线预览 · 云协办公`;
         postParentEvent({
           type: 'ready',
@@ -284,7 +473,7 @@ export function StandalonePreviewPage() {
         setLoading(false);
       }
     },
-    [targetUrl, targetUrlB64, fileNameHint, initialParams, signParam, expParam],
+    [ticketParam, targetUrl, targetUrlB64, fileNameHint, initialParams, signParam, expParam],
   );
 
   useEffect(() => {
@@ -386,7 +575,7 @@ export function StandalonePreviewPage() {
             }}
           >
             <label className="field-label">
-              目标文件 URL（必填，支持 `.docx / .xlsx / .csv / .pptx / .pdf / .md / .txt / .png / .jpg / .svg`）
+              目标文件 URL（必填，支持 .docx / .xlsx / .csv / .pptx / .pdf / .md / .txt / .png / .jpg / .svg）
             </label>
             <input
               type="url"
@@ -427,7 +616,7 @@ export function StandalonePreviewPage() {
                   checked={showToolbar}
                   onChange={(e) => setShowToolbar(e.target.checked)}
                 />
-                显示顶部预览条（`toolbar=1`）
+                显示顶部预览条（toolbar=1）
               </label>
               <label>
                 <input
@@ -435,7 +624,7 @@ export function StandalonePreviewPage() {
                   checked={allowDownload}
                   onChange={(e) => setAllowDownload(e.target.checked)}
                 />
-                允许下载原文件（`download=1`）
+                允许下载原文件（download=1）
               </label>
               <label>
                 <input
@@ -443,7 +632,7 @@ export function StandalonePreviewPage() {
                   checked={theme === 'dark'}
                   onChange={(e) => setTheme(e.target.checked ? 'dark' : 'light')}
                 />
-                深色主题（`theme=dark`）
+                深色主题（theme=dark）
               </label>
             </div>
 
@@ -478,7 +667,7 @@ export function StandalonePreviewPage() {
   }
 
   return (
-    <div className="preview-shell">
+    <div className={`preview-shell${!allowDownload ? ' no-download' : ''}${!allowPrint ? ' no-print' : ''}`}>
       {showToolbar && (
         <header className="preview-topbar">
           <div className="preview-topbar-left">
@@ -511,7 +700,7 @@ export function StandalonePreviewPage() {
             {allowDownload && resolved && (
               <a
                 className="btn btn-ghost btn-sm"
-                href={`${resolved.fileStreamUrl}?download=1`}
+                href={`${resolved.fileStreamUrl}${resolved.fileStreamUrl.includes('?') ? '&' : '?'}download=1`}
                 download={resolved.fileName}
               >
                 <Download size={13} /> 下载原件
@@ -530,7 +719,7 @@ export function StandalonePreviewPage() {
         </header>
       )}
 
-      <div className="preview-body">
+      <div className="preview-body" ref={previewBodyRef} onContextMenu={watermark.trim() || !allowDownload ? (e) => { if ((e.target as HTMLElement)?.tagName === 'IMG') e.preventDefault(); } : undefined}>
         {loading && (
           <div className="preview-center-state">
             <Loader2 size={30} className="spin-icon" style={{ color: '#2563EB' }} />
@@ -556,6 +745,7 @@ export function StandalonePreviewPage() {
                 type="button"
                 className="btn btn-ghost btn-sm"
                 onClick={() => {
+                  setTicketParam('');
                   setTargetUrl('');
                   setTargetUrlB64('');
                   setResolved(null);
@@ -640,7 +830,14 @@ export function StandalonePreviewPage() {
           </>
         )}
 
-        {watermark.trim() && <WatermarkOverlay text={watermark.trim()} />}
+        {!allowPrint && (
+          <div className="preview-print-guard" aria-hidden="true">
+            当前文档受安全水印保护，禁止打印或另存为 PDF
+          </div>
+        )}
+        {watermark.trim() && (
+          <WatermarkOverlay text={watermark.trim()} theme={theme} containerRef={previewBodyRef} />
+        )}
       </div>
     </div>
   );

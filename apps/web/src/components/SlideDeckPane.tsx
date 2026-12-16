@@ -1222,6 +1222,7 @@ function SlideDeckPaneImpl({
             className="btn btn-ghost btn-sm"
             disabled={exporting}
             onClick={handleExportPptx}
+            title="导出标准 PowerPoint (.pptx) 文件"
           >
             <Download size={14} /> {exporting ? '正在导出...' : '导出 PPT'}
           </button>
