@@ -1,0 +1,933 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Online Edit Office · 独立 URL 文件在线预览接口",
+    "version": "0.3.2",
+    "description": "无状态、零数据库依赖的独立 URL 文件在线预览模块接口定义（OpenAPI 3.0.3，可直接导入 Apifox）。\n\n### 接入速查（30 秒看懂）\n- **普通内网免签模式（默认，`PREVIEW_SIGN_SECRET` 留空）**：前端直接用 `<iframe>` 打开 `GET /preview?url=<encodeURIComponent(文件地址)>` 即可，**无需**手调任何 `/api/preview/*` 内部接口。\n- **防篡改水印 / 禁下载安全模式（推荐生产 / `GpmMoM` 使用）**：\n  1. 服务端配置 `PREVIEW_SIGN_SECRET`（及可选 `PREVIEW_DEFAULT_WATERMARK`、`PREVIEW_LOCK_WATERMARK=1`）。\n  2. **方式 A（最推荐 · 票据模式）**：业务系统后端调用 `POST /api/preview/ticket`（携带 `x-preview-secret` 或 `Authorization: Bearer`），拿到短效随机 `ticket`，前端只打开 `/preview?ticket=<ticket>` —— 浏览器地址栏完全不暴露真实文件 URL、鉴权请求头与水印文案，用户无法篡改任何参数。\n  3. **方式 B（全参数 HMAC 签名）**：业务系统后端对 `${url}|${exp}|${watermark}|${download}|${name}` 计算 HMAC-SHA256 Hex，拼到 `/preview?url=...&exp=...&watermark=...&download=...&sign=...`。\n\n### 支持格式\n- **Word / 文档**：`.docx`、`.md`、`.txt`、`.html` 及常见纯文本/日志\n- **Excel / 表格**：`.xlsx`、`.xlsm`、`.csv`、`.tsv`（含主题色/Tint、全部 60 套内置表格样式与 dxf、隐藏行列/网格线、内嵌图片与浮动图形、超链接、条件格式、批注、自动筛选及 `Table1[@Col]` 结构化引用公式）\n- **PPT / 演示**：`.pptx`（含 9 级母版/版式占位符继承、`tableStyles.xml`、`grpFill`、负值 `srcRect` 图片裁剪与底部/顶部饼图图例）\n- **PDF / 版式**：`.pdf`（支持 HTTP `206 Partial Content` Range 分片加载）\n- **图片**：`.png`、`.jpg`、`.jpeg`、`.webp`、`.gif`、`.bmp`、`.svg`\n\n> ⚠️ **注意**：`GET /preview` 返回的是前端 HTML 页面（请复制到浏览器或 `<iframe src=\"...\">` 打开），Apifox 的「Preview」小窗不支持完整 SPA/Canvas 渲染。"
+  },
+  "servers": [
+    {
+      "url": "http://localhost:4120",
+      "description": "本地前端入口（推荐：同时支持 /preview 页面与 /api/preview/* 代理）"
+    },
+    {
+      "url": "http://localhost:4000",
+      "description": "本地主 API 服务（直连 Fastify）"
+    },
+    {
+      "url": "http://localhost:4050",
+      "description": "独立无库预览微服务（npm run start:preview）"
+    }
+  ],
+  "tags": [
+    {
+      "name": "1. 【前端唯一入口】iframe 预览页面",
+      "description": "外部前端只需调用这 1 个地址：拼好 URL 后放入浏览器地址栏或 <iframe src=\"...\"> 打开即可"
+    },
+    {
+      "name": "2. 【安全模式推荐】后端签发票据",
+      "description": "供业务系统后端（如 GpmMoM）服务端调用：把真实文件 URL、请求头、水印、下载/打印权限锁在服务端短效票据中"
+    },
+    {
+      "name": "3. 【内部配套接口】预览核心 API",
+      "description": "由 /preview 前端页面自动调用（无需前端手动对接），也可在 Apifox 用于后端联调与运维探活"
+    }
+  ],
+  "paths": {
+    "/preview": {
+      "get": {
+        "tags": [
+          "1. 【前端唯一入口】iframe 预览页面"
+        ],
+        "summary": "前端独立预览页（供浏览器 / iframe 打开）",
+        "description": "⚠️ 此地址返回 **前端 HTML 页面** 而非 JSON。请在浏览器地址栏或 `<iframe src=\"...\">` 中打开。\n\n### 前端最简调用示例\n```html\n<iframe\n  src=\"http://localhost:4120/preview?url=https%3A%2F%2Fwww.vertex42.com%2FFiles%2Fexclusive%2Fbill-of-materials.xlsx&watermark=%E5%BC%A0%E6%98%8E%202026-12-16&download=0\"\n  width=\"100%\" height=\"780\" frameborder=\"0\" allowfullscreen\n></iframe>\n```\n\n### 安全票据模式示例（推荐）\n```html\n<iframe src=\"http://localhost:4120/preview?ticket=后端签发的ticket\" width=\"100%\" height=\"780\" frameborder=\"0\" allowfullscreen></iframe>\n```",
+        "operationId": "openPreviewPage",
+        "parameters": [
+          {
+            "name": "ticket",
+            "in": "query",
+            "required": false,
+            "description": "【推荐 · 安全模式】由 POST /api/preview/ticket 签发的短效不透明票据。传入后将自动忽略 url / watermark / download / print 等地址栏参数，彻底防止用户篡改水印或越权下载",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "url",
+            "in": "query",
+            "required": false,
+            "description": "目标文件 HTTP/HTTPS 地址（未传 ticket 时使用；与 urlB64 二选一；都不填则打开交互式测试台）",
+            "schema": {
+              "type": "string",
+              "format": "uri"
+            },
+            "example": "https://www.vertex42.com/Files/exclusive/bill-of-materials.xlsx"
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": false,
+            "description": "可选：自定义展示文件名与格式提示（例如 采购审批单.xlsx），无后缀下载接口推荐填写",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "watermark",
+            "in": "query",
+            "required": false,
+            "description": "可选：动态对角线双色描边防截屏水印（内置 MutationObserver DOM 自愈 + 定时样式/尺寸巡检）。若服务端启用 PREVIEW_LOCK_WATERMARK=1，直传 ?watermark= 将被强制覆盖为 PREVIEW_DEFAULT_WATERMARK",
+            "schema": {
+              "type": "string"
+            },
+            "example": "张明 2026-12-16 内部资料"
+          },
+          {
+            "name": "download",
+            "in": "query",
+            "required": false,
+            "description": "是否允许下载原文件（1 允许，0 禁止：隐藏顶栏下载与引擎内全部导出按钮、拦截 Ctrl+Shift+E，并在后端文件流 st 令牌层面返回 HTTP 403）",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1",
+                "0"
+              ],
+              "default": "1"
+            }
+          },
+          {
+            "name": "print",
+            "in": "query",
+            "required": false,
+            "description": "是否允许打印 / 另存为 PDF（默认跟随 download；设为 0 时拦截 Ctrl/Cmd+P、隐藏打印按钮并启用 @media print 空白遮罩保护）",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1",
+                "0"
+              ]
+            }
+          },
+          {
+            "name": "toolbar",
+            "in": "query",
+            "required": false,
+            "description": "是否显示顶部轻量预览栏（1 显示，0 隐藏）",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1",
+                "0"
+              ],
+              "default": "1"
+            }
+          },
+          {
+            "name": "theme",
+            "in": "query",
+            "required": false,
+            "description": "页面主题（light 浅色 / dark 深色）",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "light",
+                "dark"
+              ],
+              "default": "light"
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "description": "设为 1 强制绕过服务端 30 分钟内存 LRU 缓存重新拉取",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "urlB64",
+            "in": "query",
+            "required": false,
+            "description": "可选：URL-safe Base64 编码的目标文件地址（源 URL 含多重复杂参数时使用）",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sign",
+            "in": "query",
+            "required": false,
+            "description": "可选：全参数 HMAC-SHA256 Hex 签名，原文为 `${url}|${exp}|${watermark}|${download}|${name}`（仅开启 PREVIEW_SIGN_SECRET 且未使用 ticket 时需要）",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "exp",
+            "in": "query",
+            "required": false,
+            "description": "可选：签名过期 Unix 秒级时间戳（配合 sign 使用）",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "前端 SPA 预览页面 HTML",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/preview/ticket": {
+      "post": {
+        "tags": [
+          "2. 【安全模式推荐】后端签发票据"
+        ],
+        "summary": "签发防篡改预览短效票据（POST）",
+        "description": "由业务系统**后端**（切勿在浏览器前端直接携带密钥调用）发起。将真实文件 URL、上游鉴权请求头 `headers`、当前登录人水印文案、是否允许下载与打印绑定到一个随机短效不透明 `ticket`（默认 300 秒，范围 30–86400 秒）。\n\n- 当服务端配置 `PREVIEW_SIGN_SECRET` 时，必须在请求头传入 `x-preview-secret: <secret>` 或 `Authorization: Bearer <secret>`（否则返回 HTTP 403）。\n- 即使同时配置了 `PREVIEW_LOCK_WATERMARK=1`，通过 `PREVIEW_SIGN_SECRET` 鉴权签发的票据仍支持按登录人动态定制水印（若票据省略 `watermark`，则自动兜底为 `PREVIEW_DEFAULT_WATERMARK`）。\n- 拿到返回值后，前端只需用 `<iframe>` 打开返回的 `previewPath`（即 `/preview?ticket=<ticket>`）。",
+        "operationId": "createPreviewTicket",
+        "parameters": [
+          {
+            "name": "x-preview-secret",
+            "in": "header",
+            "required": false,
+            "description": "服务端 PREVIEW_SIGN_SECRET 密钥（与 Authorization: Bearer <secret> 二选一；服务端未配置密钥时可留空）",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewTicketRequest"
+              },
+              "examples": {
+                "bomProtected": {
+                  "summary": "BOM 物料清单（锁水印 + 禁下载 + 禁打印）",
+                  "value": {
+                    "url": "https://www.vertex42.com/Files/exclusive/bill-of-materials.xlsx",
+                    "watermark": "张明 2026-12-16 机密BOM",
+                    "download": false,
+                    "print": false,
+                    "toolbar": true,
+                    "ttlSec": 300
+                  }
+                },
+                "intranetWithAuth": {
+                  "summary": "内网鉴权附件（透传 Authorization）",
+                  "value": {
+                    "url": "http://10.1.1.20:8080/api/attach/download?id=1001",
+                    "name": "产线工单.xlsx",
+                    "headers": {
+                      "Authorization": "Bearer your-internal-token"
+                    },
+                    "watermark": "李四 工号007",
+                    "download": false,
+                    "print": false,
+                    "ttlSec": 600
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "签发成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewTicketResponse"
+                },
+                "example": {
+                  "ok": true,
+                  "ticket": "rcsUnyKBoZcC8fkz6POEn0Gd",
+                  "previewPath": "/preview?ticket=rcsUnyKBoZcC8fkz6POEn0Gd",
+                  "expiresAt": 1797404175950,
+                  "ttlSec": 300
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/preview/resolve": {
+      "get": {
+        "tags": [
+          "3. 【内部配套接口】预览核心 API"
+        ],
+        "summary": "解析远程文件 URL 或票据（GET，内部接口）",
+        "description": "由 `/preview` 前端页面自动调用：拉取并解析远程文件 URL（或凭 `ticket` 解析服务端存储的 URL 与策略），命中内存 LRU 缓存时毫秒返回。同时返回服务端权威 `watermark`、`allowDownload`、`allowPrint` 及携带下载策略令牌 `?st=` 的 `fileStreamUrl`。",
+        "operationId": "resolvePreviewByGet",
+        "parameters": [
+          {
+            "name": "ticket",
+            "in": "query",
+            "required": false,
+            "description": "可选：由 POST /api/preview/ticket 签发的短效票据（优先于 url/watermark/download/print）",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "url",
+            "in": "query",
+            "required": false,
+            "description": "目标文件 HTTP/HTTPS 下载地址（与 ticket / urlB64 三选一）",
+            "schema": {
+              "type": "string",
+              "format": "uri"
+            },
+            "example": "https://www.vertex42.com/Files/exclusive/bill-of-materials.xlsx"
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": false,
+            "description": "可选：自定义文件名与格式提示",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "watermark",
+            "in": "query",
+            "required": false,
+            "description": "可选：水印文案（开启 PREVIEW_SIGN_SECRET 时参与签名校验；开启 PREVIEW_LOCK_WATERMARK=1 时会被覆盖）",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "download",
+            "in": "query",
+            "required": false,
+            "description": "可选：是否允许下载（1/0，参与签名校验与 fileStreamUrl st 令牌签发）",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ],
+              "default": "1"
+            }
+          },
+          {
+            "name": "print",
+            "in": "query",
+            "required": false,
+            "description": "可选：是否允许打印（1/0，默认跟随 download）",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "description": "可选：设为 1 或 true 时绕过 LRU 缓存强制重新拉取",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1",
+                "true",
+                "false"
+              ]
+            }
+          },
+          {
+            "name": "urlB64",
+            "in": "query",
+            "required": false,
+            "description": "可选：URL-safe Base64 编码的目标文件地址",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sign",
+            "in": "query",
+            "required": false,
+            "description": "可选：全参数 HMAC-SHA256 签名（原文：url|exp|watermark|download|name）",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "exp",
+            "in": "query",
+            "required": false,
+            "description": "可选：签名过期 Unix 秒级时间戳",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "解析成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewResolveResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "3. 【内部配套接口】预览核心 API"
+        ],
+        "summary": "解析远程文件 URL（POST，支持自定义请求头）",
+        "description": "支持通过 `headers` 透传 `Authorization`、`Cookie` 等上游鉴权请求头，适合后端联调或预热缓存。",
+        "operationId": "resolvePreviewByPost",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewResolveRequest"
+              },
+              "examples": {
+                "bom": {
+                  "summary": "工业 BOM 物料清单（4 表 / 25 张内嵌图）",
+                  "value": {
+                    "url": "https://www.vertex42.com/Files/exclusive/bill-of-materials.xlsx",
+                    "watermark": "张明 内部测试",
+                    "download": false
+                  }
+                },
+                "workOrder": {
+                  "summary": "工业生产/维修工单（3 表 / 5 张内嵌图）",
+                  "value": {
+                    "url": "https://www.vertex42.com/Files/exclusive/work-order-template.xlsx"
+                  }
+                },
+                "eiaLarge": {
+                  "summary": "美国 EIA 制造业能源统计大表（11,347 单元格）",
+                  "value": {
+                    "url": "https://www.eia.gov/consumption/manufacturing/data/2018/xls/Table1_1.xlsx"
+                  }
+                },
+                "pptxMedium": {
+                  "summary": "36 页高保真 PPTX 模板",
+                  "value": {
+                    "url": "https://www.testfilesample.com/samples/documents/pptx-medium.pptx"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "解析成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewResolveResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/api/preview/file/{cacheId}": {
+      "get": {
+        "tags": [
+          "3. 【内部配套接口】预览核心 API"
+        ],
+        "summary": "获取/下载缓存原文件流（内部接口，支持 206 Range）",
+        "description": "由 PDF.js 分片加载、图片预览及「下载原件」按钮自动调用。当传入 `?download=1` 且 `st` 令牌中 `dl=0`（或为空/过期/篡改，或开启 `PREVIEW_SIGN_SECRET` 却未携带 `st`）时，后端直接返回 `HTTP 403`。",
+        "operationId": "getPreviewFileStream",
+        "parameters": [
+          {
+            "name": "cacheId",
+            "in": "path",
+            "required": true,
+            "description": "由 /api/preview/resolve 返回的缓存 ID",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "st",
+            "in": "query",
+            "required": false,
+            "description": "由 /api/preview/resolve 自动签发的下载策略令牌（格式：dl.exp.sig）",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "download",
+            "in": "query",
+            "required": false,
+            "description": "设为 1 或 true 时以 attachment 触发下载（受 st 策略令牌保护）",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "Range",
+            "in": "header",
+            "required": false,
+            "description": "可选：HTTP 字节范围请求头（例如 bytes=0-1023）",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "完整原文件字节流"
+          },
+          "206": {
+            "description": "分片字节流（Partial Content）"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "预览缓存不存在或已过期"
+          }
+        }
+      }
+    },
+    "/api/preview/asset/{cacheId}/{assetId}": {
+      "get": {
+        "tags": [
+          "3. 【内部配套接口】预览核心 API"
+        ],
+        "summary": "获取 Word/Excel/PPT 内嵌图片资源（内部接口）",
+        "description": "由前端编辑器自动拉取 `.docx` / `.xlsx` / `.xlsm` / `.pptx` 中提取的嵌入式图片（内存直出，无需挂载对象存储）。",
+        "operationId": "getPreviewEmbeddedAsset",
+        "parameters": [
+          {
+            "name": "cacheId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "assetId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "图片二进制数据"
+          },
+          "404": {
+            "description": "图片缓存已过期或不存在"
+          }
+        }
+      }
+    },
+    "/api/preview/health": {
+      "get": {
+        "tags": [
+          "3. 【内部配套接口】预览核心 API"
+        ],
+        "summary": "预览模块健康检查（运维探活）",
+        "description": "返回运行状态、当前 LRU 缓存条目数、占用字节数及支持的文件扩展名清单。",
+        "operationId": "getPreviewHealth",
+        "responses": {
+          "200": {
+            "description": "服务正常",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewHealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "PreviewTicketRequest": {
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "description": "目标文件 HTTP/HTTPS 地址（仅保存在服务端内存，不暴露给浏览器）"
+          },
+          "name": {
+            "type": "string",
+            "description": "可选：自定义展示文件名与扩展名提示"
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "可选：透传给上游文件服务器的鉴权请求头（如 Authorization、Cookie）"
+          },
+          "watermark": {
+            "type": "string",
+            "description": "可选：强绑定水印文案（省略时若配置 PREVIEW_DEFAULT_WATERMARK 则自动兜底）"
+          },
+          "download": {
+            "type": "boolean",
+            "default": true,
+            "description": "是否允许下载原文件"
+          },
+          "print": {
+            "type": "boolean",
+            "description": "是否允许打印 / 另存为 PDF（默认跟随 download）"
+          },
+          "toolbar": {
+            "type": "boolean",
+            "description": "可选：是否显示顶部预览栏"
+          },
+          "theme": {
+            "type": "string",
+            "enum": [
+              "light",
+              "dark"
+            ],
+            "description": "可选：强制页面主题"
+          },
+          "ttlSec": {
+            "type": "integer",
+            "minimum": 30,
+            "maximum": 86400,
+            "default": 300,
+            "description": "票据有效期（秒，默认 300 秒）"
+          }
+        }
+      },
+      "PreviewTicketResponse": {
+        "type": "object",
+        "required": [
+          "ok",
+          "ticket",
+          "previewPath",
+          "expiresAt",
+          "ttlSec"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "ticket": {
+            "type": "string",
+            "description": "24 字符 URL-safe 随机短效票据"
+          },
+          "previewPath": {
+            "type": "string",
+            "description": "可直接拼在预览域名前缀后的前端路径（例如 /preview?ticket=xxx）"
+          },
+          "expiresAt": {
+            "type": "integer",
+            "description": "过期 Unix 毫秒时间戳"
+          },
+          "ttlSec": {
+            "type": "integer",
+            "description": "实际生效有效期（秒）"
+          }
+        }
+      },
+      "PreviewResolveRequest": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "urlB64": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "watermark": {
+            "type": "string"
+          },
+          "download": {
+            "type": "boolean",
+            "default": true
+          },
+          "refresh": {
+            "type": "boolean",
+            "default": false
+          },
+          "sign": {
+            "type": "string"
+          },
+          "exp": {
+            "type": "string"
+          }
+        }
+      },
+      "PreviewResolveResponse": {
+        "type": "object",
+        "required": [
+          "ok",
+          "cacheId",
+          "previewType",
+          "fileName",
+          "extension",
+          "mimeType",
+          "byteSize",
+          "summary",
+          "cached",
+          "elapsedMs",
+          "fileStreamUrl"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "cacheId": {
+            "type": "string"
+          },
+          "previewType": {
+            "type": "string",
+            "enum": [
+              "doc",
+              "sheet",
+              "slide",
+              "pdf",
+              "image"
+            ]
+          },
+          "fileName": {
+            "type": "string"
+          },
+          "extension": {
+            "type": "string"
+          },
+          "mimeType": {
+            "type": "string"
+          },
+          "byteSize": {
+            "type": "integer"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "cached": {
+            "type": "boolean"
+          },
+          "elapsedMs": {
+            "type": "number"
+          },
+          "fileStreamUrl": {
+            "type": "string",
+            "description": "附带签名策略令牌 ?st=dl.exp.sig 的原文件流相对路径"
+          },
+          "watermark": {
+            "type": "string",
+            "description": "服务端权威水印文案（前端以该字段为准）"
+          },
+          "watermarkLocked": {
+            "type": "boolean",
+            "description": "当前水印是否受票据/签名/PREVIEW_LOCK_WATERMARK 锁定"
+          },
+          "allowDownload": {
+            "type": "boolean",
+            "description": "服务端权威下载权限"
+          },
+          "allowPrint": {
+            "type": "boolean",
+            "description": "服务端权威打印权限"
+          },
+          "showToolbar": {
+            "type": "boolean",
+            "description": "可选：票据指定的顶栏显隐"
+          },
+          "theme": {
+            "type": "string",
+            "enum": [
+              "light",
+              "dark"
+            ],
+            "description": "可选：票据指定的页面主题"
+          },
+          "yjsUpdateV2Base64": {
+            "type": "string",
+            "description": "仅 Word/Excel/PPT 返回：Base64 编码的 Y.Doc V2 状态快照"
+          }
+        }
+      },
+      "PreviewHealthResponse": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "example": "ok"
+          },
+          "module": {
+            "type": "string",
+            "example": "online-office-preview"
+          },
+          "cachedEntries": {
+            "type": "integer"
+          },
+          "cachedBytes": {
+            "type": "integer"
+          },
+          "supportedFormats": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "properties": {
+          "statusCode": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "参数缺失、URL 非法、空文件或不支持的格式",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "域名不在白名单内、缺少/无效密钥、签名校验失败、票据过期或禁止下载",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "远程文件体积超过 PREVIEW_MAX_FILE_MB 限制（默认 50 MB）",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "BadGateway": {
+        "description": "无法连接目标文件服务器或上游返回非 2xx 状态码",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "GatewayTimeout": {
+        "description": "拉取远程文件超时（默认 20 秒）",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      }
+    }
+  }
+}

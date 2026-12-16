@@ -4,6 +4,33 @@ All notable changes to **Online Edit Office** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-16
+
+### Added
+- **Desktop-Class Direct OOXML Excel Importer (`apps/api/src/xlsx-importer.ts`)**: Replaced the ExcelJS-based `.xlsx` loader with a pure-permissive `jszip` + `saxes` direct OOXML SpreadsheetML parser supporting `.xlsx` and `.xlsm`:
+  - Full **Theme + exact ECMA-376 HLS `tint` + custom `<indexedColors>` + `rgb`** color engine (preserving intentional `#000000` solid fills and mapping all 13 Univer `BorderStyleTypes` plus diagonal borders).
+  - **All 60 built-in Excel Table Styles** (`TableStyleLight1–21`, `TableStyleMedium1–28`, `TableStyleDark1–11`), custom `<tableStyles>`, and `<dxfs>` differential formatting (including the OOXML `dxf` solid-fill `bgColor` quirk and explicit cell-fill overrides).
+  - **Exact MDW-calibrated column widths & row heights** (`ia: 0`), hidden rows/columns (`hd: 1`), `showGridLines`, `showRowColHeaders`, `tabColor`, `hidden`/`veryHidden` sheets, `zoomScale`, `rightToLeft`, active `tabSelected`, `date1904`, frozen `pane`, and worksheet background images.
+  - **Embedded images & floating shapes**: Parses `twoCellAnchor` / `oneCellAnchor` / `absoluteAnchor` in exact EMU coordinates (deduplicating media via S3 or preview LRU memory, supporting `svgBlip` fallback, skipping `hidden="1"` objects, and rendering `xdr:sp` / `xdr:cxnSp` shapes & connectors as Canvas-safe vector SVGs).
+  - **Formula & rich-text fidelity**: Shared formula relative A1 expansion, full Excel **Structured Reference** translation (`Table1[[#This Row],[Qty]]`, `Table1[@Col]`, `[#Totals]`, `[#Headers]`, cross-sheet tables), `_xlfn.`/`_xlws.` prefix stripping, sanitized Excel locale number formats (`[$-409]`, `[$¥-804]`), and multi-run rich text inheriting base cell font styles (ignoring `<rPh>` phonetic noise).
+  - **Hyperlinks, Notes, AutoFilter & Conditional Formatting**: External and internal sheet hyperlinks, `xl/comments*.xml` cell notes, worksheet/table `autoFilter`, and `conditionalFormatting` (`cellIs`, text rules, blanks, duplicate/unique, `top10`, `aboveAverage`, formula, `colorScale`, `dataBar`).
+- **5 Official Apache-2.0 Univer `1.6.3` Presets (`UniverSheetPane.tsx` & `univer.worker.ts`)**: Integrated `@univerjs/preset-sheets-drawing`, `@univerjs/preset-sheets-hyper-link`, `@univerjs/preset-sheets-conditional-formatting`, `@univerjs/preset-sheets-filter` (plus `worker`), and `@univerjs/preset-sheets-note`, with `CalculationMode.WHEN_EMPTY` (instant Excel cached values on open, live recalculation on edit/empty cells), read-only drawing transform lock, and a clean full-bleed read-only viewer toolbar.
+- **Preview Watermark Anti-Tamper & Opaque Ticket Mode**:
+  - Added `POST /api/preview/ticket` (short-lived opaque ticket, 30–86400s TTL, protected by `x-preview-secret` / `Authorization: Bearer` when `PREVIEW_SIGN_SECRET` is configured) and `/preview?ticket=<id>` so real file URLs, upstream auth headers, watermarks, and download/print flags never appear in browser URLs.
+  - Added `PREVIEW_DEFAULT_WATERMARK` and `PREVIEW_LOCK_WATERMARK` (`.env`), plus signed download-policy stream tokens (`?st=dl.exp.sig`) enforced on `GET /api/preview/file/:cacheId?download=1` (returns `HTTP 403` when `dl=0`, empty/invalid, or missing under `PREVIEW_SIGN_SECRET`).
+  - Upgraded `StandalonePreviewPage` watermark to a dual-tone legible SVG overlay with inline `!important` styles, `MutationObserver` + periodic `getComputedStyle` / bounding-rect self-healing, `beforeprint`/`afterprint` multi-page positioning, `print=0` guard (`Ctrl/Cmd+P` block + `@media print` mask), `download=0` hiding of all engine export buttons (including `Ctrl+Shift+E`), and image right-click protection.
+- **Apifox OpenAPI 3.0.3 Spec (`docs/apifox-preview-openapi.json`)**: Added ready-to-import OpenAPI documentation separating the single frontend entry (`GET /preview`), secure ticket issuance (`POST /api/preview/ticket`), and internal preview APIs.
+
+### Fixed
+- **PPTX OOXML Inheritance, Tables & Image Crops (`apps/api/src/pptx-importer.ts`, `SlideSurface.tsx`)**:
+  - Fixed full ECMA-376 §19.3.1.36 9-level placeholder inheritance (`presDefault` < `master txStyles` < `master` < `layout`, defaulting omitted `ph.type` to `obj` / `title`, and preventing sibling layout placeholders with different `idx` values from leaking `anchor="b"` onto siblings). Drops fallback default text elements on the 36-slide `pptx-medium.pptx` benchmark from `74/144` to `0/144`.
+  - Added script-separated theme fonts (`major/minor` Latin + EA), `bodyPr` insets/`normAutofit` inheritance, `lnSpc`/`spcBef`/`spcAft` (`spcPct` & `spcPts`), `endParaRPr.sz` empty-line height, `buClr`/`buAutoNum`, `clrMapOvr`, `pattFill`, and `grpSp` `groupFill` propagation.
+  - Added `ppt/tableStyles.xml` parsing including `<a:fillRef>`, `<a:lnRef>`, and ECMA-376 region-precedence outer borders (using physical last row/column rather than `lastRow`/`lastCol` accent flags).
+  - Fixed **negative OOXML `<a:srcRect>` out-crop/padded image frames** (ECMA-376 §20.1.8.55) and `<p:pic>` `spPr` background fills so padded ribbon screenshots keep exact aspect ratios instead of stretching.
+  - Upgraded `SlideChartRenderer` pie/doughnut charts with `legendPos` (`b`/`t` wrapping centered rows, `l`, `r`/`tr`), `firstSliceAng`, `titleColor`, and `titleFontSize`.
+- **HMAC Signature Parameter Binding (`preview-routes.ts`)**: Expanded `PREVIEW_SIGN_SECRET` canonical payload to `${url}|${exp}|${watermark}|${download}|${name}` so tampering with `watermark`, `download`, or `name` is rejected with `HTTP 403`.
+- **Preview Playground UI**: Removed leftover literal backticks from checkbox labels and fixed ticket-mode reset & signed-URL refresh behavior.
+
 ## [0.3.1] - 2026-12-15
 
 ### Fixed
@@ -82,6 +109,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Initial pure permissive-licensed (MIT / Apache-2.0 / BSD / ISC / PostgreSQL) collaborative office monorepo covering **Word (TipTap OSS)**, **Excel (Univer OSS + Formula Web Worker + 10 MIT Templates)**, **PPT (Custom Yjs Vector Engine)**, and **PDF (PDF.js Virtualized Reader & `pdf-lib` Dual Export)**.
 - Unified `Y.Doc` contract, server-side Yjs binary namespace RBAC guard, L1 micro-batched WAL + L2 Zstd snapshot compaction, Epoch-safe version rollback, user-scoped `y-indexeddb` offline persistence, and 4-engine multi-user stress benchmark suite.
 
+[0.3.2]: https://github.com/Alvin0209/online-edit-office/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Alvin0209/online-edit-office/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Alvin0209/online-edit-office/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/Alvin0209/online-edit-office/compare/v0.2.1...v0.2.2

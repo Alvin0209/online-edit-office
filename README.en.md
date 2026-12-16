@@ -9,7 +9,7 @@
 [简体中文](./README.md) · [English](./README.en.md)
 
 [![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-16A34A.svg?style=flat-square&logo=githubpages&logoColor=white)](https://alvin0209.github.io/online-edit-office/)
-[![Release](https://img.shields.io/badge/Release-v0.3.1-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.3.2-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-permissive-license-matrix--acknowledgments)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -125,11 +125,11 @@ Zero-database stateless file preview module built for intranet OA / ERP / Portal
   - CSS `content-visibility: auto` keeps typing at 0 LongTasks (>50ms) even in 100,000-character documents.
 - **📊 Excel Collaborative Spreadsheet (Univer OSS + Dedicated Formula Web Worker + 10 MIT Templates)**
   - Dedicated **Formula Web Worker** + **true $O(\Delta)$ `Y.YMapEvent` incremental syncing** + `requestAnimationFrame` delta batching for lag-free scrolling and editing on 50,000+ cells.
-  - Live **collaborator cell-selection presence chips** (click to jump directly to a peer's cell) and high-fidelity `.xlsx` import/export preserving fills, fonts, alignment, borders, number/currency formats, column widths, row heights, and frozen panes.
+  - Live **collaborator cell-selection presence chips** (click to jump directly to a peer's cell) and a **direct OOXML `.xlsx`/`.xlsm` 1:1 importer** (theme + HLS tint + custom indexed colors, all 13 border styles + diagonals, all 60 built-in Excel Table styles & `dxfs`, hidden rows/cols/gridlines, structured reference formula rewriting, embedded images & floating shapes, rich text, hyperlinks, conditional formatting, notes, and AutoFilter — powered by 5 official Apache-2.0 Univer `1.6.3` presets).
   - **10 Built-In MIT Enterprise Templates**: Project Gantt & Milestones, Annual Budget Dashboard, Team OKR/KPI Scorecard, Sales Pipeline CRM, Inventory Safety Stock Alerts, QA Bug Tracker, HR Attendance & Payroll, Business Quote & Margin Model, Manufacturing OEE Report, and Weekly Shift Schedule.
 - **📽️ PPT Collaborative Presentations (Element-Level CRDT Vector Engine + 1:1 `.pptx` Import/Export)**
   - **Element-level zero-conflict CRDT**: Concurrent offline/online edits to different elements on the **exact same slide** merge cleanly without LWW overwrite.
-  - Restores widescreen `.pptx` master/theme colors, gradient backgrounds, vector geometry (hexagons, chevrons, cards, connectors), embedded SVG bar charts, `srcRect` image crops, per-side table borders, internal slide links, and speaker notes.
+  - Restores widescreen `.pptx` 9-level master/layout placeholder inheritance, theme colors & `clrMapOvr`, gradient/pattern fills, `grpFill` group inheritance, vector geometry, embedded SVG bar/pie charts (`legendPos` & wrapping legends), positive/negative `srcRect` out-crop image frames, `tableStyles.xml` (`fillRef`/`lnRef`), per-side table borders, internal slide links, and speaker notes.
   - **Smart magnetic alignment snap guides** (6px laser guides to canvas center/margins & sibling edges, hold `Alt` to bypass), drag-to-reorder thumbnails, S3 image insertion, **Bring to Front / Send to Back** Z-order layers, **F5 fullscreen presentation mode**, and standard `.pptx` export.
 - **📄 PDF Collaborative Reader & Annotator (PDF.js + `pdf-lib` Vector Baking)**
   - **Virtualized continuous multi-page scroll** + single-page toggle, lazy thumbnails (with per-page annotation badges), native PDF bookmarks, selectable `TextLayer` with **floating text-selection annotation bar** (1-click color highlights, anchored comment, copy), cross-page `Ctrl+F` search with **in-page exact keyword highlight**, Fit-Width, `Ctrl+Wheel` zoom, and 90° rotation.
@@ -253,23 +253,26 @@ Starting in `v0.3.0`, Online Edit Office ships a **stateless, zero-database** st
 
 | Parameter | Required | Default | Description |
 | :--- | :---: | :---: | :--- |
-| `url` | Yes (or `urlB64`) | — | URL-encoded HTTP/HTTPS target file URL |
-| `urlB64` | No | — | URL-safe Base64 encoded file URL (avoids double-escaping when source URLs contain nested query parameters) |
-| `name` | No | Auto-detected | Display filename & format hint (e.g. `Approval.xlsx`), recommended for extensionless download endpoints |
-| `watermark` | No | None | Repeating diagonal SVG watermark overlay text (`pointer-events: none`, never blocks scrolling) |
-| `toolbar` | No | `1` | Show lightweight preview header bar (`0` hides top bar for seamless chrome-free embedding) |
-| `download` | No | `1` | Show "Download Original" button in the preview bar (`0` hides download button) |
+| `ticket` | No (**Recommended for security**) | — | Short-lived opaque ticket issued by `POST /api/preview/ticket`; hides the source URL/headers and ignores client `watermark`/`download`/`print` overrides |
+| `url` | Yes (or `ticket`/`urlB64`) | — | URL-encoded HTTP/HTTPS target file URL |
+| `urlB64` | No | — | URL-safe Base64 encoded file URL |
+| `name` | No | Auto-detected | Display filename & format hint (e.g. `Approval.xlsx`) |
+| `watermark` | No | None | Dual-tone diagonal SVG watermark with `MutationObserver` self-healing & periodic style/rect integrity checks (overridden when `PREVIEW_LOCK_WATERMARK=1`) |
+| `toolbar` | No | `1` | Show lightweight preview header bar (`0` hides top bar) |
+| `download` | No | `1` | Allow downloading (`0` hides all export/download controls, blocks `Ctrl+Shift+E`, and enforces `HTTP 403` via signed `?st=` stream tokens) |
+| `print` | No | Follows `download` | Allow printing (`0` blocks `Ctrl/Cmd+P`, hides print buttons, and renders a `@media print` mask) |
 | `theme` | No | `light` | Color theme: `light` or `dark` |
-| `refresh` | No | `0` | Set to `1` to bypass server LRU cache and re-fetch the remote file |
-| `sign` / `exp` | No | — | Optional HMAC-SHA256 signature & Unix expiration timestamp when `PREVIEW_SIGN_SECRET` is configured |
+| `refresh` | No | `0` | Set to `1` to bypass server LRU cache and re-fetch |
+| `sign` / `exp` | No | — | Full-parameter HMAC-SHA256 signature (`url\|exp\|watermark\|download\|name`) & Unix expiration when `PREVIEW_SIGN_SECRET` is set |
 
 ### 3. Preview REST API Endpoints
 
 | Endpoint | Method | Description |
 | :--- | :---: | :--- |
+| `/api/preview/ticket` | `POST` | **(Recommended)** Backend-only endpoint issuing opaque short-lived preview tickets (30–86400s) locking `url`, `headers`, `watermark`, `download`, and `print` |
 | `/api/preview/resolve` | `GET` / `POST` | Fetches & parses the target URL; returns `previewType`, `fileName`, `fileStreamUrl`, and `yjsUpdateV2Base64` for Office docs (`POST` supports custom upstream `headers`) |
 | `/api/preview/file/:cacheId` | `GET` | Streams cached file bytes with **HTTP `206 Partial Content` Range** support for PDF.js, `?download=1` attachment mode, and `Content-Security-Policy: frame-ancestors *` |
-| `/api/preview/asset/:cacheId/:assetId` | `GET` | Serves embedded images extracted from `.docx` / `.pptx` directly from memory |
+| `/api/preview/asset/:cacheId/:assetId` | `GET` | Serves embedded images extracted from `.docx` / `.xlsx` / `.xlsm` / `.pptx` directly from memory |
 | `/api/preview/health` | `GET` | Health check reporting LRU cache entry count, memory usage, and supported extensions |
 
 ### 4. Standalone Zero-DB Microservice Mode
@@ -290,9 +293,13 @@ PREVIEW_MAX_FILE_MB=50            # Max remote file size in MB
 PREVIEW_FETCH_TIMEOUT_MS=20000    # Remote fetch timeout in ms
 PREVIEW_CACHE_TTL_MS=1800000      # In-memory LRU cache TTL in ms (30 min default)
 PREVIEW_ALLOWED_HOSTS=            # Optional comma-separated host allowlist (supports *.corp.local; empty = unrestricted)
-PREVIEW_SIGN_SECRET=              # Optional HMAC-SHA256 signing secret (empty = direct ?url= preview)
+PREVIEW_DEFAULT_WATERMARK=        # Optional server-side fallback watermark text
+PREVIEW_LOCK_WATERMARK=0          # Set to 1 to override direct ?watermark= (authenticated tickets may still set per-user watermarks)
+PREVIEW_SIGN_SECRET=              # Optional HMAC-SHA256 secret (signs url|exp|watermark|download|name & guards /api/preview/ticket)
 ```
 
+> 📮 Import [docs/apifox-preview-openapi.json](./docs/apifox-preview-openapi.json) (OpenAPI 3.0.3) directly into Apifox or Postman.
+>
 > 📘 See **[GitHub Wiki · URL Preview Module Guide](https://github.com/Alvin0209/online-edit-office/wiki/URL-Preview-Module)** for React/Vue wrapper snippets, Nginx intranet proxy templates, and HMAC signing recipes.
 
 ---
