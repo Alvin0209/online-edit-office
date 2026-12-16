@@ -9,7 +9,7 @@
 [简体中文](./README.md) · [English](./README.en.md)
 
 [![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-16A34A.svg?style=flat-square&logo=githubpages&logoColor=white)](https://alvin0209.github.io/online-edit-office/)
-[![Release](https://img.shields.io/badge/Release-v0.3.1-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.3.2-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-纯宽松开源协议矩阵与致谢)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -126,11 +126,11 @@
   - 结合 CSS `content-visibility: auto`，十万字超长文档边接收多人写入边打字仍保持 0 次长任务卡顿。
 - **📊 Excel 协同表格（Univer OSS + 独立公式 Web Worker + 10 套 MIT 模板）**
   - 公式计算完全卸载至 **独立 Web Worker**，结合 **`Y.YMapEvent` 真 $O(\Delta)$ 增量同步** 与 `requestAnimationFrame` 批处理重放，五万单元格 + 万级动态公式流畅操作。
-  - 支持 **实时协作者单元格光标胶囊**（点击协作者胶囊平滑跳转至其当前编辑单元格）与 `.xlsx` 高保真导入/导出（保留填充色、字体、对齐、边框、数字/货币格式、列宽、行高与冻结窗格）。
+  - 支持 **实时协作者单元格光标胶囊**（点击协作者胶囊平滑跳转至其当前编辑单元格）与 **直出 OOXML `.xlsx`/`.xlsm` 1:1 高保真导入**（主题色/Tint、自定义调色板、全部 13 种边框与斜线、60 套内置 Excel 表格样式与 `dxf`、隐藏行列/网格线、`Table1[@Col]` 结构化引用公式转 A1、内嵌图片与浮动图形、富文本、超链接、条件格式、批注与自动筛选；基于 5 套官方 Apache-2.0 Univer 1.6.3 扩展）。
   - **10 套精选开源中文模板**：项目进度甘特图、年度部门预算看板、团队 OKR/KPI 考核、销售漏斗 CRM、仓储安全库存预警、研发 Bug 追踪、员工考勤薪资表、商业项目报价单、产线 OEE 日报、团队周排班表。
 - **📽️ PPT 协同演示（元素级 CRDT 矢量引擎 + 1:1 `.pptx` 解析/导出）**
   - **元素级零冲突 CRDT**：逐元素叠加层合并，两名协作者同时编辑**同一页的不同元素**零互相覆盖。
-  - 完整还原宽屏 `.pptx` 母版/主题色、渐变背景、矢量图形（六边形/箭头/圆角卡片/流程连线）、内嵌柱状图 SVG、图片裁剪（`srcRect`）、逐边边框表格、页内超链接跳转与演讲者备注。
+  - 完整还原宽屏 `.pptx` 9 级母版/版式占位符继承、主题色与 `clrMapOvr`、渐变/图案背景、`grpFill` 组合填充、矢量图形、内嵌柱状/饼图 SVG（含底/顶/左/右图例定位）、正/负值 `srcRect` 图片裁剪与底色框、`tableStyles.xml`（含 `fillRef`/`lnRef`）、逐边边框表格、页内超链接跳转与演讲者备注。
   - 支持 **智能磁吸对齐参考线**（6px 吸附画布中心/边距/兄弟元素，按 `Alt` 临时关闭）、左侧缩略图拖拽重排、直传 S3 **在线插图**、**置于顶层/置于底层** 图层调节、**F5 全屏演示放映** 与标准 `.pptx` 导出。
 - **📄 PDF 协同阅读与批注（PDF.js + `pdf-lib` 矢量固化导出）**
   - **连续多页视口虚拟化滚动**（`IntersectionObserver` 按需挂载，百页 PDF 仅常驻 2 个画布）与单页模式切换。
@@ -257,23 +257,26 @@ flowchart LR
 
 | 参数 | 必填 | 默认值 | 说明 |
 | :--- | :---: | :---: | :--- |
-| `url` | 是（与 `urlB64` 二选一） | — | 目标文件 HTTP/HTTPS 下载地址（需 `encodeURIComponent` 编码） |
-| `urlB64` | 否 | — | URL-safe Base64 编码的文件地址（适合 URL 本身含复杂多重查询参数，避免二次转义问题） |
+| `ticket` | 否（**安全模式推荐**） | — | 由业务后端调用 `POST /api/preview/ticket` 签发的短效不透明票据；传入后忽略地址栏 `url`/`watermark`/`download`/`print`，彻底防篡改且不暴露真实地址 |
+| `url` | 是（与 `ticket`/`urlB64` 三选一） | — | 目标文件 HTTP/HTTPS 下载地址（需 `encodeURIComponent` 编码） |
+| `urlB64` | 否 | — | URL-safe Base64 编码的文件地址（适合 URL 本身含复杂多重查询参数） |
 | `name` | 否 | 自动识别 | 自定义展示文件名与格式提示（例如 `采购审批单.xlsx`），无后缀下载接口强烈建议传入 |
-| `watermark` | 否 | 无 | 动态对角线防截屏水印文本（如 `张明 2026-12-15 内部机密`），纯 SVG 浮层且 `pointer-events: none` 不拦截滚动 |
+| `watermark` | 否 | 无 | 动态对角线**双色描边**防截屏水印（内置 `MutationObserver` DOM 自愈 + 定时样式/尺寸巡检）；开启 `PREVIEW_LOCK_WATERMARK=1` 时直传参数将被强制覆盖 |
 | `toolbar` | 否 | `1` | 是否显示顶部轻量预览条（`0` 隐藏顶部栏，适合深度无缝融入宿主页面） |
-| `download` | 否 | `1` | 是否显示顶部「下载原件」按钮（`0` 禁止顶部下载入口） |
+| `download` | 否 | `1` | 是否允许下载（`0` 隐藏顶栏下载与引擎内全部导出按钮、拦截 `Ctrl+Shift+E`，并在文件流 `st` 令牌层面返回 `403`） |
+| `print` | 否 | 跟随 `download` | 是否允许打印/另存 PDF（`0` 拦截 `Ctrl/Cmd+P`、隐藏打印按钮并启用 `@media print` 遮罩） |
 | `theme` | 否 | `light` | 预览页主题：`light`（浅色）或 `dark`（深色） |
 | `refresh` | 否 | `0` | 设为 `1` 时绕过服务端 LRU 缓存，强制重新拉取远程文件 |
-| `sign` / `exp` | 否 | — | 当服务端启用可选环境变量 `PREVIEW_SIGN_SECRET` 时生效的 HMAC-SHA256 防盗链签名与 Unix 过期时间戳 |
+| `sign` / `exp` | 否 | — | 开启 `PREVIEW_SIGN_SECRET` 时的全参数 HMAC-SHA256 签名（原文 `url\|exp\|watermark\|download\|name`）与 Unix 过期时间戳 |
 
 ### 3. 后端 REST API 接口
 
 | 接口 | 方法 | 说明 |
 | :--- | :---: | :--- |
+| `/api/preview/ticket` | `POST` | **（安全模式推荐）** 由业务后端签发短效预览票据（30–86400s），锁定 `url`、`headers`、`watermark`、`download`、`print`；开启 `PREVIEW_SIGN_SECRET` 时需携带 `x-preview-secret` 或 `Authorization: Bearer` |
 | `/api/preview/resolve` | `GET` / `POST` | 拉取并解析远程 URL 文件，返回 `previewType`、`fileName`、`fileStreamUrl` 及 Office 文档的 `yjsUpdateV2Base64`；`POST` Body 支持透传自定义鉴权请求头 `headers` |
 | `/api/preview/file/:cacheId` | `GET` | 流式输出缓存的原文件字节流，支持标准 **HTTP `206 Partial Content` Range**（PDF.js 分片加载），附加 `?download=1` 触发原件下载，响应头自带 `Content-Security-Policy: frame-ancestors *` |
-| `/api/preview/asset/:cacheId/:assetId` | `GET` | 内存直出 `.docx` / `.pptx` 解析提取的嵌入式图片资源 |
+| `/api/preview/asset/:cacheId/:assetId` | `GET` | 内存直出 `.docx` / `.xlsx` / `.xlsm` / `.pptx` 解析提取的嵌入式图片资源 |
 | `/api/preview/health` | `GET` | 健康检查与当前 LRU 缓存条目数、内存占用及支持格式列表 |
 
 ### 4. 独立无数据库模式启动（轻量微服务部署）
@@ -297,9 +300,13 @@ PREVIEW_MAX_FILE_MB=50            # 单文件最大拉取体积限制（MB）
 PREVIEW_FETCH_TIMEOUT_MS=20000    # 拉取远程文件超时时间（毫秒）
 PREVIEW_CACHE_TTL_MS=1800000      # 内存 LRU 缓存有效期（毫秒，默认 30 分钟）
 PREVIEW_ALLOWED_HOSTS=            # 可选域名/IP 白名单（逗号分隔，支持 *.corp.local；留空不限制）
-PREVIEW_SIGN_SECRET=              # 可选 HMAC-SHA256 签名密钥（留空允许直接传 url 免签预览）
+PREVIEW_DEFAULT_WATERMARK=        # 可选服务端兜底水印文案（用户未传或被锁定时生效）
+PREVIEW_LOCK_WATERMARK=0          # 设为 1 强制忽略直传 ?watermark=（已鉴权 ticket 仍可按人定制）
+PREVIEW_SIGN_SECRET=              # 可选 HMAC-SHA256 密钥（锁定 url|exp|watermark|download|name 并保护 /api/preview/ticket）
 ```
 
+> 📮 可直接将 [docs/apifox-preview-openapi.json](./docs/apifox-preview-openapi.json)（OpenAPI 3.0.3）导入 Apifox / Postman 联调与团队共享。
+>
 > 📘 更多 Vue / React 封装组件示例、Nginx 内网反向代理配置及鉴权签名脚本，请参阅 **[GitHub Wiki · 独立 URL 预览模块指南](https://github.com/Alvin0209/online-edit-office/wiki/URL-Preview-Module)**。
 
 ---

@@ -249,6 +249,10 @@ function SlideChartRenderer({
     valMin,
     valMax,
     showLegend,
+    legendPos = 'r',
+    firstSliceAng = 0,
+    titleColor,
+    titleFontSize,
     bgColor,
     plotBgColor,
   } = chart;
@@ -256,19 +260,52 @@ function SlideChartRenderer({
   const allValues = series.flatMap((s) => s.values);
   const rawMax = Math.max(0, ...allValues);
 
-  // Pie / Doughnut chart
+  // Pie / Doughnut chart (supports OOXML legendPos b/t/l/r/tr & firstSliceAng)
   if (chartType === 'pie' || chartType === 'doughnut') {
     const s0 = series[0];
     const total = s0.values.reduce((a, b) => a + Math.max(0, b), 0) || 1;
-    const topPad = title ? 24 : 8;
-    const legendW = showLegend ? Math.min(130, w * 0.34) : 0;
-    const cx = (w - legendW) / 2;
-    const cy = topPad + (h - topPad - 8) / 2;
-    const r = Math.max(16, Math.min((w - legendW) / 2 - 14, (h - topPad - 12) / 2));
-    const innerR = chartType === 'doughnut' ? r * 0.52 : 0;
+    const titleSz = titleFontSize ? Math.max(10, Math.min(20, titleFontSize)) : 12;
+    const titleH = title ? Math.ceil(titleSz * 1.5) + 4 : 6;
+    const isHorizLegend = Boolean(showLegend && (legendPos === 'b' || legendPos === 't'));
+    const isLeftLegend = Boolean(showLegend && legendPos === 'l');
+    const isRightLegend = Boolean(showLegend && !isHorizLegend && !isLeftLegend);
+    const legendFontSz = 9.5;
     const palette = ['#087E8B', '#2563EB', '#EA580C', '#059669', '#7C3AED', '#D97706', '#0EA5E9'];
 
-    let accAngle = -Math.PI / 2;
+    // Pre-wrap horizontal legend rows so bottom/top legends center cleanly even in narrow chart boxes
+    const horizRows: Array<Array<{ idx: number; label: string; color: string; itemW: number }>> = [];
+    if (isHorizLegend) {
+      const maxRowW = Math.max(80, w - 16);
+      let curRow: Array<{ idx: number; label: string; color: string; itemW: number }> = [];
+      let curW = 0;
+      s0.values.forEach((_, idx) => {
+        const label = categories[idx] ?? '';
+        const color = s0.pointColors?.[idx] ?? palette[idx % palette.length];
+        const itemW = Math.ceil(14 + estimateTextWidthPx(label, legendFontSz) + 12);
+        if (curRow.length > 0 && curW + itemW > maxRowW) {
+          horizRows.push(curRow);
+          curRow = [];
+          curW = 0;
+        }
+        curRow.push({ idx, label, color, itemW });
+        curW += itemW;
+      });
+      if (curRow.length > 0) horizRows.push(curRow);
+    }
+
+    const horizLegendH = isHorizLegend ? horizRows.length * 16 + 10 : 0;
+    const topPad = titleH + (isHorizLegend && legendPos === 't' ? horizLegendH : 2);
+    const bottomPad = isHorizLegend && legendPos === 'b' ? horizLegendH + 4 : 8;
+    const sideLegendW = isLeftLegend || isRightLegend ? Math.min(130, w * 0.36) : 0;
+    const plotLeft = isLeftLegend ? sideLegendW : 0;
+    const plotW = Math.max(40, w - sideLegendW);
+    const plotH = Math.max(40, h - topPad - bottomPad);
+    const cx = plotLeft + plotW / 2;
+    const cy = topPad + plotH / 2;
+    const r = Math.max(16, Math.min(plotW / 2 - 14, plotH / 2 - 8));
+    const innerR = chartType === 'doughnut' ? r * 0.52 : 0;
+
+    let accAngle = -Math.PI / 2 + (firstSliceAng * Math.PI) / 180;
     const slices = s0.values.map((val, idx) => {
       const frac = Math.max(0, val) / total;
       const start = accAngle;
@@ -300,7 +337,7 @@ function SlideChartRenderer({
       <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} style={{ display: 'block', fontFamily: FONT_FALLBACK }}>
         {bgColor && bgColor !== 'transparent' && <rect x={0} y={0} width={w} height={h} fill={bgColor} />}
         {title && (
-          <text x={w / 2} y={16} textAnchor="middle" fill="#1E293B" fontSize={12} fontWeight={700}>
+          <text x={w / 2} y={Math.round(titleSz * 1.15)} textAnchor="middle" fill={titleColor ?? '#595959'} fontSize={titleSz} fontWeight={400}>
             {title}
           </text>
         )}
@@ -314,12 +351,36 @@ function SlideChartRenderer({
             )}
           </g>
         ))}
-        {showLegend && (
-          <g transform={`translate(${w - legendW + 6}, ${topPad + 8})`}>
+        {isHorizLegend && (
+          <g transform={`translate(0, ${legendPos === 't' ? titleH + 2 : h - horizLegendH})`}>
+            {horizRows.map((row, rIdx) => {
+              const rowTotalW = row.reduce((sum, it) => sum + it.itemW, 0) - 10;
+              let cursorX = Math.max(6, (w - rowTotalW) / 2);
+              return (
+                <g key={rIdx} transform={`translate(0, ${rIdx * 16 + 4})`}>
+                  {row.map((it) => {
+                    const x0 = cursorX;
+                    cursorX += it.itemW;
+                    return (
+                      <g key={it.idx} transform={`translate(${x0}, 0)`}>
+                        <rect x={0} y={2} width={8} height={8} rx={1} fill={it.color} />
+                        <text x={12} y={9.5} fill={catLabelColor} fontSize={legendFontSz}>
+                          {it.label}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </g>
+              );
+            })}
+          </g>
+        )}
+        {(isLeftLegend || isRightLegend) && (
+          <g transform={`translate(${isLeftLegend ? 6 : w - sideLegendW + 6}, ${topPad + 8})`}>
             {slices.map((sl, i) => (
               <g key={i} transform={`translate(0, ${i * 16})`}>
                 <rect x={0} y={2} width={9} height={9} rx={1.5} fill={sl.color} />
-                <text x={14} y={10} fill={catLabelColor} fontSize={9.5}>
+                <text x={14} y={10} fill={catLabelColor} fontSize={legendFontSz}>
                   {sl.label}
                 </text>
               </g>
@@ -600,24 +661,29 @@ function renderRichParagraphs(
           ? `${p.level * 16}px`
           : undefined;
 
+    const maxRunFontSize = hasContent
+      ? p.runs.reduce((m, r) => (r.fontSize && r.fontSize > m ? r.fontSize : m), 0) || fallbackFontSize
+      : (p.emptyFontSize ?? fallbackFontSize);
+
     return (
       <div
         key={pIdx}
         className="slide-rich-para"
         style={{
+          fontSize: `${maxRunFontSize}px`,
           textAlign: p.align ?? 'left',
           marginTop: p.spaceBefore ? `${p.spaceBefore}px` : undefined,
           marginBottom: p.spaceAfter ? `${p.spaceAfter}px` : undefined,
           paddingLeft: computedPaddingLeft,
           textIndent: p.indent ? `${p.indent}px` : undefined,
-          lineHeight: p.lineHeightPx ? `${p.lineHeightPx}px` : (p.lineHeight ?? 1.22),
+          lineHeight: p.lineHeightPx ? `${p.lineHeightPx}px` : (p.lineHeight ?? 1.15),
         }}
       >
         {p.bullet && hasContent && (
           <span
             className="slide-rich-bullet"
             style={{
-              color: p.runs[0]?.color ?? fallbackColor,
+              color: p.bulletColor ?? p.runs[0]?.color ?? fallbackColor,
               fontSize: `${p.runs[0]?.fontSize ?? fallbackFontSize}px`,
             }}
           >
@@ -661,7 +727,11 @@ function renderRichParagraphs(
                   fontWeight: r.bold ? 700 : 400,
                   fontStyle: r.italic ? 'italic' : 'normal',
                   textDecoration: decorations.length > 0 ? decorations.join(' ') : undefined,
-                  fontFamily: r.fontFamily ? `"${r.fontFamily}", ${FONT_FALLBACK}` : undefined,
+                  fontFamily: r.fontFamily
+                    ? (r.fontFamily.includes(',') || r.fontFamily.includes('"')
+                        ? `${r.fontFamily}, ${FONT_FALLBACK}`
+                        : `"${r.fontFamily}", ${FONT_FALLBACK}`)
+                    : undefined,
                   letterSpacing: r.letterSpacing ? `${r.letterSpacing}px` : undefined,
                   cursor: isClickableLink && options?.presentMode ? 'pointer' : undefined,
                 }}
@@ -671,7 +741,7 @@ function renderRichParagraphs(
             );
           })
         ) : (
-          <span style={{ fontSize: `${fallbackFontSize}px` }}>{'\u00A0'}</span>
+          <span style={{ fontSize: `${p.emptyFontSize ?? fallbackFontSize}px` }}>{'\u00A0'}</span>
         )}
       </div>
     );
@@ -975,6 +1045,8 @@ function SlideSurfaceImpl({
                   top: `${el.y}px`,
                   width: `${el.w}px`,
                   height: `${el.h}px`,
+                  backgroundColor: el.bgColor,
+                  overflow: 'hidden',
                   borderRadius: el.borderRadius ? `${el.borderRadius}px` : undefined,
                   border: el.borderColor
                     ? `${el.borderWidth ?? 1}px ${el.borderDash ?? 'solid'} ${el.borderColor}`

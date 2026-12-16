@@ -221,6 +221,10 @@ interface ThemeContext {
   clrMap: Record<string, string>; // bg1 -> lt1, tx1 -> dk1, etc.
   majorFont: string;
   minorFont: string;
+  majorLatinFont: string;
+  majorEaFont: string;
+  minorLatinFont: string;
+  minorEaFont: string;
 }
 
 const DEFAULT_THEME_COLORS: Record<string, string> = {
@@ -484,10 +488,59 @@ function isDarkColor(color: string | undefined): boolean {
 }
 
 function resolveFontName(typeface: string | undefined, theme: ThemeContext): string | undefined {
-  if (!typeface) return undefined;
-  if (typeface === '+mj-ea' || typeface === '+mj-lt' || typeface === '+mj-cs') return theme.majorFont;
-  if (typeface === '+mn-ea' || typeface === '+mn-lt' || typeface === '+mn-cs') return theme.minorFont;
-  return typeface;
+  const tf = typeface?.trim();
+  if (!tf) return undefined;
+  if (tf === '+mj-lt' || tf === '+mj-cs') return theme.majorLatinFont;
+  if (tf === '+mj-ea') return theme.majorEaFont;
+  if (tf === '+mn-lt' || tf === '+mn-cs') return theme.minorLatinFont;
+  if (tf === '+mn-ea') return theme.minorEaFont;
+  return tf;
+}
+
+/**
+ * Builds a script-aware CSS font stack with Latin font first so East-Asian fallback
+ * fonts (e.g. Verdana / 宋体) do not hijack ASCII/Latin serif or sans typography.
+ */
+function composeFontFamily(
+  latinRaw: string | undefined,
+  eaRaw: string | undefined,
+  theme: ThemeContext,
+): string | undefined {
+  const latin = resolveFontName(latinRaw, theme);
+  const ea = resolveFontName(eaRaw, theme);
+  const parts: string[] = [];
+  if (latin) parts.push(`"${latin.replace(/"/g, '')}"`);
+  if (ea && ea.toLowerCase() !== latin?.toLowerCase()) {
+    parts.push(`"${ea.replace(/"/g, '')}"`);
+  }
+  return parts.length > 0 ? parts.join(', ') : undefined;
+}
+
+function parsePatternFill(pattNode: XmlNode | undefined, theme: ThemeContext): string | undefined {
+  if (!pattNode) return undefined;
+  const prst = pattNode.attrs.prst ?? 'pct10';
+  const fg = resolveColorNode(findChild(pattNode, 'fgClr'), theme) ?? '#94A3B8';
+  const bg = resolveColorNode(findChild(pattNode, 'bgClr'), theme) ?? '#FFFFFF';
+  const pctMatch = prst.match(/^pct(\d+)$/);
+  if (pctMatch) {
+    const pct = Number(pctMatch[1]);
+    const step = pct <= 10 ? 6 : pct <= 25 ? 5 : pct <= 50 ? 4 : 3;
+    const dot = pct <= 20 ? 1 : pct <= 50 ? 1.5 : 2;
+    return `radial-gradient(${fg} ${dot}px, ${bg} ${dot}px) 0 0 / ${step}px ${step}px`;
+  }
+  if (prst.includes('DnDiag')) {
+    return `repeating-linear-gradient(45deg, ${fg} 0 1px, ${bg} 1px 6px)`;
+  }
+  if (prst.includes('UpDiag')) {
+    return `repeating-linear-gradient(-45deg, ${fg} 0 1px, ${bg} 1px 6px)`;
+  }
+  if (prst.includes('Vert')) {
+    return `repeating-linear-gradient(90deg, ${fg} 0 1px, ${bg} 1px 6px)`;
+  }
+  if (prst.includes('Horz')) {
+    return `repeating-linear-gradient(0deg, ${fg} 0 1px, ${bg} 1px 6px)`;
+  }
+  return bg;
 }
 
 async function parseThemeFromZip(zip: JSZip, themePath: string): Promise<ThemeContext> {
@@ -496,6 +549,10 @@ async function parseThemeFromZip(zip: JSZip, themePath: string): Promise<ThemeCo
     clrMap: { ...DEFAULT_CLR_MAP },
     majorFont: 'Microsoft YaHei',
     minorFont: 'Microsoft YaHei',
+    majorLatinFont: 'Calibri',
+    majorEaFont: 'Microsoft YaHei',
+    minorLatinFont: 'Calibri',
+    minorEaFont: 'Microsoft YaHei',
   };
   const file = zip.file(themePath);
   if (!file) return ctx;
@@ -513,16 +570,20 @@ async function parseThemeFromZip(zip: JSZip, themePath: string): Promise<ThemeCo
   }
   const fontScheme = findFirstDesc(tree, 'fontScheme');
   if (fontScheme) {
-    const major = findChild(fontScheme, 'majorFont');
-    const minor = findChild(fontScheme, 'minorFont');
-    const mjEa = findChild(major, 'ea')?.attrs.typeface;
-    const mjLt = findChild(major, 'latin')?.attrs.typeface;
-    const mnEa = findChild(minor, 'ea')?.attrs.typeface;
-    const mnLt = findChild(minor, 'latin')?.attrs.typeface;
-    if (mjEa && mjEa.trim()) ctx.majorFont = mjEa;
-    else if (mjLt && mjLt.trim()) ctx.majorFont = mjLt;
-    if (mnEa && mnEa.trim()) ctx.minorFont = mnEa;
-    else if (mnLt && mnLt.trim()) ctx.minorFont = mnLt;
+    const readGroup = (grp: XmlNode | undefined) => {
+      const lt = findChild(grp, 'latin')?.attrs.typeface?.trim();
+      const ea = findChild(grp, 'ea')?.attrs.typeface?.trim();
+      const hans = findChildren(grp, 'font').find((f) => f.attrs.script === 'Hans')?.attrs.typeface?.trim();
+      return { lt, ea: ea || hans };
+    };
+    const mj = readGroup(findChild(fontScheme, 'majorFont'));
+    const mn = readGroup(findChild(fontScheme, 'minorFont'));
+    if (mj.lt) ctx.majorLatinFont = mj.lt;
+    if (mj.ea) ctx.majorEaFont = mj.ea;
+    if (mn.lt) ctx.minorLatinFont = mn.lt;
+    if (mn.ea) ctx.minorEaFont = mn.ea;
+    ctx.majorFont = mj.ea || mj.lt || ctx.majorFont;
+    ctx.minorFont = mn.ea || mn.lt || ctx.minorFont;
   }
   return ctx;
 }
@@ -538,6 +599,28 @@ interface AffineTransform {
   scaleY: number;
 }
 
+interface TextLevelStyle {
+  fontSize?: number;
+  bold?: boolean;
+  italic?: boolean;
+  color?: string;
+  latinFont?: string;
+  eaFont?: string;
+  align?: 'left' | 'center' | 'right' | 'justify';
+  bullet?: string;
+  buNone?: boolean;
+  buAutoNum?: string;
+  bulletColor?: string;
+  marginLeft?: number;
+  indent?: number;
+  lineHeight?: number;
+  lineHeightPx?: number;
+  spaceBefore?: number;
+  spaceBeforePct?: number;
+  spaceAfter?: number;
+  spaceAfterPct?: number;
+}
+
 interface PlaceholderDefault {
   x?: number;
   y?: number;
@@ -545,13 +628,61 @@ interface PlaceholderDefault {
   h?: number;
   fontSize?: number;
   bold?: boolean;
+  italic?: boolean;
   color?: string;
+  latinFont?: string;
+  eaFont?: string;
   align?: 'left' | 'center' | 'right' | 'justify';
   valign?: 'top' | 'middle' | 'bottom';
+  paddingTop?: number;
+  paddingRight?: number;
+  paddingBottom?: number;
+  paddingLeft?: number;
+  noWrap?: boolean;
+  fontScale?: number;
   bgColor?: string;
   bgGradient?: string;
   borderColor?: string;
   borderWidth?: number;
+  levels?: Map<number, TextLevelStyle>;
+}
+
+interface PlaceholderBundle {
+  presDefaultLevels?: Map<number, TextLevelStyle>;
+  masterTxStyles: {
+    title?: Map<number, TextLevelStyle>;
+    body?: Map<number, TextLevelStyle>;
+    other?: Map<number, TextLevelStyle>;
+  };
+  masterByType: Map<string, PlaceholderDefault>;
+  masterByIdx: Map<string, PlaceholderDefault>;
+  layoutByType: Map<string, PlaceholderDefault>;
+  layoutByIdx: Map<string, PlaceholderDefault>;
+}
+
+interface TableStylePart {
+  bgColor?: string;
+  textColor?: string;
+  bold?: boolean;
+  borderTop?: SlideTableBorderSide;
+  borderRight?: SlideTableBorderSide;
+  borderBottom?: SlideTableBorderSide;
+  borderLeft?: SlideTableBorderSide;
+  insideH?: SlideTableBorderSide;
+  insideV?: SlideTableBorderSide;
+}
+
+interface ParsedTableStyle {
+  id: string;
+  wholeTbl?: TableStylePart;
+  firstRow?: TableStylePart;
+  lastRow?: TableStylePart;
+  firstCol?: TableStylePart;
+  lastCol?: TableStylePart;
+  band1H?: TableStylePart;
+  band2H?: TableStylePart;
+  band1V?: TableStylePart;
+  band2V?: TableStylePart;
 }
 
 function mapPresetGeometry(prst: string | undefined): SlideShapeKind {
@@ -688,12 +819,18 @@ function parseCustomGeometry(spPr: XmlNode | undefined): {
 function parseImageCrop(blipFill: XmlNode | undefined): SlideImageCrop | undefined {
   const srcRect = findChild(blipFill, 'srcRect');
   if (!srcRect) return undefined;
-  const clamp = (v: number) => Math.max(0, Math.min(0.95, Math.round(v * 10000) / 10000));
+  // ECMA-376 §20.1.8.55 allows negative srcRect values (out-crop / padded image frame)
+  const clamp = (v: number) => Math.max(-20, Math.min(0.95, Math.round(v * 10000) / 10000));
   const left = clamp(Number(srcRect.attrs.l ?? 0) / 100000);
   const top = clamp(Number(srcRect.attrs.t ?? 0) / 100000);
   const right = clamp(Number(srcRect.attrs.r ?? 0) / 100000);
   const bottom = clamp(Number(srcRect.attrs.b ?? 0) / 100000);
-  if (left < 0.001 && top < 0.001 && right < 0.001 && bottom < 0.001) return undefined;
+  if (
+    Math.abs(left) < 0.0005 &&
+    Math.abs(top) < 0.0005 &&
+    Math.abs(right) < 0.0005 &&
+    Math.abs(bottom) < 0.0005
+  ) return undefined;
   if (left + right >= 0.98 || top + bottom >= 0.98) return undefined;
   return { top, right, bottom, left };
 }
@@ -751,8 +888,10 @@ function parseChartXml(
   }
   if (!chartType || !typeNode) return undefined;
 
-  // Chart title
+  // Chart title (with color/size & PowerPoint single-series auto-title support)
   let title: string | undefined;
+  let titleColor: string | undefined;
+  let titleFontSize: number | undefined;
   const autoTitleDeleted = findChild(chartNode, 'autoTitleDeleted')?.attrs.val === '1';
   const titleNode = findChild(chartNode, 'title');
   if (titleNode && !autoTitleDeleted) {
@@ -761,6 +900,11 @@ function parseChartXml(
       .join('')
       .trim();
     if (titleTexts) title = titleTexts;
+    const tDefRPr = findFirstDesc(findChild(titleNode, 'txPr'), 'defRPr');
+    titleColor = resolveColorNode(findChild(tDefRPr, 'solidFill'), theme);
+    if (tDefRPr?.attrs.sz && Number(tDefRPr.attrs.sz) > 0) {
+      titleFontSize = Math.round(((Number(tDefRPr.attrs.sz) / 100) * ptToPx) * 10) / 10;
+    }
   }
 
   // Helper to extract ordered string/numeric cache points
@@ -905,9 +1049,28 @@ function parseChartXml(
     ? undefined
     : resolveColorNode(findChild(chartLn, 'solidFill'), theme);
 
+  // Auto-title fallback: PowerPoint shows single series name when <c:title> exists without explicit <c:tx>
+  if (!title && titleNode && !autoTitleDeleted && series.length === 1 && series[0].name) {
+    title = series[0].name;
+  }
+
+  const legendNode = findChild(chartNode, 'legend');
+  const rawLegendPos = findChild(legendNode, 'legendPos')?.attrs.val;
+  const legendPos: SlideChartData['legendPos'] =
+    rawLegendPos === 'b' || rawLegendPos === 't' || rawLegendPos === 'l' || rawLegendPos === 'r' || rawLegendPos === 'tr'
+      ? rawLegendPos
+      : undefined;
+  const firstSliceRaw = findChild(typeNode, 'firstSliceAng')?.attrs.val;
+  const firstSliceAng =
+    firstSliceRaw !== undefined && Number.isFinite(Number(firstSliceRaw))
+      ? Number(firstSliceRaw)
+      : undefined;
+
   return {
     chartType,
     title,
+    titleColor,
+    titleFontSize,
     categories,
     series,
     catReverseOrder,
@@ -925,7 +1088,9 @@ function parseChartXml(
     valLabelFontSize,
     valMin,
     valMax,
-    showLegend: Boolean(findChild(chartNode, 'legend')) || undefined,
+    showLegend: Boolean(legendNode) || undefined,
+    legendPos,
+    firstSliceAng,
     showCatGridlines: Boolean(catGridNode) || undefined,
     showValGridlines: Boolean(valGridNode) || undefined,
     bgColor,
@@ -1005,19 +1170,28 @@ function extractRichTextBody(params: {
   } = params;
   const bodyPr = findChild(txBody, 'bodyPr');
   const lstStyle = findChild(txBody, 'lstStyle');
-  const noWrap = bodyPr?.attrs.wrap === 'none';
+  const noWrap =
+    bodyPr?.attrs.wrap !== undefined
+      ? bodyPr.attrs.wrap === 'none'
+      : Boolean(phDefault?.noWrap);
 
   // PowerPoint default text insets: lIns=91440 (0.1in), rIns=91440, tIns=45720 (0.05in), bIns=45720
-  const lInsEmu = bodyPr?.attrs.lIns !== undefined ? Number(bodyPr.attrs.lIns) : 91440;
-  const rInsEmu = bodyPr?.attrs.rIns !== undefined ? Number(bodyPr.attrs.rIns) : 91440;
-  const tInsEmu = bodyPr?.attrs.tIns !== undefined ? Number(bodyPr.attrs.tIns) : 45720;
-  const bInsEmu = bodyPr?.attrs.bIns !== undefined ? Number(bodyPr.attrs.bIns) : 45720;
-
+  // Inherit from layout/master placeholder bodyPr before falling back to global OOXML defaults
+  const defaultPadX = Math.max(0, Math.round(91440 * scaleEmuX * 10) / 10);
+  const defaultPadY = Math.max(0, Math.round(45720 * scaleEmuY * 10) / 10);
   const padding: [number, number, number, number] = [
-    Math.max(0, Math.round(tInsEmu * scaleEmuY * 10) / 10),
-    Math.max(0, Math.round(rInsEmu * scaleEmuX * 10) / 10),
-    Math.max(0, Math.round(bInsEmu * scaleEmuY * 10) / 10),
-    Math.max(0, Math.round(lInsEmu * scaleEmuX * 10) / 10),
+    bodyPr?.attrs.tIns !== undefined
+      ? Math.max(0, Math.round(Number(bodyPr.attrs.tIns) * scaleEmuY * 10) / 10)
+      : (phDefault?.paddingTop ?? defaultPadY),
+    bodyPr?.attrs.rIns !== undefined
+      ? Math.max(0, Math.round(Number(bodyPr.attrs.rIns) * scaleEmuX * 10) / 10)
+      : (phDefault?.paddingRight ?? defaultPadX),
+    bodyPr?.attrs.bIns !== undefined
+      ? Math.max(0, Math.round(Number(bodyPr.attrs.bIns) * scaleEmuY * 10) / 10)
+      : (phDefault?.paddingBottom ?? defaultPadY),
+    bodyPr?.attrs.lIns !== undefined
+      ? Math.max(0, Math.round(Number(bodyPr.attrs.lIns) * scaleEmuX * 10) / 10)
+      : (phDefault?.paddingLeft ?? defaultPadX),
   ];
 
   // PowerPoint auto-fit font shrink multiplier (e.g., fontScale="85000" -> 0.85)
@@ -1025,33 +1199,13 @@ function extractRichTextBody(params: {
   const fontScale =
     normAutofit?.attrs.fontScale && Number(normAutofit.attrs.fontScale) > 0
       ? Number(normAutofit.attrs.fontScale) / 100000
-      : 1;
+      : (phDefault?.fontScale ?? 1);
 
   const valign = parseValign(bodyPr?.attrs.anchor) ?? phDefault?.valign ?? 'top';
 
-  // Extract lstStyle level default styles (lvl1pPr .. lvl5pPr)
-  const lvlDefaults = new Map<
-    number,
-    { fontSize?: number; bold?: boolean; color?: string; align?: 'left' | 'center' | 'right' | 'justify'; bullet?: string }
-  >();
-  if (lstStyle) {
-    for (let lvl = 1; lvl <= 5; lvl++) {
-      const lp = findChild(lstStyle, `lvl${lvl}pPr`);
-      if (!lp) continue;
-      const defRPr = findChild(lp, 'defRPr');
-      const sz = defRPr?.attrs.sz ? (Number(defRPr.attrs.sz) / 100) * ptToPx : undefined;
-      const bold = defRPr?.attrs.b === '1' || defRPr?.attrs.b === 'true' ? true : undefined;
-      const color = resolveColorNode(findChild(defRPr, 'solidFill'), theme);
-      const buChar = findChild(lp, 'buChar')?.attrs.char;
-      lvlDefaults.set(lvl - 1, {
-        fontSize: sz,
-        bold,
-        color,
-        align: parseAlign(lp.attrs.algn),
-        bullet: findChild(lp, 'buNone') ? undefined : buChar,
-      });
-    }
-  }
+  // Merge inherited placeholder 9-level styles with shape-level <a:lstStyle> (lvl1pPr .. lvl9pPr)
+  const shapeLevels = extractLevelStylesFromContainer(lstStyle, theme, ptToPx, scaleEmuX);
+  const lvlDefaults = mergeLevelStyleMaps(phDefault?.levels, shapeLevels);
 
   const paragraphs: SlideParagraph[] = [];
   const plainLines: string[] = [];
@@ -1069,8 +1223,10 @@ function extractRichTextBody(params: {
     const align = parseAlign(pPr?.attrs.algn) ?? lvlDef?.align ?? phDefault?.align ?? 'left';
     if (!firstAlign) firstAlign = align;
 
-    // Bullets / numbering
+    // Bullets / numbering (inherit from merged lvlDefaults unless suppressed by buNone)
     let bullet: string | undefined;
+    const bulletColor: string | undefined =
+      resolveColorNode(findChild(pPr, 'buClr'), theme) ?? lvlDef?.bulletColor;
     const hasBuNone = Boolean(findChild(pPr, 'buNone'));
     if (!hasBuNone) {
       const buChar = findChild(pPr, 'buChar')?.attrs.char;
@@ -1080,44 +1236,50 @@ function extractRichTextBody(params: {
         autoNumCounter = 0;
       } else if (buAutoNum) {
         autoNumCounter++;
-        bullet = `${autoNumCounter}.`;
-      } else if (lvlDef?.bullet) {
-        bullet = lvlDef.bullet;
+        bullet = formatAutoNum(buAutoNum.attrs.type, autoNumCounter);
+      } else if (!lvlDef?.buNone) {
+        if (lvlDef?.bullet) {
+          bullet = lvlDef.bullet;
+          autoNumCounter = 0;
+        } else if (lvlDef?.buAutoNum) {
+          autoNumCounter++;
+          bullet = formatAutoNum(lvlDef.buAutoNum, autoNumCounter);
+        } else {
+          autoNumCounter = 0;
+        }
+      } else {
+        autoNumCounter = 0;
       }
     } else {
       autoNumCounter = 0;
     }
 
-    // Paragraph spacing, margins & line height (supports BOTH spcPct AND spcPts!)
-    let spaceBefore: number | undefined;
-    const spcBefPts = findChild(findChild(pPr, 'spcBef'), 'spcPts')?.attrs.val;
-    if (spcBefPts) spaceBefore = Math.round(((Number(spcBefPts) / 100) * ptToPx) * 10) / 10;
+    // Paragraph spacing, margins & line height (supports BOTH spcPts AND spcPct + inherits from lvlDefaults!)
+    const ownPStyle = parseParagraphStyleProps(pPr, theme, ptToPx, scaleEmuX);
+    let spaceBefore = ownPStyle.spaceBefore ?? lvlDef?.spaceBefore;
+    const spaceBeforePct = ownPStyle.spaceBeforePct ?? lvlDef?.spaceBeforePct;
+    let spaceAfter = ownPStyle.spaceAfter ?? lvlDef?.spaceAfter;
+    const spaceAfterPct = ownPStyle.spaceAfterPct ?? lvlDef?.spaceAfterPct;
 
-    let spaceAfter: number | undefined;
-    const spcAftPts = findChild(findChild(pPr, 'spcAft'), 'spcPts')?.attrs.val;
-    if (spcAftPts) spaceAfter = Math.round(((Number(spcAftPts) / 100) * ptToPx) * 10) / 10;
-
-    let lineHeight: number | undefined;
-    let lineHeightPx: number | undefined;
-    const lnSpc = findChild(pPr, 'lnSpc');
-    const lnSpcPct = findChild(lnSpc, 'spcPct')?.attrs.val;
-    const lnSpcPts = findChild(lnSpc, 'spcPts')?.attrs.val;
-    if (lnSpcPct) {
-      const lh = Number(lnSpcPct) / 100000;
-      if (lh >= 0.8 && lh <= 3.0) lineHeight = Math.round(lh * 100) / 100;
-    } else if (lnSpcPts) {
-      const lhp = (Number(lnSpcPts) / 100) * ptToPx * fontScale;
-      if (lhp >= 6 && lhp <= 220) lineHeightPx = Math.round(lhp * 10) / 10;
+    const lineHeight = ownPStyle.lineHeight ?? (ownPStyle.lineHeightPx === undefined ? lvlDef?.lineHeight : undefined);
+    let lineHeightPx = ownPStyle.lineHeightPx ?? (ownPStyle.lineHeight === undefined ? lvlDef?.lineHeightPx : undefined);
+    if (lineHeightPx !== undefined && fontScale !== 1) {
+      lineHeightPx = Math.round(lineHeightPx * fontScale * 10) / 10;
     }
 
+    // Preserve explicit 0 marginLeft so SlideSurface does not fabricate level*16px indentation
     const marginLeft =
-      pPr?.attrs.marL && Number(pPr.attrs.marL) > 0
-        ? Math.round(Number(pPr.attrs.marL) * scaleEmuX * 10) / 10
-        : undefined;
+      ownPStyle.marginLeft !== undefined
+        ? ownPStyle.marginLeft
+        : lvlDef?.marginLeft !== undefined
+          ? lvlDef.marginLeft
+          : undefined;
     const indent =
-      pPr?.attrs.indent && Number(pPr.attrs.indent) !== 0
-        ? Math.round(Number(pPr.attrs.indent) * scaleEmuX * 10) / 10
-        : undefined;
+      ownPStyle.indent !== undefined
+        ? ownPStyle.indent
+        : lvlDef?.indent !== undefined
+          ? lvlDef.indent
+          : undefined;
 
     const pDefRPr = findChild(pPr, 'defRPr');
     const runs: SlideTextRun[] = [];
@@ -1149,7 +1311,10 @@ function extractRichTextBody(params: {
             : lvlDef?.bold ?? phDefault?.bold ?? false;
 
         const italicAttr = rPr?.attrs.i ?? pDefRPr?.attrs.i;
-        const italic = italicAttr === '1' || italicAttr === 'true';
+        const italic =
+          italicAttr !== undefined
+            ? italicAttr === '1' || italicAttr === 'true'
+            : lvlDef?.italic ?? phDefault?.italic ?? false;
 
         const hlinkNode = findChild(rPr, 'hlinkClick');
         const link = resolveHyperlink(hlinkNode, rels, slidePathToIndex);
@@ -1171,9 +1336,19 @@ function extractRichTextBody(params: {
           phDefault?.color ??
           defaultTextColor;
 
-        const eaFont = findChild(rPr, 'ea')?.attrs.typeface;
-        const ltFont = findChild(rPr, 'latin')?.attrs.typeface;
-        const fontFamily = resolveFontName(eaFont || ltFont, theme);
+        const ltFont =
+          findChild(rPr, 'latin')?.attrs.typeface?.trim() ||
+          findChild(pDefRPr, 'latin')?.attrs.typeface?.trim() ||
+          lvlDef?.latinFont ||
+          phDefault?.latinFont ||
+          theme.minorLatinFont;
+        const eaFont =
+          findChild(rPr, 'ea')?.attrs.typeface?.trim() ||
+          findChild(pDefRPr, 'ea')?.attrs.typeface?.trim() ||
+          lvlDef?.eaFont ||
+          phDefault?.eaFont ||
+          theme.minorEaFont;
+        const fontFamily = composeFontFamily(ltFont, eaFont, theme);
 
         const rawSpc = rPr?.attrs.spc ?? pDefRPr?.attrs.spc;
         const letterSpacing =
@@ -1205,11 +1380,35 @@ function extractRichTextBody(params: {
       }
     }
 
+    const refFontSize =
+      runs.reduce((m, r) => (r.fontSize && r.fontSize > m ? r.fontSize : m), 0) ||
+      lvlDef?.fontSize ||
+      phDefault?.fontSize ||
+      14 * ptToPx;
+    if (spaceBefore === undefined && spaceBeforePct && spaceBeforePct > 0) {
+      spaceBefore = Math.round(refFontSize * spaceBeforePct * 10) / 10;
+    }
+    if (spaceAfter === undefined && spaceAfterPct && spaceAfterPct > 0) {
+      spaceAfter = Math.round(refFontSize * spaceAfterPct * 10) / 10;
+    }
+    const endParaSzRaw = findChild(p, 'endParaRPr')?.attrs.sz;
+    const emptyFontSize =
+      runs.length === 0
+        ? Math.max(
+            5.5,
+            Math.round(
+              (endParaSzRaw ? (Number(endParaSzRaw) / 100) * ptToPx : refFontSize) * fontScale * 10,
+            ) / 10,
+          )
+        : undefined;
+
     if (runs.length > 0 || paragraphs.length > 0) {
       paragraphs.push({
         runs,
         align,
         bullet: runs.length > 0 ? bullet : undefined,
+        bulletColor: runs.length > 0 && bullet ? bulletColor : undefined,
+        emptyFontSize,
         level: level > 0 ? level : undefined,
         spaceBefore,
         spaceAfter,
@@ -1244,112 +1443,442 @@ function extractRichTextBody(params: {
 }
 
 // ============================================================================
-// Placeholder Map Extraction from SlideLayout / SlideMaster
+// ECMA-376 Full 9-Level Style & Placeholder Inheritance Helpers
 // ============================================================================
+function formatAutoNum(type: string | undefined, n: number): string {
+  switch (type) {
+    case 'alphaLcPeriod': return `${String.fromCharCode(96 + ((n - 1) % 26) + 1)}.`;
+    case 'alphaUcPeriod': return `${String.fromCharCode(64 + ((n - 1) % 26) + 1)}.`;
+    case 'alphaLcParenR': return `${String.fromCharCode(96 + ((n - 1) % 26) + 1)})`;
+    case 'arabicParenR': return `${n})`;
+    case 'arabicParenBoth': return `(${n})`;
+    default: return `${n}.`;
+  }
+}
+
+function parseOptionalBool(val: string | undefined): boolean | undefined {
+  if (val === undefined) return undefined;
+  if (val === '1' || val === 'true' || val === 'on') return true;
+  if (val === '0' || val === 'false' || val === 'off') return false;
+  return undefined;
+}
+
+function parseParagraphStyleProps(
+  pPr: XmlNode | undefined,
+  theme: ThemeContext,
+  ptToPx: number,
+  scaleEmuX: number,
+): TextLevelStyle {
+  if (!pPr) return {};
+  const defRPr = findChild(pPr, 'defRPr');
+
+  const spcBefNode = findChild(pPr, 'spcBef');
+  const spcBefPts = findChild(spcBefNode, 'spcPts')?.attrs.val;
+  const spcBefPctRaw = findChild(spcBefNode, 'spcPct')?.attrs.val;
+  const spaceBefore =
+    spcBefPts !== undefined ? Math.round(((Number(spcBefPts) / 100) * ptToPx) * 10) / 10 : undefined;
+  const spaceBeforePct =
+    spcBefPts === undefined && spcBefPctRaw !== undefined ? Number(spcBefPctRaw) / 100000 : undefined;
+
+  const spcAftNode = findChild(pPr, 'spcAft');
+  const spcAftPts = findChild(spcAftNode, 'spcPts')?.attrs.val;
+  const spcAftPctRaw = findChild(spcAftNode, 'spcPct')?.attrs.val;
+  const spaceAfter =
+    spcAftPts !== undefined ? Math.round(((Number(spcAftPts) / 100) * ptToPx) * 10) / 10 : undefined;
+  const spaceAfterPct =
+    spcAftPts === undefined && spcAftPctRaw !== undefined ? Number(spcAftPctRaw) / 100000 : undefined;
+
+  let lineHeight: number | undefined;
+  let lineHeightPx: number | undefined;
+  const lnSpc = findChild(pPr, 'lnSpc');
+  const lnSpcPct = findChild(lnSpc, 'spcPct')?.attrs.val;
+  const lnSpcPts = findChild(lnSpc, 'spcPts')?.attrs.val;
+  if (lnSpcPct !== undefined) {
+    const lh = Number(lnSpcPct) / 100000;
+    if (lh >= 0.7 && lh <= 3.5) lineHeight = Math.round(lh * 100) / 100;
+  } else if (lnSpcPts !== undefined) {
+    const lhp = (Number(lnSpcPts) / 100) * ptToPx;
+    if (lhp >= 6 && lhp <= 240) lineHeightPx = Math.round(lhp * 10) / 10;
+  }
+
+  const marginLeft =
+    pPr.attrs.marL !== undefined ? Math.round(Number(pPr.attrs.marL) * scaleEmuX * 10) / 10 : undefined;
+  const indent =
+    pPr.attrs.indent !== undefined ? Math.round(Number(pPr.attrs.indent) * scaleEmuX * 10) / 10 : undefined;
+
+  const buNone = Boolean(findChild(pPr, 'buNone')) || undefined;
+  const bullet = !buNone ? findChild(pPr, 'buChar')?.attrs.char : undefined;
+  const buAutoNumNode = !buNone ? findChild(pPr, 'buAutoNum') : undefined;
+  const buAutoNum = buAutoNumNode ? (buAutoNumNode.attrs.type ?? 'arabicPeriod') : undefined;
+  const bulletColor = resolveColorNode(findChild(pPr, 'buClr'), theme);
+
+  return {
+    fontSize: defRPr?.attrs.sz ? (Number(defRPr.attrs.sz) / 100) * ptToPx : undefined,
+    bold: parseOptionalBool(defRPr?.attrs.b),
+    italic: parseOptionalBool(defRPr?.attrs.i),
+    color: resolveColorNode(findChild(defRPr, 'solidFill'), theme),
+    latinFont: findChild(defRPr, 'latin')?.attrs.typeface?.trim() || undefined,
+    eaFont: findChild(defRPr, 'ea')?.attrs.typeface?.trim() || undefined,
+    align: parseAlign(pPr.attrs.algn),
+    bullet,
+    buNone,
+    buAutoNum,
+    bulletColor,
+    marginLeft,
+    indent,
+    lineHeight,
+    lineHeightPx,
+    spaceBefore,
+    spaceBeforePct,
+    spaceAfter,
+    spaceAfterPct,
+  };
+}
+
+function extractLevelStylesFromContainer(
+  container: XmlNode | undefined,
+  theme: ThemeContext,
+  ptToPx: number,
+  scaleEmuX: number,
+): Map<number, TextLevelStyle> {
+  const map = new Map<number, TextLevelStyle>();
+  if (!container) return map;
+  const defP = parseParagraphStyleProps(findChild(container, 'defPPr'), theme, ptToPx, scaleEmuX);
+  for (let lvl = 1; lvl <= 9; lvl++) {
+    const lp = findChild(container, `lvl${lvl}pPr`);
+    if (!lp) {
+      if (lvl === 1 && Object.values(defP).some((v) => v !== undefined)) {
+        map.set(0, { ...defP });
+      }
+      continue;
+    }
+    const parsed = parseParagraphStyleProps(lp, theme, ptToPx, scaleEmuX);
+    map.set(lvl - 1, mergeTextLevelStyle(defP, parsed));
+  }
+  return map;
+}
+
+function mergeTextLevelStyle(
+  base: TextLevelStyle | undefined,
+  over: TextLevelStyle | undefined,
+): TextLevelStyle {
+  if (!base) return over ? { ...over } : {};
+  if (!over) return { ...base };
+  const overSetsBullet = over.bullet !== undefined || over.buAutoNum !== undefined;
+  const buNone = over.buNone ? true : overSetsBullet ? false : base.buNone;
+  const bullet = buNone ? undefined : overSetsBullet ? over.bullet : base.bullet;
+  const buAutoNum = buNone ? undefined : overSetsBullet ? over.buAutoNum : base.buAutoNum;
+  const overSetsLine = over.lineHeight !== undefined || over.lineHeightPx !== undefined;
+  const overSetsSpcBef = over.spaceBefore !== undefined || over.spaceBeforePct !== undefined;
+  const overSetsSpcAft = over.spaceAfter !== undefined || over.spaceAfterPct !== undefined;
+  return {
+    fontSize: over.fontSize ?? base.fontSize,
+    bold: over.bold !== undefined ? over.bold : base.bold,
+    italic: over.italic !== undefined ? over.italic : base.italic,
+    color: over.color ?? base.color,
+    latinFont: over.latinFont ?? base.latinFont,
+    eaFont: over.eaFont ?? base.eaFont,
+    align: over.align ?? base.align,
+    bullet,
+    buNone,
+    buAutoNum,
+    bulletColor: over.bulletColor ?? base.bulletColor,
+    marginLeft: over.marginLeft !== undefined ? over.marginLeft : base.marginLeft,
+    indent: over.indent !== undefined ? over.indent : base.indent,
+    lineHeight: overSetsLine ? over.lineHeight : base.lineHeight,
+    lineHeightPx: overSetsLine ? over.lineHeightPx : base.lineHeightPx,
+    spaceBefore: overSetsSpcBef ? over.spaceBefore : base.spaceBefore,
+    spaceBeforePct: overSetsSpcBef ? over.spaceBeforePct : base.spaceBeforePct,
+    spaceAfter: overSetsSpcAft ? over.spaceAfter : base.spaceAfter,
+    spaceAfterPct: overSetsSpcAft ? over.spaceAfterPct : base.spaceAfterPct,
+  };
+}
+
+function mergeLevelStyleMaps(
+  base: Map<number, TextLevelStyle> | undefined,
+  over: Map<number, TextLevelStyle> | undefined,
+): Map<number, TextLevelStyle> {
+  const out = new Map<number, TextLevelStyle>();
+  if (base) {
+    for (const [k, v] of base.entries()) out.set(k, { ...v });
+  }
+  if (over) {
+    for (const [k, v] of over.entries()) {
+      out.set(k, mergeTextLevelStyle(out.get(k), v));
+    }
+  }
+  return out;
+}
+
+function mergePlaceholderDefaults(
+  base: PlaceholderDefault | undefined,
+  over: PlaceholderDefault | undefined,
+): PlaceholderDefault {
+  if (!base) return over ? { ...over, levels: over.levels ? new Map(over.levels) : undefined } : {};
+  if (!over) return { ...base, levels: base.levels ? new Map(base.levels) : undefined };
+  return {
+    x: over.x !== undefined ? over.x : base.x,
+    y: over.y !== undefined ? over.y : base.y,
+    w: over.w !== undefined ? over.w : base.w,
+    h: over.h !== undefined ? over.h : base.h,
+    fontSize: over.fontSize ?? base.fontSize,
+    bold: over.bold !== undefined ? over.bold : base.bold,
+    italic: over.italic !== undefined ? over.italic : base.italic,
+    color: over.color ?? base.color,
+    latinFont: over.latinFont ?? base.latinFont,
+    eaFont: over.eaFont ?? base.eaFont,
+    align: over.align ?? base.align,
+    valign: over.valign ?? base.valign,
+    paddingTop: over.paddingTop !== undefined ? over.paddingTop : base.paddingTop,
+    paddingRight: over.paddingRight !== undefined ? over.paddingRight : base.paddingRight,
+    paddingBottom: over.paddingBottom !== undefined ? over.paddingBottom : base.paddingBottom,
+    paddingLeft: over.paddingLeft !== undefined ? over.paddingLeft : base.paddingLeft,
+    noWrap: over.noWrap !== undefined ? over.noWrap : base.noWrap,
+    fontScale: over.fontScale !== undefined ? over.fontScale : base.fontScale,
+    bgColor: over.bgColor ?? base.bgColor,
+    bgGradient: over.bgGradient ?? base.bgGradient,
+    borderColor: over.borderColor ?? base.borderColor,
+    borderWidth: over.borderWidth !== undefined ? over.borderWidth : base.borderWidth,
+    levels: mergeLevelStyleMaps(base.levels, over.levels),
+  };
+}
+
 function extractPlaceholdersFromTree(
   tree: XmlNode | undefined,
   theme: ThemeContext,
   baseTransform: AffineTransform,
   ptToPx: number,
-): Map<string, PlaceholderDefault> {
-  const map = new Map<string, PlaceholderDefault>();
-  if (!tree) return map;
+): {
+  byType: Map<string, PlaceholderDefault>;
+  byIdx: Map<string, PlaceholderDefault>;
+  txStyles: {
+    title?: Map<number, TextLevelStyle>;
+    body?: Map<number, TextLevelStyle>;
+    other?: Map<number, TextLevelStyle>;
+  };
+} {
+  const byType = new Map<string, PlaceholderDefault>();
+  const byIdx = new Map<string, PlaceholderDefault>();
+  const txStyles: {
+    title?: Map<number, TextLevelStyle>;
+    body?: Map<number, TextLevelStyle>;
+    other?: Map<number, TextLevelStyle>;
+  } = {};
+  if (!tree) return { byType, byIdx, txStyles };
+
   const cSld = findChild(tree, 'cSld') ?? tree;
   const spTree = findChild(cSld, 'spTree');
-  if (!spTree) return map;
+  if (spTree) {
+    for (const sp of findChildren(spTree, 'sp')) {
+      const ph = findFirstDesc(findChild(sp, 'nvSpPr'), 'ph');
+      if (!ph) continue;
+      const phType = ph.attrs.type ?? '';
+      const phIdx = ph.attrs.idx ?? '';
 
-  for (const sp of findChildren(spTree, 'sp')) {
-    const ph = findFirstDesc(findChild(sp, 'nvSpPr'), 'ph');
-    if (!ph) continue;
-    const phType = ph.attrs.type ?? '';
-    const phIdx = ph.attrs.idx ?? '';
+      const spPr = findChild(sp, 'spPr');
+      const xfrm = findChild(spPr, 'xfrm');
+      const off = findChild(xfrm, 'off');
+      const ext = findChild(xfrm, 'ext');
 
-    const spPr = findChild(sp, 'spPr');
-    const xfrm = findChild(spPr, 'xfrm');
-    const off = findChild(xfrm, 'off');
-    const ext = findChild(xfrm, 'ext');
+      const txBody = findChild(sp, 'txBody');
+      const bodyPr = findChild(txBody, 'bodyPr');
+      const lstStyle = findChild(txBody, 'lstStyle');
+      const levels = extractLevelStylesFromContainer(lstStyle, theme, ptToPx, baseTransform.scaleX);
+      const lvl0 = levels.get(0);
+      const normAutofit = findChild(bodyPr, 'normAutofit');
+      const fontScale =
+        normAutofit?.attrs.fontScale && Number(normAutofit.attrs.fontScale) > 0
+          ? Number(normAutofit.attrs.fontScale) / 100000
+          : undefined;
+      const ln = findChild(spPr, 'ln');
+      const hasNoLine = Boolean(findChild(ln, 'noFill')) || ln?.attrs.w === '0';
+      const borderColor = !hasNoLine ? resolveColorNode(findChild(ln, 'solidFill'), theme) : undefined;
+      const borderWidth = borderColor
+        ? Math.max(0.5, Math.round(Number(ln?.attrs.w ?? 12700) * baseTransform.scaleX * 10) / 10)
+        : undefined;
 
-    const txBody = findChild(sp, 'txBody');
-    const bodyPr = findChild(txBody, 'bodyPr');
-    const lstStyle = findChild(txBody, 'lstStyle');
-    const lvl1 = findChild(lstStyle, 'lvl1pPr');
-    const defRPr = findChild(lvl1, 'defRPr');
+      const def: PlaceholderDefault = {
+        x: off?.attrs.x !== undefined ? baseTransform.originX + Number(off.attrs.x) * baseTransform.scaleX : undefined,
+        y: off?.attrs.y !== undefined ? baseTransform.originY + Number(off.attrs.y) * baseTransform.scaleY : undefined,
+        w: ext?.attrs.cx !== undefined ? Number(ext.attrs.cx) * baseTransform.scaleX : undefined,
+        h: ext?.attrs.cy !== undefined ? Number(ext.attrs.cy) * baseTransform.scaleY : undefined,
+        fontSize: lvl0?.fontSize,
+        bold: lvl0?.bold,
+        italic: lvl0?.italic,
+        color: lvl0?.color,
+        latinFont: lvl0?.latinFont,
+        eaFont: lvl0?.eaFont,
+        align: lvl0?.align,
+        valign: parseValign(bodyPr?.attrs.anchor),
+        paddingTop:
+          bodyPr?.attrs.tIns !== undefined
+            ? Math.max(0, Math.round(Number(bodyPr.attrs.tIns) * baseTransform.scaleY * 10) / 10)
+            : undefined,
+        paddingRight:
+          bodyPr?.attrs.rIns !== undefined
+            ? Math.max(0, Math.round(Number(bodyPr.attrs.rIns) * baseTransform.scaleX * 10) / 10)
+            : undefined,
+        paddingBottom:
+          bodyPr?.attrs.bIns !== undefined
+            ? Math.max(0, Math.round(Number(bodyPr.attrs.bIns) * baseTransform.scaleY * 10) / 10)
+            : undefined,
+        paddingLeft:
+          bodyPr?.attrs.lIns !== undefined
+            ? Math.max(0, Math.round(Number(bodyPr.attrs.lIns) * baseTransform.scaleX * 10) / 10)
+            : undefined,
+        noWrap: bodyPr?.attrs.wrap !== undefined ? bodyPr.attrs.wrap === 'none' : undefined,
+        fontScale,
+        bgColor: resolveColorNode(findChild(spPr, 'solidFill'), theme),
+        bgGradient:
+          parseGradientFill(findChild(spPr, 'gradFill'), theme) ??
+          parsePatternFill(findChild(spPr, 'pattFill'), theme),
+        borderColor,
+        borderWidth,
+        levels: levels.size > 0 ? levels : undefined,
+      };
 
-    const def: PlaceholderDefault = {
-      x: off?.attrs.x !== undefined ? baseTransform.originX + Number(off.attrs.x) * baseTransform.scaleX : undefined,
-      y: off?.attrs.y !== undefined ? baseTransform.originY + Number(off.attrs.y) * baseTransform.scaleY : undefined,
-      w: ext?.attrs.cx !== undefined ? Number(ext.attrs.cx) * baseTransform.scaleX : undefined,
-      h: ext?.attrs.cy !== undefined ? Number(ext.attrs.cy) * baseTransform.scaleY : undefined,
-      fontSize: defRPr?.attrs.sz ? (Number(defRPr.attrs.sz) / 100) * ptToPx : undefined,
-      bold: defRPr?.attrs.b === '1' || defRPr?.attrs.b === 'true' ? true : undefined,
-      color: resolveColorNode(findChild(defRPr, 'solidFill'), theme),
-      align: parseAlign(lvl1?.attrs.algn),
-      valign: parseValign(bodyPr?.attrs.anchor),
-      bgColor: resolveColorNode(findChild(spPr, 'solidFill'), theme),
-      bgGradient: parseGradientFill(findChild(spPr, 'gradFill'), theme),
-    };
-
-    if (phIdx) map.set(`idx:${phIdx}`, def);
-    if (phType) map.set(`type:${phType}`, def);
+      if (phIdx) byIdx.set(phIdx, mergePlaceholderDefaults(byIdx.get(phIdx), def));
+      if (phType && !byType.has(phType)) byType.set(phType, def);
+    }
   }
 
-  // Also read slideMaster txStyles (titleStyle / bodyStyle)
-  const txStyles = findChild(tree, 'txStyles');
-  if (txStyles) {
-    const applyTxStyle = (styleName: string, phTypes: string[]) => {
-      const styleNode = findChild(txStyles, styleName);
-      const lvl1 = findChild(styleNode, 'lvl1pPr');
-      const defRPr = findChild(lvl1, 'defRPr');
-      if (!lvl1 && !defRPr) return;
-      const fontSize = defRPr?.attrs.sz ? (Number(defRPr.attrs.sz) / 100) * ptToPx : undefined;
-      const bold = defRPr?.attrs.b === '1' || defRPr?.attrs.b === 'true' ? true : undefined;
-      const color = resolveColorNode(findChild(defRPr, 'solidFill'), theme);
-      const align = parseAlign(lvl1?.attrs.algn);
-      for (const pt of phTypes) {
-        const key = `type:${pt}`;
-        const existing = map.get(key) ?? {};
-        map.set(key, {
-          ...existing,
-          fontSize: existing.fontSize ?? fontSize,
-          bold: existing.bold ?? bold,
-          color: existing.color ?? color,
-          align: existing.align ?? align,
-        });
-      }
-    };
-    applyTxStyle('titleStyle', ['title', 'ctrTitle']);
-    applyTxStyle('bodyStyle', ['body', 'subTitle', 'obj']);
+  const txStylesNode = findChild(tree, 'txStyles');
+  if (txStylesNode) {
+    const t = extractLevelStylesFromContainer(findChild(txStylesNode, 'titleStyle'), theme, ptToPx, baseTransform.scaleX);
+    const b = extractLevelStylesFromContainer(findChild(txStylesNode, 'bodyStyle'), theme, ptToPx, baseTransform.scaleX);
+    const o = extractLevelStylesFromContainer(findChild(txStylesNode, 'otherStyle'), theme, ptToPx, baseTransform.scaleX);
+    if (t.size > 0) txStyles.title = t;
+    if (b.size > 0) txStyles.body = b;
+    if (o.size > 0) txStyles.other = o;
   }
 
-  return map;
+  return { byType, byIdx, txStyles };
 }
 
-function mergePlaceholderMaps(
-  masterMap: Map<string, PlaceholderDefault>,
-  layoutMap: Map<string, PlaceholderDefault>,
-): Map<string, PlaceholderDefault> {
-  const merged = new Map<string, PlaceholderDefault>();
-  const keys = new Set([...masterMap.keys(), ...layoutMap.keys()]);
-  for (const k of keys) {
-    const m = masterMap.get(k);
-    const l = layoutMap.get(k);
-    merged.set(k, {
-      x: l?.x ?? m?.x,
-      y: l?.y ?? m?.y,
-      w: l?.w ?? m?.w,
-      h: l?.h ?? m?.h,
-      fontSize: l?.fontSize ?? m?.fontSize,
-      bold: l?.bold ?? m?.bold,
-      color: l?.color ?? m?.color,
-      align: l?.align ?? m?.align,
-      valign: l?.valign ?? m?.valign,
-      bgColor: l?.bgColor ?? m?.bgColor,
-      bgGradient: l?.bgGradient ?? m?.bgGradient,
-      borderColor: l?.borderColor ?? m?.borderColor,
-      borderWidth: l?.borderWidth ?? m?.borderWidth,
+function levelsToPlaceholder(levels: Map<number, TextLevelStyle> | undefined): PlaceholderDefault | undefined {
+  if (!levels || levels.size === 0) return undefined;
+  const lvl0 = levels.get(0);
+  return {
+    fontSize: lvl0?.fontSize,
+    bold: lvl0?.bold,
+    italic: lvl0?.italic,
+    color: lvl0?.color,
+    latinFont: lvl0?.latinFont,
+    eaFont: lvl0?.eaFont,
+    align: lvl0?.align,
+    levels: new Map(levels),
+  };
+}
+
+/**
+ * Resolves a slide placeholder strictly per ECMA-376 §19.3.1.36 inheritance chain:
+ * presDefault -> master txStyles -> master(type) -> master(idx) -> layout(type) -> layout(idx)
+ * Never short-circuits on an empty layout idx placeholder!
+ */
+function resolvePlaceholderFromBundle(
+  bundle: PlaceholderBundle,
+  rawType: string,
+  rawIdx: string,
+): PlaceholderDefault {
+  // Per ECMA-376, omitted <p:ph type="..."> defaults to "obj" (or "title" when idx="0")
+  const effectiveType = rawType || (rawIdx === '0' ? 'title' : 'obj');
+  const isTitle = effectiveType === 'title' || effectiveType === 'ctrTitle';
+  const isBody = ['body', 'subTitle', 'obj', 'tbl', 'chart', 'pic', 'clipArt', 'media', 'dgm'].includes(effectiveType);
+  const txBucket = isTitle
+    ? bundle.masterTxStyles.title
+    : isBody
+      ? bundle.masterTxStyles.body
+      : bundle.masterTxStyles.other;
+
+  const masterLayer =
+    rawIdx && bundle.masterByIdx.has(rawIdx)
+      ? bundle.masterByIdx.get(rawIdx)
+      : (bundle.masterByType.get(effectiveType) ??
+          (effectiveType === 'obj' ? bundle.masterByType.get('body') : undefined));
+  const layoutLayer =
+    rawIdx && bundle.layoutByIdx.has(rawIdx)
+      ? bundle.layoutByIdx.get(rawIdx)
+      : bundle.layoutByType.get(effectiveType);
+  const layers: Array<PlaceholderDefault | undefined> = [
+    levelsToPlaceholder(bundle.presDefaultLevels),
+    levelsToPlaceholder(txBucket),
+    masterLayer,
+    layoutLayer,
+  ];
+  let acc: PlaceholderDefault = {};
+  for (const layer of layers) {
+    if (layer) acc = mergePlaceholderDefaults(acc, layer);
+  }
+  return acc;
+}
+
+function parseTableStylesXml(
+  tree: XmlNode | undefined,
+  theme: ThemeContext,
+  scaleX: number,
+  scaleY: number,
+): Map<string, ParsedTableStyle> {
+  const map = new Map<string, ParsedTableStyle>();
+  if (!tree) return map;
+  const parsePart = (node: XmlNode | undefined): TableStylePart | undefined => {
+    if (!node) return undefined;
+    const tcStyle = findChild(node, 'tcStyle');
+    const tcTxStyle = findChild(node, 'tcTxStyle');
+    const fill = findChild(tcStyle, 'fill');
+    const fillRef = findChild(tcStyle, 'fillRef');
+    const bgColor =
+      resolveColorNode(findChild(fill, 'solidFill'), theme) ??
+      (fillRef && fillRef.attrs.idx !== '0' ? resolveColorNode(fillRef, theme) : undefined);
+    const tcBdr = findChild(tcStyle, 'tcBdr');
+    const readSide = (name: string, sc: number): SlideTableBorderSide | undefined => {
+      const side = findChild(tcBdr, name);
+      if (!side) return undefined;
+      const ln = findChild(side, 'ln');
+      if (ln) return parseTableBorderSide(ln, theme, sc);
+      const lnRef = findChild(side, 'lnRef');
+      if (lnRef) {
+        if (lnRef.attrs.idx === '0') return { none: true };
+        const color = resolveColorNode(lnRef, theme);
+        if (color) {
+          return {
+            color,
+            width: Math.max(0.75, Math.round(12700 * sc * 10) / 10),
+          };
+        }
+      }
+      return undefined;
+    };
+    const textColor = resolveColorNode(tcTxStyle, theme);
+    const bold = parseOptionalBool(tcTxStyle?.attrs.b);
+    return {
+      bgColor,
+      textColor,
+      bold,
+      borderTop: readSide('top', scaleY),
+      borderRight: readSide('right', scaleX),
+      borderBottom: readSide('bottom', scaleY),
+      borderLeft: readSide('left', scaleX),
+      insideH: readSide('insideH', scaleY),
+      insideV: readSide('insideV', scaleX),
+    };
+  };
+  for (const st of findAllDesc(tree, 'tblStyle')) {
+    const id = st.attrs.styleId;
+    if (!id) continue;
+    map.set(id, {
+      id,
+      wholeTbl: parsePart(findChild(st, 'wholeTbl')),
+      firstRow: parsePart(findChild(st, 'firstRow')),
+      lastRow: parsePart(findChild(st, 'lastRow')),
+      firstCol: parsePart(findChild(st, 'firstCol')),
+      lastCol: parsePart(findChild(st, 'lastCol')),
+      band1H: parsePart(findChild(st, 'band1H')),
+      band2H: parsePart(findChild(st, 'band2H')),
+      band1V: parsePart(findChild(st, 'band1V')),
+      band2V: parsePart(findChild(st, 'band2V')),
     });
   }
-  return merged;
+  return map;
 }
 
 // ============================================================================
@@ -1377,9 +1906,11 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
   let slideCy = 6_858_000;  // 7.5 in
   const slidePaths: string[] = [];
 
+  let presDefaultTextStyleNode: XmlNode | undefined;
   const presEntry = zip.file('ppt/presentation.xml');
   if (presEntry) {
     const presTree = parseXmlTree(await presEntry.async('string'));
+    presDefaultTextStyleNode = findFirstDesc(presTree, 'defaultTextStyle');
     const sldSz = findFirstDesc(presTree, 'sldSz');
     if (sldSz?.attrs.cx && sldSz?.attrs.cy) {
       const cx = Number(sldSz.attrs.cx);
@@ -1429,6 +1960,8 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
   const mediaAssetCache = new Map<string, StoredMediaAsset | null>();
   const slidePathToIndex = new Map<string, number>();
   slidePaths.forEach((sp, i) => slidePathToIndex.set(sp, i));
+  const tableStylesEntry = zip.file('ppt/tableStyles.xml');
+  const tableStylesTree = tableStylesEntry ? parseXmlTree(await tableStylesEntry.async('string')) : undefined;
 
   const loadXmlCached = async (p: string): Promise<XmlNode | undefined> => {
     if (xmlCache.has(p)) return xmlCache.get(p);
@@ -1538,7 +2071,9 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
     transform: AffineTransform;
     slideIndex: number;
     darkSlideBg: boolean;
-    placeholders: Map<string, PlaceholderDefault>;
+    placeholders: PlaceholderBundle;
+    tableStyles: Map<string, ParsedTableStyle>;
+    groupFill?: { bgColor?: string; bgGradient?: string };
     isMasterOrLayout: boolean;
     out: SlideElementData[];
   }): Promise<void> => {
@@ -1550,6 +2085,8 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
       slideIndex,
       darkSlideBg,
       placeholders,
+      tableStyles,
+      groupFill,
       isMasterOrLayout,
       out,
     } = opts;
@@ -1590,7 +2127,18 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
             };
           }
         }
-        await parseContainerNodes({ ...opts, container: child, transform: nextTransform });
+        const grpSolid = resolveColorNode(findChild(grpSpPr, 'solidFill'), theme);
+        const grpGrad =
+          parseGradientFill(findChild(grpSpPr, 'gradFill'), theme) ??
+          parsePatternFill(findChild(grpSpPr, 'pattFill'), theme);
+        const nextGroupFill =
+          grpSolid || grpGrad ? { bgColor: grpSolid, bgGradient: grpGrad } : groupFill;
+        await parseContainerNodes({
+          ...opts,
+          container: child,
+          transform: nextTransform,
+          groupFill: nextGroupFill,
+        });
         continue;
       }
 
@@ -1625,10 +2173,12 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
           ? Math.max(0.5, Math.round(Number(ln?.attrs.w ?? 12700) * transform.scaleX * 10) / 10)
           : undefined;
         const imageCrop = parseImageCrop(blipFill);
+        const picBgColor = resolveColorNode(findChild(spPr, 'solidFill'), theme);
 
         out.push({
           id: `el_img_${slideIndex}_${out.length}_${crypto.randomBytes(2).toString('hex')}`,
           type: 'image',
+          bgColor: picBgColor,
           x,
           y,
           w,
@@ -1748,7 +2298,13 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
 
         const tblPr = findChild(tbl, 'tblPr');
         const firstRowAccent = tblPr?.attrs.firstRow === '1';
+        const lastRowAccent = tblPr?.attrs.lastRow === '1';
+        const firstColAccent = tblPr?.attrs.firstCol === '1';
+        const lastColAccent = tblPr?.attrs.lastCol === '1';
         const bandRow = tblPr?.attrs.bandRow === '1';
+        const bandCol = tblPr?.attrs.bandCol === '1';
+        const tableStyleId = findChild(tblPr, 'tableStyleId')?.text?.trim();
+        const tblStyle = tableStyleId ? tableStyles.get(tableStyleId) : undefined;
 
         const gridCols = findChildren(findChild(tbl, 'tblGrid'), 'gridCol').map((gc) =>
           Math.max(16, Math.round(Number(gc.attrs.w ?? 0) * transform.scaleX * 10) / 10),
@@ -1762,7 +2318,8 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         const rows: SlideTableCell[][] = rowNodes.map((tr, rIdx) => {
           const metaRow: Array<{ vMerge: boolean; hMerge: boolean }> = [];
           rawCellsMeta.push(metaRow);
-          return findChildren(tr, 'tc').map((tc) => {
+          const tcNodes = findChildren(tr, 'tc');
+          return tcNodes.map((tc, cIdx) => {
             const hMerge =
               tc.attrs.hMerge !== undefined &&
               tc.attrs.hMerge !== '0' &&
@@ -1777,17 +2334,76 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
             const rowSpan = tc.attrs.rowSpan ? Number(tc.attrs.rowSpan) : undefined;
             const tcPr = findChild(tc, 'tcPr');
 
-            let cellBg = resolveColorNode(findChild(tcPr, 'solidFill'), theme);
-            if (!cellBg && firstRowAccent && rIdx === 0) {
-              cellBg = `#${theme.colors.accent1 ?? '2563EB'}`;
-            } else if (!cellBg && bandRow && rIdx > 0 && rIdx % 2 === 1) {
-              cellBg = '#F8FAFC';
+            const isFirstRow = firstRowAccent && rIdx === 0;
+            const isLastRow = lastRowAccent && rIdx === rowNodes.length - 1;
+            const isFirstCol = firstColAccent && cIdx === 0;
+            const isLastCol = lastColAccent && cIdx === tcNodes.length - 1;
+            const bodyRowIdx = firstRowAccent ? rIdx - 1 : rIdx;
+            const bodyColIdx = firstColAccent ? cIdx - 1 : cIdx;
+            const styleLayers: Array<TableStylePart | undefined> = tblStyle
+              ? [
+                  tblStyle.wholeTbl,
+                  bandRow && bodyRowIdx >= 0 ? (bodyRowIdx % 2 === 0 ? tblStyle.band1H : tblStyle.band2H) : undefined,
+                  bandCol && bodyColIdx >= 0 ? (bodyColIdx % 2 === 0 ? tblStyle.band1V : tblStyle.band2V) : undefined,
+                  isFirstCol ? tblStyle.firstCol : undefined,
+                  isLastCol ? tblStyle.lastCol : undefined,
+                  isLastRow ? tblStyle.lastRow : undefined,
+                  isFirstRow ? tblStyle.firstRow : undefined,
+                ]
+              : [];
+            const pickStyle = <K extends keyof TableStylePart>(k: K): TableStylePart[K] => {
+              for (let i = styleLayers.length - 1; i >= 0; i--) {
+                const v = styleLayers[i]?.[k];
+                if (v !== undefined) return v;
+              }
+              return undefined;
+            };
+
+            const cellHasNoFill = Boolean(findChild(tcPr, 'noFill'));
+            let cellBg = !cellHasNoFill ? resolveColorNode(findChild(tcPr, 'solidFill'), theme) : undefined;
+            if (!cellHasNoFill && !cellBg) {
+              cellBg = pickStyle('bgColor');
+            }
+            if (!cellHasNoFill && !cellBg && !tblStyle) {
+              if (isFirstRow) cellBg = `#${theme.colors.accent1 ?? '2563EB'}`;
+              else if (bandRow && rIdx > 0 && rIdx % 2 === 1) cellBg = '#F8FAFC';
             }
 
-            const borderTop = parseTableBorderSide(findChild(tcPr, 'lnT'), theme, transform.scaleY);
-            const borderRight = parseTableBorderSide(findChild(tcPr, 'lnR'), theme, transform.scaleX);
-            const borderBottom = parseTableBorderSide(findChild(tcPr, 'lnB'), theme, transform.scaleY);
-            const borderLeft = parseTableBorderSide(findChild(tcPr, 'lnL'), theme, transform.scaleX);
+            const regionEntries: Array<{ part?: TableStylePart; scope: 'whole' | 'row' | 'col' }> = tblStyle
+              ? [
+                  { part: tblStyle.wholeTbl, scope: 'whole' },
+                  { part: bandRow && bodyRowIdx >= 0 ? (bodyRowIdx % 2 === 0 ? tblStyle.band1H : tblStyle.band2H) : undefined, scope: 'row' },
+                  { part: bandCol && bodyColIdx >= 0 ? (bodyColIdx % 2 === 0 ? tblStyle.band1V : tblStyle.band2V) : undefined, scope: 'col' },
+                  { part: isFirstCol ? tblStyle.firstCol : undefined, scope: 'col' },
+                  { part: isLastCol ? tblStyle.lastCol : undefined, scope: 'col' },
+                  { part: isLastRow ? tblStyle.lastRow : undefined, scope: 'row' },
+                  { part: isFirstRow ? tblStyle.firstRow : undefined, scope: 'row' },
+                ]
+              : [];
+            const pickBorder = (edge: 'top' | 'bottom' | 'left' | 'right'): SlideTableBorderSide | undefined => {
+              let out: SlideTableBorderSide | undefined;
+              for (const { part, scope } of regionEntries) {
+                if (!part) continue;
+                let v: SlideTableBorderSide | undefined;
+                const atBottomEdge = rIdx === rowNodes.length - 1;
+                const atRightEdge = cIdx === tcNodes.length - 1;
+                if (edge === 'top') v = scope === 'row' || rIdx === 0 ? part.borderTop : part.insideH;
+                else if (edge === 'bottom') v = scope === 'row' || atBottomEdge ? part.borderBottom : part.insideH;
+                else if (edge === 'left') v = scope === 'col' || cIdx === 0 ? part.borderLeft : part.insideV;
+                else v = scope === 'col' || atRightEdge ? part.borderRight : part.insideV;
+                if (v !== undefined) out = v;
+              }
+              return out;
+            };
+            const styleTop = pickBorder('top');
+            const styleBottom = pickBorder('bottom');
+            const styleLeft = pickBorder('left');
+            const styleRight = pickBorder('right');
+
+            const borderTop = parseTableBorderSide(findChild(tcPr, 'lnT'), theme, transform.scaleY) ?? styleTop;
+            const borderRight = parseTableBorderSide(findChild(tcPr, 'lnR'), theme, transform.scaleX) ?? styleRight;
+            const borderBottom = parseTableBorderSide(findChild(tcPr, 'lnB'), theme, transform.scaleY) ?? styleBottom;
+            const borderLeft = parseTableBorderSide(findChild(tcPr, 'lnL'), theme, transform.scaleX) ?? styleLeft;
 
             const cellBorder =
               borderBottom?.color ??
@@ -1817,7 +2433,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
                   scaleEmuX: transform.scaleX,
                   scaleEmuY: transform.scaleY,
                   slideIndex,
-                  defaultTextColor: cellDark ? '#FFFFFF' : '#0F172A',
+                  defaultTextColor: pickStyle('textColor') ?? (cellDark ? '#FFFFFF' : '#0F172A'),
                   rels: partRels,
                   slidePathToIndex,
                 })
@@ -1888,9 +2504,9 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         // Skip master/layout placeholder prompts ("Click to add title", etc.)
         if (isMasterOrLayout && ph) continue;
 
-        const phDefault =
-          (phIdx ? placeholders.get(`idx:${phIdx}`) : undefined) ??
-          (phType ? placeholders.get(`type:${phType}`) : undefined);
+        const phDefault = ph
+          ? resolvePlaceholderFromBundle(placeholders, phType, phIdx)
+          : levelsToPlaceholder(placeholders.presDefaultLevels);
 
         const spPr = findChild(child, 'spPr');
         const styleNode = findChild(child, 'style');
@@ -1919,8 +2535,15 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
 
         // Fill resolution: explicit spPr -> style/fillRef -> placeholder default
         const hasNoFill = Boolean(findChild(spPr, 'noFill'));
-        let bgColor = !hasNoFill ? resolveColorNode(findChild(spPr, 'solidFill'), theme) : undefined;
-        let bgGradient = !hasNoFill ? parseGradientFill(findChild(spPr, 'gradFill'), theme) : undefined;
+        const hasGrpFill = Boolean(findChild(spPr, 'grpFill'));
+        let bgColor = !hasNoFill
+          ? (resolveColorNode(findChild(spPr, 'solidFill'), theme) ?? (hasGrpFill ? groupFill?.bgColor : undefined))
+          : undefined;
+        let bgGradient = !hasNoFill
+          ? (parseGradientFill(findChild(spPr, 'gradFill'), theme) ??
+            parsePatternFill(findChild(spPr, 'pattFill'), theme) ??
+            (hasGrpFill ? groupFill?.bgGradient : undefined))
+          : undefined;
         let imageAsset: StoredMediaAsset | null = null;
         if (!hasNoFill && !bgColor && !bgGradient) {
           const blipFill = findChild(spPr, 'blipFill');
@@ -2107,7 +2730,19 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
     }
 
     const clrMapNode = findChild(masterTree, 'clrMap');
-    const theme = await loadThemeCached(themePath, clrMapNode);
+    const baseTheme = await loadThemeCached(themePath, clrMapNode);
+    const applyClrMapOvr = (t: ThemeContext, node: XmlNode | undefined): ThemeContext => {
+      const ovr = findChild(findChild(node, 'clrMapOvr'), 'overrideClrMapping');
+      if (!ovr) return t;
+      const clrMap = { ...t.clrMap };
+      for (const [k, v] of Object.entries(ovr.attrs)) {
+        if (v) clrMap[k] = v;
+      }
+      return { ...t, clrMap };
+    };
+    const layoutTheme = applyClrMapOvr(baseTheme, layoutTree);
+    const theme = applyClrMapOvr(layoutTheme, slideTree);
+    const tableStyles = parseTableStylesXml(tableStylesTree, theme, baseTransform.scaleX, baseTransform.scaleY);
 
     // Background inheritance: Slide -> Layout -> Master -> #FFFFFF
     const slideBg = await extractBackground(slideTree, sPath, theme);
@@ -2131,10 +2766,23 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
     const finalBgImageUrl = slideBg.imageUrl ?? layoutBg.imageUrl ?? masterBg.imageUrl;
     const darkSlideBg = isDarkColor(finalBgColor);
 
-    // Placeholder geometry & style inheritance map
-    const masterPh = extractPlaceholdersFromTree(masterTree, theme, baseTransform, ptToPx);
-    const layoutPh = extractPlaceholdersFromTree(layoutTree, theme, baseTransform, ptToPx);
-    const placeholders = mergePlaceholderMaps(masterPh, layoutPh);
+    // Full ECMA-376 placeholder geometry & 9-level style inheritance bundle
+    const presDefaultLevels = extractLevelStylesFromContainer(
+      presDefaultTextStyleNode,
+      theme,
+      ptToPx,
+      baseTransform.scaleX,
+    );
+    const masterPh = extractPlaceholdersFromTree(masterTree, baseTheme, baseTransform, ptToPx);
+    const layoutPh = extractPlaceholdersFromTree(layoutTree, layoutTheme, baseTransform, ptToPx);
+    const placeholders: PlaceholderBundle = {
+      presDefaultLevels: presDefaultLevels.size > 0 ? presDefaultLevels : undefined,
+      masterTxStyles: masterPh.txStyles,
+      masterByType: masterPh.byType,
+      masterByIdx: masterPh.byIdx,
+      layoutByType: layoutPh.byType,
+      layoutByIdx: layoutPh.byIdx,
+    };
 
     // Collect elements in exact painter's Z-order: Master decor -> Layout decor -> Slide content
     const elements: SlideElementData[] = [];
@@ -2152,6 +2800,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
           slideIndex: idx,
           darkSlideBg,
           placeholders,
+          tableStyles,
           isMasterOrLayout: true,
           out: elements,
         });
@@ -2169,6 +2818,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
           slideIndex: idx,
           darkSlideBg,
           placeholders,
+          tableStyles,
           isMasterOrLayout: true,
           out: elements,
         });
@@ -2185,6 +2835,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         slideIndex: idx,
         darkSlideBg,
         placeholders,
+        tableStyles,
         isMasterOrLayout: false,
         out: elements,
       });

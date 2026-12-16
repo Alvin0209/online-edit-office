@@ -4424,3 +4424,40 @@ body {
   border-color: #334155;
   color: #cbd5e1;
 }
+
+/* Watermark & anti-download / anti-print guard for standalone /preview */
+.preview-print-guard {
+  display: none;
+}
+.preview-shell.no-download button[title*="导出"],
+.preview-shell.no-download a[download],
+.preview-shell.no-download .preview-download-btn,
+.preview-shell.no-print button[title*="打印"] {
+  display: none !important;
+}
+.preview-shell.no-download .sheet-preview-readonly-bar {
+  display: none !important;
+}
+@media print {
+  .preview-shell.no-print .preview-topbar,
+  .preview-shell.no-print .preview-body > *:not(.preview-print-guard) {
+    display: none !important;
+  }
+  .preview-shell.no-print .preview-print-guard {
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+    height: 100vh;
+    font-size: 18px;
+    font-weight: 700;
+    color: #334155;
+  }
+  .preview-shell:not(.no-print) .preview-watermark-layer {
+    position: fixed !important;
+    display: block !important;
+    visibility: visible !important;
+    opacity: 1 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+}

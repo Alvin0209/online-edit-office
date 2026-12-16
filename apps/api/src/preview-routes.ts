@@ -78,6 +78,10 @@ function readPreviewConfig() {
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
   const signSecret = (process.env.PREVIEW_SIGN_SECRET ?? '').trim();
+  const defaultWatermark = (process.env.PREVIEW_DEFAULT_WATERMARK ?? '').trim();
+  const lockWatermark =
+    process.env.PREVIEW_LOCK_WATERMARK === '1' ||
+    process.env.PREVIEW_LOCK_WATERMARK === 'true';
   return {
     maxFileBytes: maxFileMb * 1024 * 1024,
     timeoutMs,
@@ -86,6 +90,8 @@ function readPreviewConfig() {
     maxCacheBytes,
     allowedHosts,
     signSecret,
+    defaultWatermark,
+    lockWatermark,
   };
 }
 
@@ -177,15 +183,46 @@ function isAllowedHost(hostname: string, allowList: string[]): boolean {
   });
 }
 
+interface PreviewTicket {
+  id: string;
+  url: string;
+  name?: string;
+  watermark: string;
+  allowDownload: boolean;
+  allowPrint: boolean;
+  showToolbar?: boolean;
+  theme?: 'light' | 'dark';
+  headers?: Record<string, string>;
+  expiresAt: number;
+}
+
+function signHmacHex(secret: string, payload: string): string {
+  return crypto.createHmac('sha256', secret).update(payload).digest('hex');
+}
+
+function safeEqualHex(a: string, b: string): boolean {
+  const ab = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
+}
+
 function verifyOptionalSignature(
   secret: string,
-  targetUrl: string,
-  sign?: string,
-  exp?: string,
+  params: {
+    targetUrl: string;
+    sign?: string;
+    exp?: string;
+    watermark?: string;
+    download?: string;
+    name?: string;
+  },
 ): void {
   if (!secret) return;
+  const { targetUrl, sign, exp, watermark = '', download = '1', name = '' } = params;
   if (!sign) {
-    throw Object.assign(new Error('缺少预览签名参数 sign'), { statusCode: 403 });
+    throw Object.assign(new Error('缺少预览签名参数 sign（或使用 /api/preview/ticket 签发票据）'), {
+      statusCode: 403,
+    });
   }
   if (exp) {
     const expSec = Number(exp);
@@ -193,12 +230,13 @@ function verifyOptionalSignature(
       throw Object.assign(new Error('预览链接签名已过期'), { statusCode: 403 });
     }
   }
-  const payload = exp ? `${targetUrl}|${exp}` : targetUrl;
-  const expected = crypto.createHmac('sha256', secret).update(payload).digest('hex');
-  const actualBuf = Buffer.from(sign, 'utf8');
-  const expectedBuf = Buffer.from(expected, 'utf8');
-  if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
-    throw Object.assign(new Error('预览链接签名校验失败'), { statusCode: 403 });
+  // Full canonical payload binds watermark, download flag, and filename hint to prevent URL tampering
+  const payload = `${targetUrl}|${exp ?? ''}|${watermark}|${download}|${name}`;
+  const expected = signHmacHex(secret, payload);
+  if (!safeEqualHex(sign, expected)) {
+    throw Object.assign(new Error('预览链接签名校验失败（URL 或水印/权限参数可能被篡改）'), {
+      statusCode: 403,
+    });
   }
 }
 
@@ -210,6 +248,36 @@ function verifyOptionalSignature(
 export function registerPreviewRoutes(app: FastifyInstance): void {
   const cache = new Map<string, PreviewCacheEntry>();
   const inFlight = new Map<string, Promise<PreviewCacheEntry>>();
+  const tickets = new Map<string, PreviewTicket>();
+  const streamKey = crypto.randomBytes(24).toString('hex');
+
+  const pruneTickets = () => {
+    const now = Date.now();
+    for (const [k, t] of tickets.entries()) {
+      if (t.expiresAt <= now) tickets.delete(k);
+    }
+  };
+
+  const buildStreamToken = (cacheId: string, allowDownload: boolean): string => {
+    const dl = allowDownload ? '1' : '0';
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const key = readPreviewConfig().signSecret || streamKey;
+    const sig = signHmacHex(key, `stream|${cacheId}|${dl}|${exp}`).slice(0, 32);
+    return `${dl}.${exp}.${sig}`;
+  };
+
+  const verifyStreamDownloadAllowed = (cacheId: string, st?: string): boolean => {
+    if (!st) return false;
+    const parts = st.split('.');
+    if (parts.length !== 3) return false;
+    const [dl, expStr, sig] = parts;
+    const exp = Number(expStr);
+    if (!Number.isFinite(exp) || Date.now() / 1000 > exp) return false;
+    const key = readPreviewConfig().signSecret || streamKey;
+    const expected = signHmacHex(key, `stream|${cacheId}|${dl}|${expStr}`).slice(0, 32);
+    if (!safeEqualHex(sig, expected)) return false;
+    return dl === '1';
+  };
 
   const totalCacheBytes = () => {
     let sum = 0;
@@ -249,6 +317,9 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
     refresh?: boolean;
     sign?: string;
     exp?: string;
+    watermarkRaw?: string;
+    downloadRaw?: string;
+    skipSignatureCheck?: boolean;
   }): Promise<{ entry: PreviewCacheEntry; cached: boolean; elapsedMs: number }> {
     const started = Date.now();
     const cfg = readPreviewConfig();
@@ -280,7 +351,16 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
       });
     }
 
-    verifyOptionalSignature(cfg.signSecret, trimmedUrl, params.sign, params.exp);
+    if (!params.skipSignatureCheck) {
+      verifyOptionalSignature(cfg.signSecret, {
+        targetUrl: trimmedUrl,
+        sign: params.sign,
+        exp: params.exp,
+        watermark: params.watermarkRaw ?? '',
+        download: params.downloadRaw ?? '1',
+        name: params.fileNameHint ?? '',
+      });
+    }
 
     const cacheId = crypto
       .createHash('sha256')
@@ -517,7 +597,25 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
     entry: PreviewCacheEntry,
     cached: boolean,
     elapsedMs: number,
+    policy?: {
+      watermark?: string;
+      watermarkLocked?: boolean;
+      trustedWatermark?: boolean;
+      allowDownload?: boolean;
+      allowPrint?: boolean;
+      showToolbar?: boolean;
+      theme?: 'light' | 'dark';
+    },
   ) {
+    const cfg = readPreviewConfig();
+    const allowDownload = policy?.allowDownload ?? true;
+    const allowPrint = policy?.allowPrint ?? allowDownload;
+    const watermarkLocked = Boolean(policy?.watermarkLocked || (cfg.lockWatermark && cfg.defaultWatermark));
+    const effectiveWatermark =
+      cfg.lockWatermark && cfg.defaultWatermark && !policy?.trustedWatermark
+        ? cfg.defaultWatermark
+        : (policy?.watermark?.trim() || cfg.defaultWatermark || '');
+    const st = buildStreamToken(entry.cacheId, allowDownload);
     return {
       ok: true,
       cacheId: entry.cacheId,
@@ -529,7 +627,13 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
       summary: entry.summary,
       cached,
       elapsedMs,
-      fileStreamUrl: `/api/preview/file/${entry.cacheId}`,
+      fileStreamUrl: `/api/preview/file/${entry.cacheId}?st=${encodeURIComponent(st)}`,
+      watermark: effectiveWatermark,
+      watermarkLocked,
+      allowDownload,
+      allowPrint,
+      ...(policy?.showToolbar !== undefined ? { showToolbar: policy.showToolbar } : {}),
+      ...(policy?.theme ? { theme: policy.theme } : {}),
       ...(entry.yjsUpdateV2Base64 ? { yjsUpdateV2Base64: entry.yjsUpdateV2Base64 } : {}),
     };
   }
@@ -560,27 +664,138 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
     };
   });
 
+  // Issue an opaque short-lived preview ticket (hides source URL & locks watermark/download/print)
+  app.post<{
+    Body: {
+      url?: string;
+      name?: string;
+      watermark?: string;
+      download?: boolean;
+      print?: boolean;
+      toolbar?: boolean;
+      theme?: 'light' | 'dark';
+      ttlSec?: number;
+      headers?: Record<string, string>;
+    };
+  }>('/api/preview/ticket', async (req) => {
+    const cfg = readPreviewConfig();
+    if (cfg.signSecret) {
+      const authHeader = String(req.headers.authorization ?? '');
+      const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+      const provided = String(req.headers['x-preview-secret'] ?? bearer).trim();
+      if (!provided || !safeEqualHex(provided, cfg.signSecret)) {
+        throw Object.assign(new Error('缺少或无效的预览服务密钥（x-preview-secret / Authorization）'), {
+          statusCode: 403,
+        });
+      }
+    }
+    const targetUrl = String(req.body?.url ?? '').trim();
+    if (!targetUrl) {
+      throw Object.assign(new Error('请提供要预览的文件 url'), { statusCode: 400 });
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(targetUrl);
+    } catch {
+      throw Object.assign(new Error('url 格式无效'), { statusCode: 400 });
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw Object.assign(new Error('仅支持 http:// 或 https:// 文件地址'), { statusCode: 400 });
+    }
+    if (!isAllowedHost(parsed.hostname, cfg.allowedHosts)) {
+      throw Object.assign(new Error(`目标域名「${parsed.hostname}」不在预览白名单内`), { statusCode: 403 });
+    }
+    pruneTickets();
+    const ttlSec = Math.min(86_400, Math.max(30, Number(req.body?.ttlSec ?? 300) || 300));
+    const id = crypto.randomBytes(18).toString('base64url');
+    const expiresAt = Date.now() + ttlSec * 1000;
+    const allowDownload = req.body?.download !== false;
+    const allowPrint = req.body?.print !== undefined ? Boolean(req.body.print) : allowDownload;
+    tickets.set(id, {
+      id,
+      url: targetUrl,
+      name: req.body?.name?.trim() || undefined,
+      watermark: (req.body?.watermark ?? '').trim(),
+      allowDownload,
+      allowPrint,
+      showToolbar: req.body?.toolbar !== undefined ? Boolean(req.body.toolbar) : undefined,
+      theme: req.body?.theme === 'dark' || req.body?.theme === 'light' ? req.body.theme : undefined,
+      headers: req.body?.headers,
+      expiresAt,
+    });
+    return {
+      ok: true,
+      ticket: id,
+      previewPath: `/preview?ticket=${id}`,
+      expiresAt,
+      ttlSec,
+    };
+  });
+
   app.get<{
     Querystring: {
+      ticket?: string;
       url?: string;
       urlB64?: string;
       name?: string;
+      watermark?: string;
+      download?: string;
+      print?: string;
       refresh?: string;
       sign?: string;
       exp?: string;
     };
   }>('/api/preview/resolve', async (req) => {
+    const ticketId = (req.query.ticket ?? '').trim();
+    if (ticketId) {
+      pruneTickets();
+      const ticket = tickets.get(ticketId);
+      if (!ticket || ticket.expiresAt <= Date.now()) {
+        throw Object.assign(new Error('预览票据无效或已过期，请从业务系统重新打开'), { statusCode: 403 });
+      }
+      const { entry, cached, elapsedMs } = await resolveAndCachePreview({
+        rawUrl: ticket.url,
+        fileNameHint: ticket.name,
+        customHeaders: ticket.headers,
+        refresh: req.query.refresh === '1' || req.query.refresh === 'true',
+        skipSignatureCheck: true,
+      });
+      return formatPreviewResponse(entry, cached, elapsedMs, {
+        watermark: ticket.watermark,
+        watermarkLocked: true,
+        trustedWatermark: Boolean(readPreviewConfig().signSecret),
+        allowDownload: ticket.allowDownload,
+        allowPrint: ticket.allowPrint,
+        showToolbar: ticket.showToolbar,
+        theme: ticket.theme,
+      });
+    }
+
     const rawUrl = req.query.urlB64
       ? decodeBase64Url(req.query.urlB64)
       : (req.query.url ?? '');
+    const downloadRaw = req.query.download ?? '1';
+    const allowDownload = downloadRaw !== '0' && downloadRaw !== 'false';
+    const allowPrint =
+      req.query.print !== undefined
+        ? req.query.print !== '0' && req.query.print !== 'false'
+        : allowDownload;
     const { entry, cached, elapsedMs } = await resolveAndCachePreview({
       rawUrl,
       fileNameHint: req.query.name,
       refresh: req.query.refresh === '1' || req.query.refresh === 'true',
       sign: req.query.sign,
       exp: req.query.exp,
+      watermarkRaw: req.query.watermark ?? '',
+      downloadRaw,
     });
-    return formatPreviewResponse(entry, cached, elapsedMs);
+    const cfg = readPreviewConfig();
+    return formatPreviewResponse(entry, cached, elapsedMs, {
+      watermark: req.query.watermark ?? '',
+      watermarkLocked: Boolean(cfg.signSecret),
+      allowDownload,
+      allowPrint,
+    });
   });
 
   app.post<{
@@ -597,6 +812,9 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
     const rawUrl = req.body?.urlB64
       ? decodeBase64Url(req.body.urlB64)
       : (req.body?.url ?? '');
+    const bodyAny = req.body as Record<string, unknown> | undefined;
+    const wm = typeof bodyAny?.watermark === 'string' ? bodyAny.watermark : '';
+    const dlRaw = bodyAny?.download === false || bodyAny?.download === '0' ? '0' : '1';
     const { entry, cached, elapsedMs } = await resolveAndCachePreview({
       rawUrl,
       fileNameHint: req.body?.name,
@@ -604,15 +822,32 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
       refresh: Boolean(req.body?.refresh),
       sign: req.body?.sign,
       exp: req.body?.exp,
+      watermarkRaw: wm,
+      downloadRaw: dlRaw,
     });
-    return formatPreviewResponse(entry, cached, elapsedMs);
+    return formatPreviewResponse(entry, cached, elapsedMs, {
+      watermark: wm,
+      watermarkLocked: Boolean(readPreviewConfig().signSecret),
+      allowDownload: dlRaw === '1',
+    });
   });
 
   // Stream cached original file (supports HTTP 206 Range for PDF.js + optional download=1)
   app.get<{
     Params: { cacheId: string };
-    Querystring: { download?: string };
+    Querystring: { download?: string; st?: string };
   }>('/api/preview/file/:cacheId', async (req, reply) => {
+    const cfg = readPreviewConfig();
+    const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+    if (wantsDownload) {
+      if (req.query.st !== undefined) {
+        if (!verifyStreamDownloadAllowed(req.params.cacheId, req.query.st)) {
+          throw Object.assign(new Error('当前预览链接禁止下载原文件'), { statusCode: 403 });
+        }
+      } else if (cfg.signSecret) {
+        throw Object.assign(new Error('缺少有效的下载凭证'), { statusCode: 403 });
+      }
+    }
     const entry = cache.get(req.params.cacheId);
     if (!entry || entry.expiresAt <= Date.now()) {
       throw Object.assign(new Error('预览缓存已过期，请刷新页面重新加载'), { statusCode: 404 });
