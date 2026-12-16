@@ -125,6 +125,9 @@ export interface SheetCellData {
   si?: string;
   s?: string;
   t?: number;
+  /** Univer IDocumentData for rich-text runs and inline hyperlinks */
+  p?: Record<string, unknown>;
+  custom?: Record<string, unknown>;
 }
 
 export type SlideElementType =
@@ -176,6 +179,8 @@ export interface SlideParagraph {
   runs: SlideTextRun[];
   align?: 'left' | 'center' | 'right' | 'justify';
   bullet?: string;
+  bulletColor?: string;
+  emptyFontSize?: number;
   level?: number;
   spaceBefore?: number;
   spaceAfter?: number;
@@ -243,6 +248,10 @@ export interface SlideChartData {
   valMin?: number;
   valMax?: number;
   showLegend?: boolean;
+  legendPos?: 'b' | 't' | 'l' | 'r' | 'tr';
+  firstSliceAng?: number;
+  titleColor?: string;
+  titleFontSize?: number;
   showCatGridlines?: boolean;
   showValGridlines?: boolean;
   bgColor?: string;
