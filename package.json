@@ -1,6 +1,6 @@
 {
   "name": "online-office-monorepo",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "description": "Pure permissive-licensed collaborative office suite (TipTap, Yjs, Univer, PDF.js)",
   "license": "MIT",
@@ -16,6 +16,7 @@
     "dev:web": "npm run dev --workspace=@online-office/web",
     "build": "npm run build --workspace=@online-office/shared-schema && npm run build --workspace=@online-office/collab && npm run build --workspace=@online-office/api && npm run build --workspace=@online-office/web",
     "test": "npm run test --workspace=@online-office/shared-schema",
+    "test:office:fidelity": "npm run build && node benchmarks/office-fidelity-probe.mjs --download",
     "infra:up": "docker compose -f infra/docker-compose.yml up -d",
     "infra:down": "docker compose -f infra/docker-compose.yml down",
     "infra:local:up": "powershell -ExecutionPolicy Bypass -File infra/scripts/start-local-infra.ps1",
