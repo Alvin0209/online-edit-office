@@ -1,6 +1,6 @@
 {
   "name": "online-office-monorepo",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "private": true,
   "description": "Pure permissive-licensed collaborative office suite (TipTap, Yjs, Univer, PDF.js)",
   "license": "MIT",
@@ -14,18 +14,21 @@
     "dev:api": "npm run dev --workspace=@online-office/api",
     "dev:collab": "npm run dev --workspace=@online-office/collab",
     "dev:web": "npm run dev --workspace=@online-office/web",
-    "build": "npm run build --workspace=@online-office/shared-schema && npm run build --workspace=@online-office/collab && npm run build --workspace=@online-office/api && npm run build --workspace=@online-office/web",
-    "test": "npm run test --workspace=@online-office/shared-schema",
+    "build": "npm run build --workspace=@online-office/shared-schema && npm run build --workspace=@online-office/collab && npm run build --workspace=@online-office/api && npm run build --workspace=@online-office/mcp && npm run build --workspace=@online-office/web",
+    "build:mcp": "npm run build --workspace=@online-office/mcp",
+    "test": "npm run test --workspace=@online-office/shared-schema && npm run test --workspace=@online-office/api",
+    "check:licenses": "node scripts/check-licenses.mjs",
     "test:office:fidelity": "npm run build && node benchmarks/office-fidelity-probe.mjs --download",
     "infra:up": "docker compose -f infra/docker-compose.yml up -d",
     "infra:down": "docker compose -f infra/docker-compose.yml down",
     "infra:local:up": "powershell -ExecutionPolicy Bypass -File infra/scripts/start-local-infra.ps1",
     "infra:local:down": "powershell -ExecutionPolicy Bypass -File infra/scripts/stop-local-infra.ps1",
     "db:migrate": "node infra/scripts/migrate.mjs",
-    "dev:preview": "npm run dev:preview --workspace=@online-office/api"
+    "dev:preview": "npm run dev:preview --workspace=@online-office/api",
+    "start:preview": "npm run start:preview --workspace=@online-office/api"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.15.0"
   },
   "devDependencies": {
     "concurrently": "^9.2.5"

@@ -9,7 +9,7 @@
 [简体中文](./README.md) · [English](./README.en.md)
 
 [![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-16A34A.svg?style=flat-square&logo=githubpages&logoColor=white)](https://alvin0209.github.io/online-edit-office/)
-[![Release](https://img.shields.io/badge/Release-v0.3.3-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.4.0-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-纯宽松开源协议矩阵与致谢)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -141,7 +141,8 @@
 
 - **🏢 企业级组织架构树**：支持无限级 `部门 → 小组 → 目录` 管理、子树递归筛选、新建/上传时自动归属当前目录，以及单篇/批量文档一键归档移动。
 - **⌨️ 桌面级效率与质感**：全局 **`Ctrl+K` Spotlight 命令指挥台**、组织节点与文档卡片 **右键上下文菜单**、**URL 深度分享链接（`?doc=<id>`）**、可拖拽调宽/一键折叠侧栏（`Ctrl+\`）、非阻塞玻璃态浮层 Toast、**亮色/深色双主题**，以及支持 **引用定位 + 嵌套回复 + `@成员` 提醒** 的协同评论面板。
-- **🔒 统一 `Y.Doc` 契约、RBAC 防越权与 Epoch 安全回滚**：所有引擎共用单根 `Y.Doc` 与单人隔离 `Y.UndoManager`；Hocuspocus 在 `beforeHandleMessage` 实施二进制字段级 RBAC 拦截；L1 微批 WAL + L2 Zstd 压缩快照 + `doc_epoch` 纪元号防污染回滚；按 `user.id` 隔离的 `y-indexeddb` 离线续写与实时保存态感知。
+- **🤖 离线智能变换、可选私有化 AI 与纯 MIT MCP Server（`v0.4.0` 新增）**：内置零大模型、断网可用的 **Tier-0 确定性智能变换**（Word 目录生成/空行清理、Excel 空格清洗/SUM 自动汇总行、PPT 元素对齐）与默认关闭、支持本地 Ollama/内网隔离（`AI_LOCAL_ONLY=true`）的 **Tier-1 建议工作流**（`预览 Diff → 纪元/角色校验 → 确认 → 单步可撤销 CRDT 写入`）；同步提供零第三方依赖的纯 MIT stdio MCP 服务（`apps/mcp`）供 AI Agent 安全只读检索与创建命名快照。
+- **🔒 诚实持久化保存态、全帧 RBAC 与 Epoch 安全回滚**：移除盲目超时假绿灯，严格按客户端 `persistedClocks` 等待 PostgreSQL WAL 落盘确认（`WAL_SAVED` / `WAL_SAVE_FAILED`）；Hocuspocus 在线帧拦截关闭 `SyncReply`/`BroadcastStateless`/pending-struct/DeleteSet 越权绕过，支持长会话自动续签 JWT（`/collab-token`）、撤销成员权限（`DELETE /acl/:userId`）与多节点 Valkey 即时踢出；导入 OOXML 含修订痕迹/VBA 宏/透视表时主动展示兼容性提示并提供「下载导入原件」。
 
 ---
 
@@ -358,10 +359,12 @@ npm run dev
 ### 常用命令
 
 ```bash
-npm run build                               # 全工作区 TypeScript 编译与前端生产构建
+npm run build                               # 全工作区 TypeScript 编译与前端生产构建（含 MCP）
+npm run check:licenses                      # 全量依赖树纯宽松开源协议自动合规检查
 npm run dev:preview                         # 零数据库启动独立 URL 预览微服务（端口 4050）
-npm test                                    # 运行 shared-schema Vitest 单元测试
-node benchmarks/collab-load-test.mjs        # 全链路 E2E 协同与 Epoch 回滚验证
+npm test                                    # 运行 shared-schema 与 api 全套 Vitest 单元测试
+npm run test:office:fidelity                # SHA-256 校验真实 OOXML 样本并执行数值回归断言
+node benchmarks/collab-load-test.mjs        # 全链路 E2E 协同、RBAC 防越权与 Epoch 回滚验证
 node benchmarks/multi-user-complex-stress.mjs  # 四引擎 25 人并发复杂数据压测
 npm run infra:down                          # 停止 Docker 基础设施
 ```
@@ -373,17 +376,20 @@ npm run infra:down                          # 停止 Docker 基础设施
 ```text
 online-edit-office/
 ├── apps/
-│   ├── api/                 # Fastify 5 API：文档 CRUD、RBAC、OOXML/PDF 导入、快照回滚与独立 URL 预览模块
-│   ├── collab/              # Hocuspocus 协同节点：字段级鉴权、L1 微批 WAL、L2 Zstd 压实、Valkey 广播
+│   ├── api/                 # Fastify 5 API：文档 CRUD、RBAC、OOXML/PDF 导入、快照回滚、独立 URL 预览与可选 AI 建议
+│   ├── collab/              # Hocuspocus 协同节点：全帧 RBAC 防越权、非破坏性 L1 WAL、L2 Zstd 压实、Valkey 广播
+│   ├── mcp/                 # 零依赖纯 MIT stdio MCP Server（支持安全检索、读取 Markdown 与打点快照）
 │   └── web/                 # React 19 + Vite 6 协同工作台 + 独立 /preview 预览页（端口 4120）与公式 Worker
 ├── packages/
 │   └── shared-schema/       # 统一 Y.Doc 契约、Univer/Slide/PDF 桥接、10 套 Excel 模板与权限校验内核
 ├── infra/
 │   ├── docker-compose.yml   # PostgreSQL 16 + Valkey 8 + SeaweedFS S3（支持 DATA_DIR 自定义路径）
-│   ├── migrations/          # SQL 数据库初始化与增量迁移脚本
+│   ├── migrations/          # SQL 数据库初始化与增量迁移脚本（001-004）
 │   └── scripts/             # 数据库迁移与本地基础设施脚本
-├── benchmarks/              # 四引擎多人并发压测、重负载灌数与协同收敛测试脚本
-└── docs/screenshots/        # README 展示截图资源
+├── scripts/
+│   └── check-licenses.mjs   # 依赖树 100% 纯宽松协议 CI 门禁脚本
+├── benchmarks/              # 四引擎多人并发压测、OOXML 还原度回归探针与协同收敛测试脚本
+└── docs/                    # 架构审计台账（PROJECT_AUDIT.md）、Apifox OpenAPI 规范与截图资源
 ```
 
 ---

@@ -314,8 +314,9 @@ async function benchmarkEngine({
       converged,
     };
   } finally {
-    // Clean up temporary benchmark doc cleanly
-    await apiJson(`/api/docs/${docId}?permanent=true`, USERS.ALICE, { method: 'DELETE' }).catch(() => {});
+    // Clean up temporary benchmark doc cleanly (soft delete then permanent delete)
+    await apiJson(`/api/docs/${docId}`, USERS.ALICE, { method: 'DELETE' }).catch(() => {});
+    await apiJson(`/api/docs/${docId}/permanent`, USERS.ALICE, { method: 'DELETE' }).catch(() => {});
   }
 }
 
@@ -562,6 +563,11 @@ async function runFullSuite() {
 
   console.log('\n================ 4-ENGINE STRESS BENCHMARK SUMMARY ================');
   console.log(JSON.stringify(results, null, 2));
+  const failed = results.filter((r) => !r.converged);
+  if (failed.length > 0) {
+    console.error(`[stress-benchmark] Convergence failed for: ${failed.map((f) => f.docType).join(', ')}`);
+    process.exit(1);
+  }
 }
 
 const args = process.argv.slice(2);

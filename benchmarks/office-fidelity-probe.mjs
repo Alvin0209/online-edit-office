@@ -91,4 +91,51 @@ for (const entry of manifest) {
   }
 }
 
-console.log(JSON.stringify({ fixtureDir, results }, null, 2));
+const EXPECTATIONS = {
+  'complex-word-bullets': { minBlocks: 14, minTextLength: 15000 },
+  'word-header-and-page-break': { minBlocks: 8, minTextLength: 2500, requirePageBreak: true },
+  'word-body-image': { minBlocks: 5, minImages: 1, minTextLength: 5000 },
+  'excel-styles-and-tables': { minSheets: 3, minCells: 120, minStyles: 15, requireResource: 'SHEET_TABLE_PLUGIN' },
+  'excel-conditional-formatting': { minSheets: 3, minCells: 15, requireResource: 'SHEET_CONDITIONAL_FORMATTING_PLUGIN' },
+  'excel-performance-workbook': { minSheets: 1, minCells: 37000, minStyles: 5 },
+  'excel-pivot-workbook': { minSheets: 4, minCells: 13, minStyles: 1 },
+};
+
+const failures = [];
+for (const r of results) {
+  const exp = EXPECTATIONS[r.name];
+  if (!exp) continue;
+  if (r.format === 'docx') {
+    if (exp.minBlocks !== undefined && r.blockCount < exp.minBlocks) {
+      failures.push(`${r.name}: blockCount ${r.blockCount} < ${exp.minBlocks}`);
+    }
+    if (exp.minTextLength !== undefined && r.textLength < exp.minTextLength) {
+      failures.push(`${r.name}: textLength ${r.textLength} < ${exp.minTextLength}`);
+    }
+    if (exp.minImages !== undefined && r.imageCount < exp.minImages) {
+      failures.push(`${r.name}: imageCount ${r.imageCount} < ${exp.minImages}`);
+    }
+    if (exp.requirePageBreak && !r.hasPageBreak) {
+      failures.push(`${r.name}: expected pageBreak marker to be preserved`);
+    }
+  } else {
+    if (exp.minSheets !== undefined && r.sheetCount < exp.minSheets) {
+      failures.push(`${r.name}: sheetCount ${r.sheetCount} < ${exp.minSheets}`);
+    }
+    if (exp.minCells !== undefined && r.cellCount < exp.minCells) {
+      failures.push(`${r.name}: cellCount ${r.cellCount} < ${exp.minCells}`);
+    }
+    if (exp.minStyles !== undefined && r.styleCount < exp.minStyles) {
+      failures.push(`${r.name}: styleCount ${r.styleCount} < ${exp.minStyles}`);
+    }
+    if (exp.requireResource && !(r.resourceNames ?? []).includes(exp.requireResource)) {
+      failures.push(`${r.name}: missing required resource ${exp.requireResource}`);
+    }
+  }
+}
+
+console.log(JSON.stringify({ fixtureDir, passed: failures.length === 0, failures, results }, null, 2));
+if (failures.length > 0) {
+  console.error('\n[office-fidelity-probe] REGRESSION DETECTED:\n - ' + failures.join('\n - '));
+  process.exit(1);
+}

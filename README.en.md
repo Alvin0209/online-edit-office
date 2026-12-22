@@ -9,7 +9,7 @@
 [简体中文](./README.md) · [English](./README.en.md)
 
 [![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-16A34A.svg?style=flat-square&logo=githubpages&logoColor=white)](https://alvin0209.github.io/online-edit-office/)
-[![Release](https://img.shields.io/badge/Release-v0.3.3-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.4.0-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-permissive-license-matrix--acknowledgments)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -139,7 +139,8 @@ Zero-database stateless file preview module built for intranet OA / ERP / Portal
 
 - **🏢 Multi-Level Organization Tree**: Unlimited `Department → Team → Folder` hierarchy, recursive subtree filtering, folder-scoped creation/upload, and single/batch document filing.
 - **⌨️ Desktop-Grade Productivity**: Global **`Ctrl+K` Spotlight Command Palette**, desktop **Right-Click Context Menus**, **URL Deep Linking & Share Link (`?doc=<id>`)**, collapsible (`Ctrl+\`) & drag-resizable sidebar, floating glassmorphism toasts, **Light / Dark theme**, and **anchored threaded comments** with `@member` mentions and live open-count badges.
-- **🔒 Unified `Y.Doc` Contract, RBAC Guard & Epoch-Safe Rollback**: Shared `Y.Doc` namespaces with per-user `Y.UndoManager`; server-side Yjs binary namespace RBAC inside Hocuspocus `beforeHandleMessage`; L1 micro-batched WAL + L2 Zstd compaction + `doc_epoch` safe rollback; user-scoped `y-indexeddb` offline persistence and live save indicators.
+- **🤖 Offline Smart Transforms, Opt-In Private AI & Pure-MIT MCP Server (`v0.4.0`)**: Always-on zero-LLM **Tier-0 deterministic transforms** (Word TOC & blank-line cleanup, Excel whitespace trim & SUM summary row, PPT element align) plus an opt-in **Tier-1 BYOK / Local Ollama** proposal drawer (`AI_ENABLED=false` default, `AI_LOCAL_ONLY=true` egress guard) strictly enforcing `Preview Diff → Stale/Role Check → Confirm → Undoable CRDT Write`, paired with a zero-dependency pure-MIT stdio MCP Server (`apps/mcp`).
+- **🔒 Honest WAL Durability, Full-Frame RBAC & Epoch-Safe Rollback**: Eliminates blind save timers by tracking per-client `persistedClocks` until PostgreSQL commits (`WAL_SAVED` / `WAL_SAVE_FAILED`); closes wire-protocol (`SyncReply`/`BroadcastStateless`) & CRDT pending-struct/DeleteSet bypasses; supports dynamic JWT refresh (`/collab-token`), live ACL revocation (`DELETE /acl/:userId`) across Valkey nodes, and honest OOXML import compatibility warnings with one-click `"Download Original File"`.
 
 ---
 
@@ -351,8 +352,10 @@ Open **[http://localhost:4120](http://localhost:4120)** in your browser.
 ### Common Commands
 
 ```bash
-npm run build                                  # Type-check & build all workspaces
-npm test                                       # Run shared-schema Vitest suite
+npm run build                                  # Type-check & build all workspaces (including MCP)
+npm run check:licenses                         # Verify 100% pure permissive licenses across all dependencies
+npm test                                       # Run shared-schema & api Vitest suites
+npm run test:office:fidelity                   # Run SHA-256 pinned OOXML fidelity assertions
 node benchmarks/collab-load-test.mjs           # E2E sync, RBAC & epoch rollback verification
 node benchmarks/multi-user-complex-stress.mjs  # 4-engine 25-user complex stress benchmark
 npm run infra:down                             # Stop Docker infrastructure
@@ -365,17 +368,20 @@ npm run infra:down                             # Stop Docker infrastructure
 ```text
 online-edit-office/
 ├── apps/
-│   ├── api/                 # Fastify 5 API: CRUD, ACL, OOXML/PDF importers, snapshots & epoch rollback
-│   ├── collab/              # Hocuspocus sync node: RBAC guard, L1 WAL batching, L2 Zstd compaction, Valkey pub/sub
+│   ├── api/                 # Fastify 5 API: CRUD, ACL, OOXML/PDF importers, snapshots, URL preview & opt-in AI proposals
+│   ├── collab/              # Hocuspocus sync node: full-frame RBAC, non-destructive WAL, L2 Zstd compaction, Valkey pub/sub
+│   ├── mcp/                 # Zero-dependency pure-MIT stdio MCP Server
 │   └── web/                 # React 19 + Vite 6 workspace (port 4120) & formula Web Worker
 ├── packages/
 │   └── shared-schema/       # Shared Y.Doc contract, Univer/Slide/PDF bridges, 10 Excel templates & auth validator
 ├── infra/
 │   ├── docker-compose.yml   # PostgreSQL 16 + Valkey 8 + SeaweedFS S3 (supports custom DATA_DIR)
-│   ├── migrations/          # Numbered SQL schema migrations
+│   ├── migrations/          # Numbered SQL schema migrations (001-004)
 │   └── scripts/             # Migration & local infrastructure helper scripts
-├── benchmarks/              # Multi-engine load, convergence & complex-data stress scripts
-└── docs/screenshots/        # Visual showcase assets for README
+├── scripts/
+│   └── check-licenses.mjs   # Automated pure-permissive dependency license gate
+├── benchmarks/              # Multi-engine load, fidelity probe & complex-data stress scripts
+└── docs/                    # Audit ledger (PROJECT_AUDIT.md), Apifox OpenAPI spec & screenshots
 ```
 
 ---

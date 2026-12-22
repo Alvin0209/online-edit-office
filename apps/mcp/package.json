@@ -1,0 +1,23 @@
+{
+  "name": "@online-office/mcp",
+  "version": "0.4.0",
+  "private": true,
+  "description": "Pure-MIT Model Context Protocol (MCP) stdio server for Online Office",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "online-office-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@online-office/shared-schema": "*",
+    "yjs": "^13.6.27"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.3"
+  }
+}

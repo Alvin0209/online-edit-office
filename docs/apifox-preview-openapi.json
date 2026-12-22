@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Online Edit Office · 独立 URL 文件在线预览接口",
-    "version": "0.3.2",
+    "version": "0.4.0",
     "description": "无状态、零数据库依赖的独立 URL 文件在线预览模块接口定义（OpenAPI 3.0.3，可直接导入 Apifox）。\n\n### 接入速查（30 秒看懂）\n- **普通内网免签模式（默认，`PREVIEW_SIGN_SECRET` 留空）**：前端直接用 `<iframe>` 打开 `GET /preview?url=<encodeURIComponent(文件地址)>` 即可，**无需**手调任何 `/api/preview/*` 内部接口。\n- **防篡改水印 / 禁下载安全模式（推荐生产 / `GpmMoM` 使用）**：\n  1. 服务端配置 `PREVIEW_SIGN_SECRET`（及可选 `PREVIEW_DEFAULT_WATERMARK`、`PREVIEW_LOCK_WATERMARK=1`）。\n  2. **方式 A（最推荐 · 票据模式）**：业务系统后端调用 `POST /api/preview/ticket`（携带 `x-preview-secret` 或 `Authorization: Bearer`），拿到短效随机 `ticket`，前端只打开 `/preview?ticket=<ticket>` —— 浏览器地址栏完全不暴露真实文件 URL、鉴权请求头与水印文案，用户无法篡改任何参数。\n  3. **方式 B（全参数 HMAC 签名）**：业务系统后端对 `${url}|${exp}|${watermark}|${download}|${name}` 计算 HMAC-SHA256 Hex，拼到 `/preview?url=...&exp=...&watermark=...&download=...&sign=...`。\n\n### 支持格式\n- **Word / 文档**：`.docx`、`.md`、`.txt`、`.html` 及常见纯文本/日志\n- **Excel / 表格**：`.xlsx`、`.xlsm`、`.csv`、`.tsv`（含主题色/Tint、全部 60 套内置表格样式与 dxf、隐藏行列/网格线、内嵌图片与浮动图形、超链接、条件格式、批注、自动筛选及 `Table1[@Col]` 结构化引用公式）\n- **PPT / 演示**：`.pptx`（含 9 级母版/版式占位符继承、`tableStyles.xml`、`grpFill`、负值 `srcRect` 图片裁剪与底部/顶部饼图图例）\n- **PDF / 版式**：`.pdf`（支持 HTTP `206 Partial Content` Range 分片加载）\n- **图片**：`.png`、`.jpg`、`.jpeg`、`.webp`、`.gif`、`.bmp`、`.svg`\n\n> ⚠️ **注意**：`GET /preview` 返回的是前端 HTML 页面（请复制到浏览器或 `<iframe src=\"...\">` 打开），Apifox 的「Preview」小窗不支持完整 SPA/Canvas 渲染。"
   },
   "servers": [
