@@ -6,10 +6,17 @@ import {
   type PdfAnnotationData,
   PdfYjsModel,
   YDOC_ROOTS,
-  normalizedRectToPdfPoints,
+  canonicalPointToRotated,
+  canonicalRectToRotated,
+  normalizePdfRotation,
+  normalizedPointToPdfPointWithBox,
+  normalizedRectToPdfPointsWithBox,
+  rotatedPointToCanonical,
+  rotatedRectToCanonical,
 } from '@online-office/shared-schema';
 import * as Y from 'yjs';
 import {
+  AlertTriangle,
   BookOpen,
   ChevronDown,
   ChevronLeft,
@@ -19,6 +26,7 @@ import {
   Eraser,
   FileStack,
   Highlighter,
+  Lock,
   Maximize2,
   MousePointer,
   PanelLeft,
@@ -35,6 +43,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { IS_DEMO_MODE, loadDemoAssetBytes } from '../demo/localDemoBackend';
+import { fileToBase64 } from '../fileUploadUtils';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -52,6 +61,7 @@ interface PdfAnnotatorPaneProps {
   userName: string;
   userColor: string;
   onPdfReplaced: () => void;
+  onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
 type ToolMode = 'select' | 'highlight' | 'ink' | 'note' | 'erase';
@@ -213,10 +223,11 @@ const PdfThumbItem = memo(function PdfThumbItem({
       .getPage(pageNumber)
       .then((page) => {
         if (cancelled || !canvasRef.current) return;
-        const baseVp = page.getViewport({ scale: 1, rotation });
+        const effectiveRot = normalizePdfRotation((page.rotate || 0) + rotation);
+        const baseVp = page.getViewport({ scale: 1, rotation: effectiveRot });
         const targetW = 128;
         const sc = targetW / baseVp.width;
-        const vp = page.getViewport({ scale: sc, rotation });
+        const vp = page.getViewport({ scale: sc, rotation: effectiveRot });
         const canvas = canvasRef.current;
         canvas.width = Math.max(1, Math.floor(vp.width));
         canvas.height = Math.max(1, Math.floor(vp.height));
@@ -355,8 +366,9 @@ const PdfPageView = memo(function PdfPageView({
       .then(async (page) => {
         if (cancelled) return;
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const cssViewport = page.getViewport({ scale, rotation });
-        const hiDpiViewport = page.getViewport({ scale: scale * dpr, rotation });
+        const effectiveRot = normalizePdfRotation((page.rotate || 0) + rotation);
+        const cssViewport = page.getViewport({ scale, rotation: effectiveRot });
+        const hiDpiViewport = page.getViewport({ scale: scale * dpr, rotation: effectiveRot });
         const w = Math.floor(cssViewport.width);
         const h = Math.floor(cssViewport.height);
         setDims((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
@@ -447,12 +459,17 @@ const PdfPageView = memo(function PdfPageView({
       setTextSelMenu(null);
       return;
     }
-    const normRects = rawRects.map((r) => ({
-      x: Math.max(0, Math.min(1, Number(((r.left - frameRect.left) / frameRect.width).toFixed(5)))),
-      y: Math.max(0, Math.min(1, Number(((r.top - frameRect.top) / frameRect.height).toFixed(5)))),
-      w: Math.max(0.005, Math.min(1, Number((r.width / frameRect.width).toFixed(5)))),
-      h: Math.max(0.005, Math.min(1, Number((r.height / frameRect.height).toFixed(5)))),
-    }));
+    const normRects = rawRects.map((r) =>
+      rotatedRectToCanonical(
+        {
+          x: Math.max(0, Math.min(1, Number(((r.left - frameRect.left) / frameRect.width).toFixed(5)))),
+          y: Math.max(0, Math.min(1, Number(((r.top - frameRect.top) / frameRect.height).toFixed(5)))),
+          w: Math.max(0.005, Math.min(1, Number((r.width / frameRect.width).toFixed(5)))),
+          h: Math.max(0.005, Math.min(1, Number((r.height / frameRect.height).toFixed(5)))),
+        },
+        rotation,
+      ),
+    );
     const first = rawRects[0];
     setTextSelMenu({
       x: Math.max(120, Math.min(dims.width - 140, first.left - frameRect.left + first.width / 2)),
@@ -566,7 +583,7 @@ const PdfPageView = memo(function PdfPageView({
         id: `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         pageNumber,
         type: 'highlight',
-        rects: [st.rect],
+        rects: [rotatedRectToCanonical(st.rect, rotation)],
         style: { color: highlightColor, opacity: 0.4 },
         authorId: userId,
         createdAt: Date.now(),
@@ -578,7 +595,7 @@ const PdfPageView = memo(function PdfPageView({
         pageNumber,
         type: 'ink',
         rects: [],
-        inkPaths: [st.ink],
+        inkPaths: [st.ink.map((pt) => rotatedPointToCanonical(pt, rotation))],
         style: { color: userColor, opacity: 0.9, strokeWidth: 2.5 },
         authorId: userId,
         createdAt: Date.now(),
@@ -591,11 +608,15 @@ const PdfPageView = memo(function PdfPageView({
     if (!pendingNote) return;
     const text = pendingNote.text.trim();
     if (text) {
+      const canonicalRect = rotatedRectToCanonical(
+        { x: pendingNote.x, y: pendingNote.y, w: 0.24, h: 0.06 },
+        rotation,
+      );
       onUpsertAnnotation({
         id: `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         pageNumber,
         type: 'freetext',
-        rects: [{ x: pendingNote.x, y: pendingNote.y, w: 0.24, h: 0.06 }],
+        rects: [canonicalRect],
         style: { color: userColor, opacity: 0.95, fontSize: 13 },
         content: `${userName.split('（')[0]}：${text}`,
         authorId: userId,
@@ -689,6 +710,7 @@ const PdfPageView = memo(function PdfPageView({
             onPointerDown={handleOverlayPointerDown}
             onPointerMove={handleOverlayPointerMove}
             onPointerUp={handleOverlayPointerUp}
+            onPointerCancel={handleOverlayPointerUp}
           >
             {annotations.map((ann) => {
               const handleErase = (e: React.MouseEvent) => {
@@ -699,19 +721,22 @@ const PdfPageView = memo(function PdfPageView({
               };
 
               if (ann.type === 'highlight') {
-                return ann.rects.map((r, idx) => (
-                  <rect
-                    key={`${ann.id}-${idx}`}
-                    x={r.x}
-                    y={r.y}
-                    width={r.w}
-                    height={r.h}
-                    fill={ann.style.color}
-                    fillOpacity={ann.style.opacity}
-                    onClick={handleErase}
-                    style={{ cursor: tool === 'erase' ? 'pointer' : 'inherit' }}
-                  />
-                ));
+                return ann.rects.map((rawR, idx) => {
+                  const r = canonicalRectToRotated(rawR, rotation);
+                  return (
+                    <rect
+                      key={`${ann.id}-${idx}`}
+                      x={r.x}
+                      y={r.y}
+                      width={r.w}
+                      height={r.h}
+                      fill={ann.style.color}
+                      fillOpacity={ann.style.opacity}
+                      onClick={handleErase}
+                      style={{ cursor: tool === 'erase' ? 'pointer' : 'inherit' }}
+                    />
+                  );
+                });
               }
 
               if (ann.type === 'ink' && ann.inkPaths) {
@@ -724,7 +749,12 @@ const PdfPageView = memo(function PdfPageView({
                     strokeLinecap="round"
                     strokeLinejoin="round"
                     strokeOpacity={ann.style.opacity}
-                    points={pts.map(([x, y]) => `${x},${y}`).join(' ')}
+                    points={pts
+                      .map((pt) => {
+                        const [rx, ry] = canonicalPointToRotated(pt, rotation);
+                        return `${rx},${ry}`;
+                      })
+                      .join(' ')}
                     onClick={handleErase}
                   />
                 ));
@@ -753,23 +783,26 @@ const PdfPageView = memo(function PdfPageView({
 
           {annotations
             .filter((a) => a.type === 'freetext' && a.rects[0])
-            .map((ann) => (
-              <div
-                key={ann.id}
-                className="pdf-sticky-note"
-                style={{
-                  left: `${ann.rects[0].x * 100}%`,
-                  top: `${ann.rects[0].y * 100}%`,
-                  borderLeftColor: ann.style.color,
-                }}
-                onClick={() => {
-                  if (tool === 'erase' && canAnnotate) onDeleteAnnotation(ann.id);
-                }}
-                title={tool === 'erase' ? '点击删除此便利贴' : ann.content}
-              >
-                {ann.content}
-              </div>
-            ))}
+            .map((ann) => {
+              const dispRect = canonicalRectToRotated(ann.rects[0], rotation);
+              return (
+                <div
+                  key={ann.id}
+                  className="pdf-sticky-note"
+                  style={{
+                    left: `${dispRect.x * 100}%`,
+                    top: `${dispRect.y * 100}%`,
+                    borderLeftColor: ann.style.color,
+                  }}
+                  onClick={() => {
+                    if (tool === 'erase' && canAnnotate) onDeleteAnnotation(ann.id);
+                  }}
+                  title={tool === 'erase' ? '点击删除此便利贴' : ann.content}
+                >
+                  {ann.content}
+                </div>
+              );
+            })}
 
           {pendingNote && (
             <div
@@ -830,13 +863,19 @@ function PdfAnnotatorPaneImpl({
   userName,
   userColor,
   onPdfReplaced,
+  onNotify,
 }: PdfAnnotatorPaneProps) {
   const pdfModel = useMemo(() => new PdfYjsModel(ydoc), [ydoc]);
   const [pdfProxy, setPdfProxy] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'password' | 'error'>('loading');
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [passwordInput, setPasswordInput] = useState('');
+  const [pdfPassword, setPdfPassword] = useState<string | undefined>(undefined);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [numPages, setNumPages] = useState(1);
   const [pageNumber, setPageNumber] = useState(1);
   const [scale, setScale] = useState(1.0);
-  const [rotation, setRotation] = useState(0);
+  const [rotation, setRotation] = useState<0 | 90 | 180 | 270>(() => pdfModel.getRotation());
   const [viewMode, setViewMode] = useState<'continuous' | 'single'>('continuous');
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarTab, setSidebarTab] = useState<'thumbs' | 'outline'>('thumbs');
@@ -861,6 +900,8 @@ function PdfAnnotatorPaneImpl({
   const textCacheRef = useRef<Map<number, string>>(new Map());
   const undoManagerRef = useRef<Y.UndoManager | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pageNumberRef = useRef(pageNumber);
+  pageNumberRef.current = pageNumber;
   const docTitleRef = useRef(docTitle);
   docTitleRef.current = docTitle;
 
@@ -873,25 +914,33 @@ function PdfAnnotatorPaneImpl({
 
   // Load PDF via HTTP 206 Range streaming (or browser IndexedDB bytes in static Demo Mode)
   useEffect(() => {
-    if (!effectivePdfUrl && !baseAssetId) return;
+    if (!effectivePdfUrl && !baseAssetId) {
+      setLoadState('error');
+      setLoadError('当前 PDF 文档尚未关联底图文件，请点击右上角「替换 PDF」上传。');
+      return;
+    }
     textCacheRef.current.clear();
     let cancelled = false;
     let activeTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
+    setLoadState('loading');
+    setLoadError(null);
 
     const loadDoc = async () => {
       if (pdfUrlOverride) {
         activeTask = pdfjsLib.getDocument({
           url: pdfUrlOverride,
+          password: pdfPassword,
           disableAutoFetch: true,
           disableStream: false,
         });
       } else if (IS_DEMO_MODE && baseAssetId) {
         const bytes = await loadDemoAssetBytes(baseAssetId);
         if (cancelled) return;
-        activeTask = pdfjsLib.getDocument({ data: bytes.slice() });
+        activeTask = pdfjsLib.getDocument({ data: bytes.slice(), password: pdfPassword });
       } else if (effectivePdfUrl) {
         activeTask = pdfjsLib.getDocument({
           url: effectivePdfUrl,
+          password: pdfPassword,
           disableAutoFetch: true,
           disableStream: false,
         });
@@ -900,58 +949,67 @@ function PdfAnnotatorPaneImpl({
       }
       const doc = await activeTask.promise;
       if (cancelled) return;
-        setPdfProxy(doc);
-        setNumPages(doc.numPages);
-        setPageNumber(1);
+      setPdfProxy(doc);
+      setLoadState('ready');
+      setNumPages(doc.numPages);
+      setPageNumber(1);
 
-        try {
-          const p1 = await doc.getPage(1);
-          const vp1 = p1.getViewport({ scale: 1 });
-          if (!cancelled) {
-            const pageW = Math.floor(vp1.width);
-            const pageH = Math.floor(vp1.height);
-            setBasePageSize({ width: pageW, height: pageH });
-            const stageW = stageRef.current?.clientWidth ?? 0;
-            if (stageW > 120 && pageW > 0) {
-              const fitted = Math.max(0.65, Math.min(1.1, Number(((stageW - 44) / pageW).toFixed(2))));
-              setScale(fitted);
-            }
+      try {
+        const p1 = await doc.getPage(1);
+        const vp1 = p1.getViewport({ scale: 1 });
+        if (!cancelled) {
+          const pageW = Math.floor(vp1.width);
+          const pageH = Math.floor(vp1.height);
+          setBasePageSize({ width: pageW, height: pageH });
+          const stageW = stageRef.current?.clientWidth ?? 0;
+          if (stageW > 120 && pageW > 0) {
+            const fitted = Math.max(0.65, Math.min(1.1, Number(((stageW - 44) / pageW).toFixed(2))));
+            setScale(fitted);
           }
-        } catch {}
-
-        try {
-          const rawOutline = await doc.getOutline();
-          if (rawOutline && rawOutline.length > 0 && !cancelled) {
-            const flat: PdfOutlineItem[] = [];
-            const walk = async (items: any[], level: number) => {
-              for (const item of items) {
-                let targetPage = 1;
-                try {
-                  const dest =
-                    typeof item.dest === 'string'
-                      ? await doc.getDestination(item.dest)
-                      : item.dest;
-                  if (Array.isArray(dest) && dest[0]) {
-                    const idx = await doc.getPageIndex(dest[0]);
-                    targetPage = idx + 1;
-                  }
-                } catch {}
-                flat.push({ title: item.title || '未命名章节', pageNumber: targetPage, level });
-                if (item.items?.length) await walk(item.items, level + 1);
-              }
-            };
-            await walk(rawOutline, 0);
-            if (!cancelled) setOutline(flat);
-          } else if (!cancelled) {
-            setOutline([]);
-          }
-        } catch {
-          if (!cancelled) setOutline([]);
         }
+      } catch {}
+
+      try {
+        const rawOutline = await doc.getOutline();
+        if (rawOutline && rawOutline.length > 0 && !cancelled) {
+          const flat: PdfOutlineItem[] = [];
+          const walk = async (items: any[], level: number) => {
+            for (const item of items) {
+              let targetPage = 1;
+              try {
+                const dest =
+                  typeof item.dest === 'string'
+                    ? await doc.getDestination(item.dest)
+                    : item.dest;
+                if (Array.isArray(dest) && dest[0]) {
+                  const idx = await doc.getPageIndex(dest[0]);
+                  targetPage = idx + 1;
+                }
+              } catch {}
+              flat.push({ title: item.title || '未命名章节', pageNumber: targetPage, level });
+              if (item.items?.length) await walk(item.items, level + 1);
+            }
+          };
+          await walk(rawOutline, 0);
+          if (!cancelled) setOutline(flat);
+        } else if (!cancelled) {
+          setOutline([]);
+        }
+      } catch {
+        if (!cancelled) setOutline([]);
+      }
     };
 
-    void loadDoc().catch((err) => {
-      if (!cancelled) console.error('[pdfjs] load error:', err);
+    void loadDoc().catch((err: any) => {
+      if (cancelled) return;
+      console.error('[pdfjs] load error:', err);
+      if (err?.name === 'PasswordException') {
+        setLoadState('password');
+        setLoadError(err?.code === 2 ? '打开密码不正确，请重新输入' : '该 PDF 已加密，请输入打开密码');
+      } else {
+        setLoadState('error');
+        setLoadError(err?.message || 'PDF 加载失败，请检查文件是否完整或网络是否通畅');
+      }
     });
 
     return () => {
@@ -959,9 +1017,9 @@ function PdfAnnotatorPaneImpl({
       textCacheRef.current.clear();
       if (activeTask) void activeTask.destroy();
     };
-  }, [baseAssetId, pdfUrlOverride, effectivePdfUrl]);
+  }, [baseAssetId, pdfUrlOverride, effectivePdfUrl, pdfPassword, reloadNonce]);
 
-  // Observe Yjs pdfLayers across all pages (single reactive index map)
+  // Observe Yjs pdfLayers across all pages (annotations + persisted rotation)
   useEffect(() => {
     const layers = ydoc.getMap(YDOC_ROOTS.PDF_LAYERS);
     const um = new Y.UndoManager(layers, {
@@ -971,6 +1029,8 @@ function PdfAnnotatorPaneImpl({
 
     const refresh = () => {
       setAllAnnotations(pdfModel.listAnnotations());
+      const syncedRot = pdfModel.getRotation();
+      setRotation((prev) => (prev === syncedRot ? prev : syncedRot));
     };
     refresh();
     layers.observeDeep(refresh);
@@ -1023,7 +1083,7 @@ function PdfAnnotatorPaneImpl({
       rafId = requestAnimationFrame(() => {
         rafId = null;
         const stageTop = stage.getBoundingClientRect().top + 80;
-        let bestPage = pageNumber;
+        let bestPage = pageNumberRef.current;
         let bestDist = Infinity;
         pageElsRef.current.forEach((el, pNum) => {
           const dist = Math.abs(el.getBoundingClientRect().top - stageTop);
@@ -1041,7 +1101,7 @@ function PdfAnnotatorPaneImpl({
       stage.removeEventListener('scroll', onScroll);
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [viewMode, pageNumber]);
+  }, [viewMode]);
 
   // Fit-to-width helper (like Adobe Acrobat / Chrome PDF)
   const handleFitWidth = useCallback(() => {
@@ -1110,8 +1170,9 @@ function PdfAnnotatorPaneImpl({
   // Desktop PDF reader keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('.modal-backdrop')) return;
       const mod = e.ctrlKey || e.metaKey;
-      if (mod && e.key.toLowerCase() === 'f') {
+      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         setSearchOpen(true);
         requestAnimationFrame(() => {
@@ -1200,34 +1261,47 @@ function PdfAnnotatorPaneImpl({
   const handleUploadLocalPdf = async (file: File) => {
     setUploading(true);
     try {
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let bin = '';
-      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-      const b64 = btoa(bin);
+      const b64 = await fileToBase64(file);
       await api.replacePdfAsset(userId, docId, b64, file.name.replace(/\.pdf$/i, ''));
       onPdfReplaced();
+      onNotify?.(`已替换为新的 PDF 文件「${file.name}」`, 'success');
+    } catch (err) {
+      onNotify?.(`替换 PDF 失败：${(err as Error).message}`, 'error');
     } finally {
       setUploading(false);
     }
+  };
+
+  const fetchVerifiedPdfBytes = async (): Promise<ArrayBuffer> => {
+    if (pdfUrlOverride) {
+      const res = await fetch(pdfUrlOverride);
+      if (!res.ok) throw new Error(`拉取原始 PDF 失败（HTTP ${res.status}）`);
+      return res.arrayBuffer();
+    }
+    if (IS_DEMO_MODE && baseAssetId) {
+      return (await loadDemoAssetBytes(baseAssetId)).slice().buffer as ArrayBuffer;
+    }
+    if (!effectivePdfUrl) throw new Error('无可用的 PDF 文件地址');
+    const res = await fetch(effectivePdfUrl);
+    if (!res.ok) throw new Error(`拉取原始 PDF 失败（HTTP ${res.status}）`);
+    return res.arrayBuffer();
   };
 
   const handleExportCleanPdf = async () => {
     if (!effectivePdfUrl && !baseAssetId) return;
     setExporting(true);
     try {
-      const baseBytes = pdfUrlOverride
-        ? await (await fetch(pdfUrlOverride)).arrayBuffer()
-        : IS_DEMO_MODE && baseAssetId
-          ? (await loadDemoAssetBytes(baseAssetId)).slice()
-          : await (await fetch(effectivePdfUrl!)).arrayBuffer();
+      const baseBytes = await fetchVerifiedPdfBytes();
       const blob = new Blob([baseBytes], { type: 'application/pdf' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = `${docTitleRef.current}-无批注原版.pdf`;
       a.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      onNotify?.('已导出无批注原始 PDF 文件', 'success');
+    } catch (err) {
+      onNotify?.(`导出无批注 PDF 失败：${(err as Error).message}`, 'error');
     } finally {
       setExporting(false);
     }
@@ -1237,25 +1311,23 @@ function PdfAnnotatorPaneImpl({
     if (!effectivePdfUrl && !baseAssetId) return;
     setExporting(true);
     try {
-      const { PDFDocument, rgb } = await import('pdf-lib');
-      const baseBytes = pdfUrlOverride
-        ? await (await fetch(pdfUrlOverride)).arrayBuffer()
-        : IS_DEMO_MODE && baseAssetId
-          ? (await loadDemoAssetBytes(baseAssetId)).slice()
-          : await (await fetch(effectivePdfUrl!)).arrayBuffer();
-      const outDoc = await PDFDocument.load(baseBytes);
+      const { PDFDocument, degrees, rgb } = await import('pdf-lib');
+      const baseBytes = await fetchVerifiedPdfBytes();
+      const outDoc = await PDFDocument.load(baseBytes, { ignoreEncryption: true });
       const pages = outDoc.getPages();
       const allAnns = pdfModel.listAnnotations();
 
       for (const ann of allAnns) {
         const pg = pages[ann.pageNumber - 1];
         if (!pg) continue;
-        const { width, height } = pg.getSize();
+        const rawSize = pg.getSize();
+        const cropBox = typeof pg.getCropBox === 'function' ? pg.getCropBox() : { x: 0, y: 0, width: rawSize.width, height: rawSize.height };
+        const intrinsicRot = normalizePdfRotation(pg.getRotation().angle || 0);
         const col = hexToRgb01(ann.style.color);
 
         if (ann.type === 'highlight') {
           for (const r of ann.rects) {
-            const pt = normalizedRectToPdfPoints(r, width, height);
+            const pt = normalizedRectToPdfPointsWithBox(r, cropBox, intrinsicRot);
             pg.drawRectangle({
               x: pt.x,
               y: pt.y,
@@ -1272,13 +1344,17 @@ function PdfAnnotatorPaneImpl({
             ann.style.color,
           );
           const pngImg = await outDoc.embedPng(pngBytes);
+          const uprightW = intrinsicRot % 180 !== 0 ? cropBox.height : cropBox.width;
           const refViewportWidth = 714;
-          const ptWidth = (cssWidth / refViewportWidth) * width;
-          const ptHeight = (cssHeight / refViewportWidth) * width;
-          const anchorX = ann.rects[0].x * width;
-          const anchorTopY = height - ann.rects[0].y * height;
-          const clampedX = Math.max(4, Math.min(width - ptWidth - 4, anchorX));
-          const clampedY = Math.max(4, Math.min(height - ptHeight - 4, anchorTopY - ptHeight));
+          const ptWidth = (cssWidth / refViewportWidth) * uprightW;
+          const ptHeight = (cssHeight / refViewportWidth) * uprightW;
+          const [ax, ay] = normalizedPointToPdfPointWithBox(
+            [ann.rects[0].x, ann.rects[0].y],
+            cropBox,
+            intrinsicRot,
+          );
+          const clampedX = Math.max(cropBox.x + 4, Math.min(cropBox.x + cropBox.width - ptWidth - 4, ax));
+          const clampedY = Math.max(cropBox.y + 4, Math.min(cropBox.y + cropBox.height - ptHeight - 4, ay - ptHeight));
 
           pg.drawImage(pngImg, {
             x: clampedX,
@@ -1289,15 +1365,24 @@ function PdfAnnotatorPaneImpl({
         } else if (ann.type === 'ink' && ann.inkPaths) {
           for (const path of ann.inkPaths) {
             for (let i = 1; i < path.length; i++) {
+              const [sx, sy] = normalizedPointToPdfPointWithBox(path[i - 1], cropBox, intrinsicRot);
+              const [ex, ey] = normalizedPointToPdfPointWithBox(path[i], cropBox, intrinsicRot);
               pg.drawLine({
-                start: { x: path[i - 1][0] * width, y: (1 - path[i - 1][1]) * height },
-                end: { x: path[i][0] * width, y: (1 - path[i][1]) * height },
+                start: { x: sx, y: sy },
+                end: { x: ex, y: ey },
                 thickness: ann.style.strokeWidth ?? 2,
                 color: rgb(col.r, col.g, col.b),
                 opacity: ann.style.opacity,
               });
             }
           }
+        }
+      }
+
+      if (rotation !== 0) {
+        for (const pg of pages) {
+          const currentAngle = pg.getRotation().angle || 0;
+          pg.setRotation(degrees((currentAngle + rotation) % 360));
         }
       }
 
@@ -1308,7 +1393,10 @@ function PdfAnnotatorPaneImpl({
       a.href = url;
       a.download = `${docTitleRef.current}-含协同批注.pdf`;
       a.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      onNotify?.('已固化导出含协同批注的 PDF 文件', 'success');
+    } catch (err) {
+      onNotify?.(`导出含批注 PDF 失败：${(err as Error).message}`, 'error');
     } finally {
       setExporting(false);
     }
@@ -1471,8 +1559,14 @@ function PdfAnnotatorPaneImpl({
           </button>
           <button
             className="tool-btn"
-            onClick={() => setRotation((r) => (r + 90) % 360)}
-            title="顺时针旋转 90°"
+            onClick={() => {
+              const next = normalizePdfRotation(rotation + 90);
+              setRotation(next);
+              if (canReplaceBase) {
+                pdfModel.setRotation(next);
+              }
+            }}
+            title={canReplaceBase ? '顺时针旋转 90°（同步保存至文档）' : '顺时针旋转 90°（本地视图）'}
           >
             <RotateCw size={15} />
           </button>
@@ -1646,7 +1740,7 @@ function PdfAnnotatorPaneImpl({
           className="pdf-scroll-stage pdf-continuous-stage"
           tabIndex={0}
         >
-          {pdfProxy ? (
+          {loadState === 'ready' && pdfProxy ? (
             renderedPageNumbers.map((pNum) => (
               <PdfPageView
                 key={pNum}
@@ -1669,6 +1763,48 @@ function PdfAnnotatorPaneImpl({
                 registerPageEl={registerPageEl}
               />
             ))
+          ) : loadState === 'password' ? (
+            <div className="empty-stage">
+              <div className="pdf-error-card">
+                <Lock size={28} />
+                <h4>该 PDF 文件已设置打开密码</h4>
+                {loadError && <p className="muted-text">{loadError}</p>}
+                <form
+                  className="pdf-password-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setPdfPassword(passwordInput);
+                    setReloadNonce((n) => n + 1);
+                  }}
+                >
+                  <input
+                    type="password"
+                    className="text-input"
+                    placeholder="请输入 PDF 打开密码"
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                  />
+                  <button type="submit" className="btn btn-primary btn-sm">
+                    解锁查看
+                  </button>
+                </form>
+              </div>
+            </div>
+          ) : loadState === 'error' ? (
+            <div className="empty-stage">
+              <div className="pdf-error-card">
+                <AlertTriangle size={28} />
+                <h4>PDF 加载失败</h4>
+                <p className="muted-text">{loadError ?? '请检查文件格式或网络连接'}</p>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setReloadNonce((n) => n + 1)}
+                >
+                  重新加载
+                </button>
+              </div>
+            </div>
           ) : (
             <div className="empty-stage muted-text">正在流式加载高清 PDF 文档...</div>
           )}

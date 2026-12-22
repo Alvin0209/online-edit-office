@@ -887,6 +887,7 @@ function SlideSurfaceImpl({
                   onPointerDown: (e: React.PointerEvent) => onElementPointerDown?.(e, el),
                   onPointerMove: onElementPointerMove,
                   onPointerUp: onElementPointerUp,
+                  onPointerCancel: onElementPointerUp,
                   onClick: (e: React.MouseEvent) => {
                     if (triggerShapeLink(e)) return;
                     e.stopPropagation();

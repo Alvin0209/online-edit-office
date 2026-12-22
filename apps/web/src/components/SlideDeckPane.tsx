@@ -34,8 +34,10 @@ import {
   X,
   ZoomIn,
   ZoomOut,
+  Sparkles,
 } from 'lucide-react';
 import { api } from '../api';
+import { exportSlidesToPptxBlob } from '../exporters/pptxExporter';
 import { fileToBase64, stripExtension } from '../fileUploadUtils';
 import { type ResizeHandleDir, SlideSurface } from './SlideSurface';
 
@@ -50,6 +52,7 @@ interface SlideDeckPaneProps {
   userName: string;
   userColor: string;
   onPptReplaced?: (msg: string) => void;
+  onOpenSmartTransform?: () => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
@@ -177,6 +180,7 @@ function SlideDeckPaneImpl({
   userName,
   userColor,
   onPptReplaced,
+  onOpenSmartTransform,
   onNotify,
 }: SlideDeckPaneProps) {
   const model = useMemo(() => new SlidesYjsModel(ydoc), [ydoc]);
@@ -189,6 +193,13 @@ function SlideDeckPaneImpl({
   const [importingPpt, setImportingPpt] = useState(false);
   const [uploadingImage, setUploadingImage] = useState(false);
   const [snapGuides, setSnapGuides] = useState<{ x?: number; y?: number }>({});
+  const [resizePreview, setResizePreview] = useState<{
+    elId: string;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  } | null>(null);
   const [dragThumbIdx, setDragThumbIdx] = useState<number | null>(null);
   const [overThumbIdx, setOverThumbIdx] = useState<number | null>(null);
   const [zoomMode, setZoomMode] = useState<'fit' | number>('fit');
@@ -210,7 +221,23 @@ function SlideDeckPaneImpl({
   const docTitleRef = useRef(docTitle);
   docTitleRef.current = docTitle;
 
-  const textFlushTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const textFlushTimersRef = useRef<
+    Map<string, { timer: ReturnType<typeof setTimeout>; commit: () => void }>
+  >(new Map());
+  const activeResizeCleanupRef = useRef<(() => void) | null>(null);
+
+  const flushAllPendingText = useCallback(() => {
+    const entries = Array.from(textFlushTimersRef.current.entries());
+    textFlushTimersRef.current.clear();
+    for (const [, entry] of entries) {
+      clearTimeout(entry.timer);
+      try {
+        entry.commit();
+      } catch {
+        // ignore if doc destroyed
+      }
+    }
+  }, []);
 
   // 60FPS zero-rerender GPU drag state + smart magnetic alignment targets
   const dragRef = useRef<{
@@ -267,13 +294,18 @@ function SlideDeckPaneImpl({
 
     refresh();
     slidesRoot.observeDeep(refresh);
+    const onGlobalFlush = () => flushAllPendingText();
+    window.addEventListener('office:flush-pending', onGlobalFlush);
+    window.addEventListener('beforeunload', onGlobalFlush);
     return () => {
+      window.removeEventListener('office:flush-pending', onGlobalFlush);
+      window.removeEventListener('beforeunload', onGlobalFlush);
+      activeResizeCleanupRef.current?.();
+      flushAllPendingText();
       slidesRoot.unobserveDeep(refresh);
-      textFlushTimersRef.current.forEach((t) => clearTimeout(t));
-      textFlushTimersRef.current.clear();
       um.destroy();
     };
-  }, [ydoc, model]);
+  }, [ydoc, model, flushAllPendingText]);
 
   // Measure center stage viewport via ResizeObserver for pixel-exact 1:1 auto-fit scaling
   useEffect(() => {
@@ -363,6 +395,7 @@ function SlideDeckPaneImpl({
   // Full native PowerPoint / WPS Presentation keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('.modal-backdrop')) return;
       if (presenting) {
         if (e.key === 'Escape') {
           e.preventDefault();
@@ -445,8 +478,9 @@ function SlideDeckPaneImpl({
         }
       }
 
-      if (mod && e.key.toLowerCase() === 'm' && !e.shiftKey) {
+      if (mod && !typing && e.key.toLowerCase() === 'm' && !e.shiftKey) {
         e.preventDefault();
+        flushAllPendingText();
         const created = model.addSlide(
           { title: `第 ${slides.length + 1} 页`, slideWidth: slideW, slideHeight: slideH },
           activeIndex >= 0 ? activeIndex + 1 : undefined,
@@ -457,8 +491,9 @@ function SlideDeckPaneImpl({
         return;
       }
 
-      if (mod && e.key.toLowerCase() === 'd' && activeSlide) {
+      if (mod && !typing && e.key.toLowerCase() === 'd' && activeSlide) {
         e.preventDefault();
+        flushAllPendingText();
         if (selectedEl) {
           const { id: _ignore, ...rest } = selectedEl;
           const cloned = model.addElement(activeSlide.id, {
@@ -474,7 +509,7 @@ function SlideDeckPaneImpl({
         return;
       }
 
-      if (mod && activeSlide && selectedEl) {
+      if (mod && !typing && activeSlide && selectedEl) {
         const key = e.key.toLowerCase();
         if (key === 'b') {
           e.preventDefault();
@@ -533,7 +568,7 @@ function SlideDeckPaneImpl({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [presenting, activeIndex, activeSlide, selectedEl, editingElId, slides, canEdit, model, slideW, slideH]);
+  }, [presenting, activeIndex, activeSlide, selectedEl, editingElId, slides, canEdit, model, slideW, slideH, flushAllPendingText]);
 
   // 60FPS GPU drag inside scaled logical coordinate space
   const handleElementPointerDown = useCallback(
@@ -650,12 +685,13 @@ function SlideDeckPaneImpl({
     }
   }, [model]);
 
-  // 8-handle live resize
+  // 8-handle live resize: local preview during drag, single atomic Yjs commit on pointerup/cancel!
   const handleResizePointerDown = useCallback(
     (e: React.PointerEvent, el: SlideElementData, dir: ResizeHandleDir) => {
       if (!canEdit || !activeSlide) return;
       e.preventDefault();
       e.stopPropagation();
+      activeResizeCleanupRef.current?.();
 
       resizeRef.current = {
         slideId: activeSlide.id,
@@ -696,17 +732,36 @@ function SlideDeckPaneImpl({
           w: Math.round(nw * 10) / 10,
           h: Math.round(nh * 10) / 10,
         };
-        model.updateElement(r.slideId, r.elId, r.lastRect);
+        setResizePreview({ elId: r.elId, ...r.lastRect });
       };
 
-      const onUp = () => {
+      const finish = (commit: boolean) => {
+        const r = resizeRef.current;
         resizeRef.current = null;
+        activeResizeCleanupRef.current = null;
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+        setResizePreview(null);
+        if (
+          commit &&
+          r &&
+          (r.lastRect.x !== r.origX ||
+            r.lastRect.y !== r.origY ||
+            r.lastRect.w !== r.origW ||
+            r.lastRect.h !== r.origH)
+        ) {
+          model.updateElement(r.slideId, r.elId, r.lastRect);
+        }
       };
+
+      const onUp = () => finish(true);
+      const onCancel = () => finish(false);
+      activeResizeCleanupRef.current = () => finish(false);
 
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
     },
     [canEdit, activeSlide, stageScale, model],
   );
@@ -716,16 +771,37 @@ function SlideDeckPaneImpl({
       const draftKey = `${slideId}:${el.id}`;
       setTextDrafts((prev) => ({ ...prev, [draftKey]: val }));
 
-      const prevTimer = textFlushTimersRef.current.get(draftKey);
-      if (prevTimer) clearTimeout(prevTimer);
+      const prevEntry = textFlushTimersRef.current.get(draftKey);
+      if (prevEntry) clearTimeout(prevEntry.timer);
 
-      const timer = setTimeout(() => {
-        textFlushTimersRef.current.delete(draftKey);
-        // Clear stale imported paragraphs so edited text renders cleanly with the element's style
-        model.updateElement(slideId, el.id, { content: val, paragraphs: undefined });
+      const commit = () => {
+        // Preserve imported base paragraph/run typography instead of wiping formatting!
+        const firstPara = el.paragraphs?.[0];
+        const firstRun = firstPara?.runs?.[0];
+        const lines = val.split('\n');
+        const preservedParagraphs =
+          el.paragraphs && el.paragraphs.length > 0
+            ? lines.map((line, idx) => {
+                const tplPara = el.paragraphs?.[idx] ?? firstPara;
+                const tplRun = tplPara?.runs?.[0] ?? firstRun;
+                return {
+                  ...(tplPara ?? {}),
+                  runs: [{ ...(tplRun ?? {}), text: line }],
+                };
+              })
+            : undefined;
+        model.updateElement(slideId, el.id, {
+          content: val,
+          paragraphs: preservedParagraphs,
+          ...(firstRun?.fontSize && !el.fontSize ? { fontSize: firstRun.fontSize } : {}),
+          ...(firstRun?.fontFamily && !el.fontFamily ? { fontFamily: firstRun.fontFamily } : {}),
+          ...(firstRun?.color && !el.textColor ? { textColor: firstRun.color } : {}),
+          ...(firstRun?.bold !== undefined && el.bold === undefined ? { bold: firstRun.bold } : {}),
+          ...(firstPara?.align && !el.align ? { align: firstPara.align } : {}),
+        });
         if (el.type === 'title') {
           model.updateSlide(slideId, {
-            title: val.split('\n')[0].slice(0, 30) || '未命名页',
+            title: lines[0].slice(0, 30) || '未命名页',
           });
         }
         setTextDrafts((prev) => {
@@ -734,8 +810,13 @@ function SlideDeckPaneImpl({
           delete copy[draftKey];
           return copy;
         });
+      };
+
+      const timer = setTimeout(() => {
+        textFlushTimersRef.current.delete(draftKey);
+        commit();
       }, 45);
-      textFlushTimersRef.current.set(draftKey, timer);
+      textFlushTimersRef.current.set(draftKey, { timer, commit });
     },
     [model],
   );
@@ -785,7 +866,7 @@ function SlideDeckPaneImpl({
       );
       onPptReplaced?.(`已高保真重新导入「${file.name}」（${res.importSummary}）`);
     } catch (err) {
-      alert(`导入 PPT 失败：${(err as Error).message}`);
+      onNotify?.(`导入 PPT 失败：${(err as Error).message}`, 'error');
     } finally {
       setImportingPpt(false);
     }
@@ -794,114 +875,32 @@ function SlideDeckPaneImpl({
   const handleExportPptx = async () => {
     setExporting(true);
     try {
-      const PptxGenJS = (await import('pptxgenjs')).default;
-      const pptx = new PptxGenJS();
-      const firstW = slides[0]?.slideWidth ?? 960;
-      const firstH = slides[0]?.slideHeight ?? 540;
-      pptx.layout = Math.abs(firstW / firstH - 4 / 3) < 0.1 ? 'LAYOUT_4x3' : 'LAYOUT_16x9';
-      pptx.title = docTitleRef.current;
-      const inchW = pptx.layout === 'LAYOUT_4x3' ? 10 : 10;
-      const inchH = pptx.layout === 'LAYOUT_4x3' ? 7.5 : 5.625;
-
-      const cleanHex = (c?: string) => {
-        if (!c) return undefined;
-        const m = c.match(/^#([0-9a-fA-F]{6})$/);
-        return m ? m[1] : undefined;
-      };
-
-      for (const page of slides) {
-        const slide = pptx.addSlide();
-        const pw = page.slideWidth ?? 960;
-        const ph = page.slideHeight ?? 540;
-        const bgHex = cleanHex(page.background);
-        if (bgHex) slide.background = { color: bgHex };
-
-        for (const el of page.elements) {
-          const x = (el.x / pw) * inchW;
-          const y = (el.y / ph) * inchH;
-          const w = Math.max(0.05, (el.w / pw) * inchW);
-          const h = Math.max(0.05, (el.h / ph) * inchH);
-
-          if (el.type === 'line') {
-            slide.addShape(pptx.ShapeType.line, {
-              x,
-              y,
-              w,
-              h: Math.max(0.01, h),
-              line: {
-                color: cleanHex(el.borderColor) ?? '64748B',
-                width: Math.max(0.75, (el.borderWidth ?? 1.5) * 0.75),
-              },
-            });
-            continue;
-          }
-
-          if (el.type === 'table' && el.table) {
-            const tblRows = el.table.rows.map((r) =>
-              r
-                .filter((c) => !c.hidden)
-                .map((c) => ({
-                  text: c.text,
-                  options: {
-                    fill: cleanHex(c.bgColor) ? { color: cleanHex(c.bgColor)! } : undefined,
-                    fontSize: 10,
-                    colspan: c.colSpan,
-                    rowspan: c.rowSpan,
-                  },
-                })),
-            );
-            slide.addTable(tblRows, { x, y, w, h });
-            continue;
-          }
-
-          const fillHex = cleanHex(el.bgColor);
-          const borderHex = cleanHex(el.borderColor);
-          if (fillHex || borderHex) {
-            const shp =
-              el.shapeKind === 'ellipse'
-                ? pptx.ShapeType.ellipse
-                : el.shapeKind === 'roundRect' || (el.borderRadius && el.borderRadius > 0)
-                  ? pptx.ShapeType.roundRect
-                  : pptx.ShapeType.rect;
-            slide.addShape(shp, {
-              x,
-              y,
-              w,
-              h,
-              fill: fillHex ? { color: fillHex } : undefined,
-              line: borderHex
-                ? { color: borderHex, width: Math.max(0.75, (el.borderWidth ?? 1) * 0.75) }
-                : undefined,
-            });
-          }
-
-          if (el.content) {
-            slide.addText(el.content, {
-              x,
-              y,
-              w,
-              h,
-              fontSize: Math.max(8, Math.round((el.fontSize ?? 14) * 0.75)),
-              bold: Boolean(el.bold),
-              color: cleanHex(el.textColor) ?? '0F172A',
-              align: el.align === 'justify' ? 'left' : (el.align ?? 'left'),
-              valign: el.valign ?? 'top',
-            });
-          }
-        }
-        if (page.notes) slide.addNotes(page.notes);
-      }
-      await pptx.writeFile({ fileName: `${docTitleRef.current}.pptx` });
+      flushAllPendingText();
+      const latestSlides = model.listSlides();
+      const blob = await exportSlidesToPptxBlob(latestSlides, docTitleRef.current);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${docTitleRef.current}.pptx`;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      onNotify?.(`已导出高保真 PowerPoint 文件「${docTitleRef.current}.pptx」`, 'success');
+    } catch (err) {
+      onNotify?.(`导出 PPT 失败：${(err as Error).message}`, 'error');
     } finally {
       setExporting(false);
     }
   };
 
-  const handleSelectThumb = useCallback((sid: string) => {
-    setActiveSlideId(sid);
-    setSelectedElId(null);
-    setEditingElId(null);
-  }, []);
+  const handleSelectThumb = useCallback(
+    (sid: string) => {
+      flushAllPendingText();
+      setActiveSlideId(sid);
+      setSelectedElId(null);
+      setEditingElId(null);
+    },
+    [flushAllPendingText],
+  );
 
   const handleDuplicateThumb = useCallback(
     (sid: string) => {
@@ -1187,6 +1186,15 @@ function SlideDeckPaneImpl({
         </div>
 
         <div className="toolbar-right-group">
+          {canEdit && onOpenSmartTransform && (
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={onOpenSmartTransform}
+              title="智能排版对齐（左对齐/水平居中/等距分布）或调用本地 AI 润色"
+            >
+              <Sparkles size={14} /> 智能助手
+            </button>
+          )}
           {!canEdit && (
             <span className="readonly-chip">
               {role === 'commenter' ? '评论者模式：幻灯片只读' : '只读预览模式'}
@@ -1276,7 +1284,18 @@ function SlideDeckPaneImpl({
             <>
               <div className="slide-stage-card" style={{ position: 'relative' }}>
                 <SlideSurface
-                  page={activeSlide}
+                  page={
+                    resizePreview
+                      ? {
+                          ...activeSlide,
+                          elements: activeSlide.elements.map((e) =>
+                            e.id === resizePreview.elId
+                              ? { ...e, x: resizePreview.x, y: resizePreview.y, w: resizePreview.w, h: resizePreview.h }
+                              : e,
+                          ),
+                        }
+                      : activeSlide
+                  }
                   scale={stageScale}
                   interactive
                   canEdit={canEdit}
@@ -1285,10 +1304,16 @@ function SlideDeckPaneImpl({
                   textDrafts={textDrafts}
                   onSelectElement={(id) => {
                     setSelectedElId(id);
-                    if (id !== editingElId) setEditingElId(null);
+                    if (id !== editingElId) {
+                      flushAllPendingText();
+                      setEditingElId(null);
+                    }
                   }}
                   onStartEdit={(id) => setEditingElId(id)}
-                  onEndEdit={() => setEditingElId(null)}
+                  onEndEdit={() => {
+                    flushAllPendingText();
+                    setEditingElId(null);
+                  }}
                   onTextChange={handleTextChange}
                   onElementPointerDown={handleElementPointerDown}
                   onElementPointerMove={handleElementPointerMove}
@@ -1322,12 +1347,13 @@ function SlideDeckPaneImpl({
                 style={{ width: `${Math.max(460, Math.round(slideW * stageScale))}px` }}
                 onClick={(e) => e.stopPropagation()}
               >
-                <label>演讲者备注：</label>
-                <input
-                  type="text"
+                <label htmlFor="slide-speaker-notes">演讲者备注：</label>
+                <textarea
+                  id="slide-speaker-notes"
+                  rows={2}
                   disabled={!canEdit}
                   value={activeSlide.notes ?? ''}
-                  placeholder="在此输入本页演讲备注（双击画布元素可编辑文字，拖拽四角可缩放）..."
+                  placeholder="在此输入本页多行演讲备注（双击画布元素可编辑文字，拖拽四角可缩放）..."
                   onChange={(e) => model.updateSlide(activeSlide.id, { notes: e.target.value })}
                 />
                 <span className="slide-status-counter">
