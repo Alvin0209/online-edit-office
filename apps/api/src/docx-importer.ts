@@ -34,9 +34,12 @@ interface DocxStyleDef {
   fontFamily?: string;
   spaceBeforePx?: number;
   spaceAfterPx?: number;
-  lineHeight?: number;
+  lineHeight?: string;
   indentLeftPx?: number;
   firstLinePx?: number;
+  pageBreakBefore?: boolean;
+  backgroundColor?: string;
+  borderBottom?: string;
 }
 
 interface RichInlineRun {
@@ -62,6 +65,9 @@ interface ParagraphStyleAttrs {
   lineHeight?: string;
   marginTop?: number;
   marginBottom?: number;
+  backgroundColor?: string;
+  borderBottom?: string;
+  borderColor?: string;
 }
 
 const WORD_HIGHLIGHT_HEX: Record<string, string> = {
@@ -213,11 +219,80 @@ function flagEnabled(container: XmlNode | undefined, tag: string): boolean | und
   return true;
 }
 
+function parseWordBorderCss(bdr: XmlNode | undefined): string | undefined {
+  if (!bdr) return undefined;
+  const val = (bdr.attrs.val ?? '').toLowerCase();
+  if (!val || val === 'none' || val === 'nil') return undefined;
+  const szEighths = Number(bdr.attrs.sz ?? 4);
+  const px = Math.max(1, Math.min(6, Math.round(((Number.isFinite(szEighths) && szEighths > 0 ? szEighths : 4) / 8) * (96 / 72) * 10) / 10));
+  const color = normalizeHex(bdr.attrs.color) ?? '#334155';
+  let style = 'solid';
+  if (val === 'double' || val === 'triple') style = 'double';
+  else if (val.includes('dash')) style = 'dashed';
+  else if (val.includes('dot')) style = 'dotted';
+  const effectivePx = style === 'double' ? Math.max(3, px) : px;
+  return `${effectivePx}px ${style} ${color}`;
+}
+
+const SUP_MAP: Record<string, string> = { '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴', '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹', '+': '⁺', '-': '⁻' };
+
+function extractOmmlText(node: XmlNode | undefined): string {
+  if (!node) return '';
+  switch (node.local) {
+    case 't':
+      return node.text;
+    case 'f': {
+      const num = extractOmmlText(findChild(node, 'num')).trim();
+      const den = extractOmmlText(findChild(node, 'den')).trim();
+      if (!num && !den) return '';
+      const wrapNum = /[+\-−±]/.test(num) ? `(${num})` : num;
+      const wrapDen = /[+\-−±*/\s]/.test(den) || den.length > 1 ? `(${den})` : den;
+      return `${wrapNum} / ${wrapDen}`;
+    }
+    case 'rad': {
+      const deg = extractOmmlText(findChild(node, 'deg')).trim();
+      const base = extractOmmlText(findChild(node, 'e')).trim();
+      return deg ? `${deg}√(${base})` : `√(${base})`;
+    }
+    case 'sSup': {
+      const base = extractOmmlText(findChild(node, 'e')).trim();
+      const sup = extractOmmlText(findChild(node, 'sup')).trim();
+      if (sup.length > 0 && [...sup].every((ch) => ch in SUP_MAP)) {
+        return `${base}${[...sup].map((ch) => SUP_MAP[ch]).join('')}`;
+      }
+      return sup ? `${base}^(${sup})` : base;
+    }
+    case 'sSub': {
+      const base = extractOmmlText(findChild(node, 'e')).trim();
+      const sub = extractOmmlText(findChild(node, 'sub')).trim();
+      return sub ? `${base}_${sub}` : base;
+    }
+    case 'd': {
+      const dPr = findChild(node, 'dPr');
+      const beg = findChild(dPr, 'begChr')?.attrs.val ?? '(';
+      const end = findChild(dPr, 'endChr')?.attrs.val ?? ')';
+      const inner = findChildren(node, 'e').map((e) => extractOmmlText(e)).join(', ');
+      return `${beg}${inner}${end}`;
+    }
+    case 'rPr':
+    case 'fPr':
+    case 'radPr':
+    case 'dPr':
+    case 'ctrlPr':
+      return '';
+    default:
+      return node.children.map((ch) => extractOmmlText(ch)).join('');
+  }
+}
+
 function appendRichRuns(el: Y.XmlElement, runs: RichInlineRun[]): void {
   const nonEmpty = runs.filter((r) => r.text.length > 0);
   if (nonEmpty.length === 0) return;
   const xmlText = new Y.XmlText();
   let offset = 0;
+  // Track previously active Y.XmlText mark keys and explicitly emit `null` to stop inheritance!
+  // In Yjs, `xmlText.insert(offset, text, undefined)` inherits all formatting attributes from `offset - 1`.
+  let prevMarkKeys = new Set<string>();
 
   for (const run of nonEmpty) {
     const marks: Record<string, Record<string, unknown>> = {};
@@ -239,9 +314,17 @@ function appendRichRuns(el: Y.XmlElement, runs: RichInlineRun[]): void {
       marks.textStyle = textStyle;
     }
 
-    const hasMarks = Object.keys(marks).length > 0;
-    xmlText.insert(offset, run.text, hasMarks ? marks : undefined);
+    const nextMarkKeys = new Set(Object.keys(marks));
+    const insertAttrs: Record<string, unknown> = { ...marks };
+    for (const oldKey of prevMarkKeys) {
+      if (!nextMarkKeys.has(oldKey)) {
+        insertAttrs[oldKey] = null;
+      }
+    }
+
+    xmlText.insert(offset, run.text, Object.keys(insertAttrs).length > 0 ? insertAttrs : undefined);
     offset += run.text.length;
+    prevMarkKeys = nextMarkKeys;
   }
 
   el.insert(0, [xmlText]);
@@ -271,6 +354,15 @@ function applyParagraphAttrs(el: Y.XmlElement, attrs: ParagraphStyleAttrs): void
       'marginBottom',
       Math.min(80, Math.round(attrs.marginBottom)) as unknown as string,
     );
+  }
+  if (attrs.backgroundColor) {
+    el.setAttribute('backgroundColor', attrs.backgroundColor);
+  }
+  if (attrs.borderBottom) {
+    el.setAttribute('borderBottom', attrs.borderBottom);
+  }
+  if (attrs.borderColor) {
+    el.setAttribute('borderColor', attrs.borderColor);
   }
 }
 
@@ -427,22 +519,25 @@ export async function parseDocxHighFidelity(params: {
     const align = parseJc(findChild(pPr, 'jc')?.attrs.val);
     const spc = findChild(pPr, 'spacing');
     const spaceBeforePx =
-      spc?.attrs.before && Number(spc.attrs.before) > 0 ? twipsToPx(Number(spc.attrs.before)) : undefined;
+      spc?.attrs.before !== undefined && Number(spc.attrs.before) >= 0 ? twipsToPx(Number(spc.attrs.before)) : undefined;
     const spaceAfterPx =
-      spc?.attrs.after && Number(spc.attrs.after) > 0 ? twipsToPx(Number(spc.attrs.after)) : undefined;
-    let lineHeight: number | undefined;
+      spc?.attrs.after !== undefined && Number(spc.attrs.after) >= 0 ? twipsToPx(Number(spc.attrs.after)) : undefined;
+    let lineHeight: string | undefined;
     if (spc?.attrs.line && Number(spc.attrs.line) > 0) {
       const rule = spc.attrs.lineRule ?? 'auto';
       if (rule === 'auto') {
         const lh = Number(spc.attrs.line) / 240;
-        if (lh >= 1.0 && lh <= 3.0) lineHeight = Math.round(lh * 100) / 100;
+        if (lh >= 1.0 && lh <= 3.0) lineHeight = String(Math.round(lh * 100) / 100);
+      } else if (rule === 'exact' || rule === 'atLeast') {
+        const px = twipsToPx(Number(spc.attrs.line));
+        if (px >= 12 && px <= 96) lineHeight = `${px}px`;
       }
     }
     const ind = findChild(pPr, 'ind');
     const indentLeftPx =
-      ind?.attrs.left && Number(ind.attrs.left) > 0 ? twipsToPx(Number(ind.attrs.left)) : undefined;
+      ind?.attrs.left !== undefined && Number(ind.attrs.left) >= 0 ? twipsToPx(Number(ind.attrs.left)) : undefined;
     const firstLinePx =
-      ind?.attrs.firstLine && Number(ind.attrs.firstLine) > 0
+      ind?.attrs.firstLine !== undefined && Number(ind.attrs.firstLine) >= 0
         ? twipsToPx(Number(ind.attrs.firstLine))
         : undefined;
     const outlineVal = findChild(pPr, 'outlineLvl')?.attrs.val;
@@ -450,7 +545,21 @@ export async function parseDocxHighFidelity(params: {
       outlineVal !== undefined && Number.isFinite(Number(outlineVal))
         ? Math.min(6, Math.max(1, Number(outlineVal) + 1))
         : undefined;
-    return { align, spaceBeforePx, spaceAfterPx, lineHeight, indentLeftPx, firstLinePx, outlineLevel };
+    const pageBreakBefore = flagEnabled(pPr, 'pageBreakBefore');
+    const backgroundColor = normalizeHex(findChild(pPr, 'shd')?.attrs.fill);
+    const borderBottom = parseWordBorderCss(findChild(findChild(pPr, 'pBdr'), 'bottom'));
+    return {
+      align,
+      spaceBeforePx,
+      spaceAfterPx,
+      lineHeight,
+      indentLeftPx,
+      firstLinePx,
+      outlineLevel,
+      pageBreakBefore,
+      backgroundColor,
+      borderBottom,
+    };
   };
 
   const stylesEntry = zip.file('word/styles.xml');
@@ -497,23 +606,94 @@ export async function parseDocxHighFidelity(params: {
     return merged;
   };
 
-  // 4. Parse word/numbering.xml (ordered vs bullet lists)
-  const abstractNumFmt = new Map<string, boolean>();
-  const numOrderedMap = new Map<string, boolean>();
+  // 4. Parse word/numbering.xml (full multi-level ordered vs bullet & listStyleType per ilvl)
+  interface NumLevelInfo {
+    ordered: boolean;
+    listStyle?: string;
+  }
+  const mapNumFmtToCss = (fmt: string): NumLevelInfo => {
+    const f = fmt.toLowerCase();
+    if (f === 'bullet' || f === 'none') return { ordered: false };
+    if (f === 'lowerletter') return { ordered: true, listStyle: 'lower-alpha' };
+    if (f === 'upperletter') return { ordered: true, listStyle: 'upper-alpha' };
+    if (f === 'lowerroman') return { ordered: true, listStyle: 'lower-roman' };
+    if (f === 'upperroman') return { ordered: true, listStyle: 'upper-roman' };
+    return { ordered: true, listStyle: 'decimal' };
+  };
+  const abstractNumLevels = new Map<string, Map<number, NumLevelInfo>>();
+  const numLevelMap = new Map<string, Map<number, NumLevelInfo>>();
   const numberingEntry = zip.file('word/numbering.xml');
   if (numberingEntry) {
     const numTree = parseXmlTree(await numberingEntry.async('string'));
     for (const abs of findChildren(numTree, 'abstractNum')) {
       const id = abs.attrs.abstractNumId;
-      const lvl0 = findChildren(abs, 'lvl')[0];
-      const fmt = findChild(lvl0, 'numFmt')?.attrs.val ?? 'bullet';
-      if (id) abstractNumFmt.set(id, fmt !== 'bullet' && fmt !== 'none');
+      if (!id) continue;
+      const lvlMap = new Map<number, NumLevelInfo>();
+      for (const lvl of findChildren(abs, 'lvl')) {
+        const ilvl = Number(lvl.attrs.ilvl ?? 0);
+        const fmt = findChild(lvl, 'numFmt')?.attrs.val ?? 'bullet';
+        lvlMap.set(Number.isFinite(ilvl) ? ilvl : 0, mapNumFmtToCss(fmt));
+      }
+      abstractNumLevels.set(id, lvlMap);
     }
     for (const num of findChildren(numTree, 'num')) {
       const numId = num.attrs.numId;
       const absRef = findChild(num, 'abstractNumId')?.attrs.val;
-      if (numId && absRef && abstractNumFmt.has(absRef)) {
-        numOrderedMap.set(numId, abstractNumFmt.get(absRef)!);
+      if (numId && absRef && abstractNumLevels.has(absRef)) {
+        numLevelMap.set(numId, abstractNumLevels.get(absRef)!);
+      }
+    }
+  }
+
+  // 4b. Parse word/footnotes.xml (collect real footnote bodies, skipping separator ids -1/0)
+  const footnotesMap = new Map<string, string>();
+  const footnotesEntry = zip.file('word/footnotes.xml');
+  if (footnotesEntry) {
+    const fnTree = parseXmlTree(await footnotesEntry.async('string'));
+    for (const fn of findChildren(fnTree, 'footnote')) {
+      const id = fn.attrs.id;
+      const fnType = (fn.attrs.type ?? '').toLowerCase();
+      if (!id || fnType === 'separator' || fnType === 'continuationseparator' || Number(id) <= 0) continue;
+      const collectText = (n: XmlNode): string =>
+        n.local === 't' ? n.text : n.children.map(collectText).join('');
+      const txt = findChildren(fn, 'p')
+        .map((p) => collectText(p).trim())
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+      if (txt) footnotesMap.set(id, txt);
+    }
+  }
+  const referencedFootnotes: Array<{ id: string; num: number; text: string }> = [];
+  const seenFootnoteIds = new Set<string>();
+
+  // 4c. Parse document headers & footers (first/default) so critical metadata is never lost
+  const extractPartTextLines = async (partName: string): Promise<string[]> => {
+    const entry = zip.file(partName);
+    if (!entry) return [];
+    const tree = parseXmlTree(await entry.async('string'));
+    const collectText = (n: XmlNode): string => {
+      if (n.local === 't') return n.text;
+      if (n.local === 'instrText') return '';
+      return n.children.map(collectText).join('');
+    };
+    const out: string[] = [];
+    for (const p of findChildren(tree, 'p')) {
+      const txt = collectText(p).replace(/\s+/g, ' ').trim();
+      if (txt) out.push(txt);
+    }
+    return out;
+  };
+  const headerTexts: string[] = [];
+  const footerTexts: string[] = [];
+  for (const name of Object.keys(zip.files).sort()) {
+    if (/^word\/header\d+\.xml$/i.test(name)) {
+      for (const line of await extractPartTextLines(name)) {
+        if (!headerTexts.includes(line)) headerTexts.push(line);
+      }
+    } else if (/^word\/footer\d+\.xml$/i.test(name)) {
+      for (const line of await extractPartTextLines(name)) {
+        if (!footerTexts.includes(line)) footerTexts.push(line);
       }
     }
   }
@@ -574,24 +754,32 @@ export async function parseDocxHighFidelity(params: {
     }
   };
 
-  // 6. Paragraph extractor returning rich runs, embedded images & page-break flags
+  // 6. Paragraph extractor returning rich runs, embedded images, DrawingML textBoxes & page-break flags
   const extractParagraphContent = async (
     pNode: XmlNode,
     paraStyle: DocxStyleDef | undefined,
   ): Promise<{
     runs: RichInlineRun[];
     images: Array<{ src: string; width?: number; height?: number }>;
+    textBoxes: Array<{ text: string; bgColor?: string; borderColor?: string }>;
     hasPageBreakBefore: boolean;
     hasPageBreakAfter: boolean;
   }> => {
     const pPr = findChild(pNode, 'pPr');
-    let hasPageBreakBefore = flagEnabled(pPr, 'pageBreakBefore') === true;
+    let hasPageBreakBefore = (flagEnabled(pPr, 'pageBreakBefore') ?? paraStyle?.pageBreakBefore) === true;
     let hasPageBreakAfter = false;
     const runs: RichInlineRun[] = [];
     const images: Array<{ src: string; width?: number; height?: number }> = [];
+    const textBoxes: Array<{ text: string; bgColor?: string; borderColor?: string }> = [];
 
     const visit = async (container: XmlNode, activeHref?: string) => {
       for (const child of container.children) {
+        if (child.local === 'AlternateContent') {
+          // Prefer <mc:Choice> over <mc:Fallback> so DrawingML shapes/textboxes are never duplicated
+          const choice = findChild(child, 'Choice') ?? findChild(child, 'Fallback');
+          if (choice) await visit(choice, activeHref);
+          continue;
+        }
         if (child.local === 'hyperlink') {
           const rid = child.attrs['r:id'] ?? child.attrs.id;
           const rel = rid ? relsMap.get(rid) : undefined;
@@ -601,6 +789,17 @@ export async function parseDocxHighFidelity(params: {
         }
         if (child.local === 'sdt' || child.local === 'sdtContent' || child.local === 'ins' || child.local === 'smartTag') {
           await visit(child, activeHref);
+          continue;
+        }
+        if (child.local === 'oMath' || child.local === 'oMathPara') {
+          const mathText = extractOmmlText(child).replace(/\s+/g, ' ').trim();
+          if (mathText) {
+            runs.push({
+              text: ` ${mathText} `,
+              italic: true,
+              fontFamily: 'Cambria Math, Times New Roman, serif',
+            });
+          }
           continue;
         }
         if (child.local !== 'r') continue;
@@ -642,6 +841,37 @@ export async function parseDocxHighFidelity(params: {
             text += rc.text;
           } else if (rc.local === 'tab') {
             text += '    ';
+          } else if (rc.local === 'footnoteReference') {
+            const fnId = rc.attrs.id;
+            if (fnId && footnotesMap.has(fnId)) {
+              if (!seenFootnoteIds.has(fnId)) {
+                seenFootnoteIds.add(fnId);
+                referencedFootnotes.push({
+                  id: fnId,
+                  num: referencedFootnotes.length + 1,
+                  text: footnotesMap.get(fnId)!,
+                });
+              }
+              const fnNum = referencedFootnotes.find((f) => f.id === fnId)?.num ?? Number(fnId);
+              if (text) {
+                runs.push({
+                  text,
+                  bold: bold || undefined,
+                  italic: italic || undefined,
+                  underline: underline || undefined,
+                  strike: strike || undefined,
+                  superscript: superscript || undefined,
+                  subscript: subscript || undefined,
+                  color,
+                  backgroundColor,
+                  fontSize,
+                  fontFamily: fontFamily && fontFamily !== defaultRunFontFamily ? fontFamily : undefined,
+                  href: activeHref,
+                });
+                text = '';
+              }
+              runs.push({ text: `[${fnNum}]`, superscript: true, color: '#2563EB' });
+            }
           } else if (rc.local === 'br') {
             if (rc.attrs.type === 'page') {
               hasPageBreakAfter = true;
@@ -657,6 +887,23 @@ export async function parseDocxHighFidelity(params: {
             if (runs.length === 0 && text.length === 0) hasPageBreakBefore = true;
             else hasPageBreakAfter = true;
           } else if (rc.local === 'drawing' || rc.local === 'pict') {
+            // Check DrawingML / VML floating textbox (<w:txbxContent>) before blip lookup
+            const txbx = findFirstDesc(rc, 'txbxContent');
+            if (txbx) {
+              const collectTxbx = (n: XmlNode): string =>
+                n.local === 't' ? n.text : n.children.map(collectTxbx).join('');
+              const boxText = findChildren(txbx, 'p')
+                .map((p) => collectTxbx(p).trim())
+                .filter(Boolean)
+                .join('\n')
+                .trim();
+              if (boxText) {
+                const spPr = findFirstDesc(rc, 'spPr');
+                const bgColor = normalizeHex(findChild(findChild(spPr, 'solidFill'), 'srgbClr')?.attrs.val) ?? '#FEF3C7';
+                const borderColor = normalizeHex(findChild(findChild(findChild(spPr, 'ln'), 'solidFill'), 'srgbClr')?.attrs.val) ?? '#D97706';
+                textBoxes.push({ text: boxText, bgColor, borderColor });
+              }
+            }
             // Embedded Word image (<a:blip r:embed="..."/> or <v:imagedata r:id="..."/>)
             const blip = findFirstDesc(rc, 'blip');
             const imgData = findFirstDesc(rc, 'imagedata');
@@ -699,30 +946,83 @@ export async function parseDocxHighFidelity(params: {
     };
 
     await visit(pNode);
-    return { runs, images, hasPageBreakBefore, hasPageBreakAfter };
+    return { runs, images, textBoxes, hasPageBreakBefore, hasPageBreakAfter };
   };
 
-  // 7. Walk body children preserving headings, lists, images, page breaks & merged shaded tables
+  // 7. Walk body children preserving headings, nested lists, images, textboxes, page breaks & nested shaded/bordered tables
   const docTree = parseXmlTree(await docEntry.async('string'));
   const body = findChild(docTree, 'body') ?? docTree;
 
   const elements: Y.XmlElement[] = [];
   let tableCount = 0;
-  let pendingList: { ordered: boolean; items: Array<{ runs: RichInlineRun[]; attrs: ParagraphStyleAttrs }> } | null =
-    null;
+
+  // Render document header text cleanly at top when present
+  if (headerTexts.length > 0) {
+    elements.push(
+      makeRichParagraph(
+        [{ text: headerTexts[0], color: '#64748B', fontSize: '12px' }],
+        { textAlign: 'right', marginBottom: 12, borderBottom: '1px solid #E2E8F0' },
+      ),
+    );
+  }
+
+  interface PendingListItem {
+    runs: RichInlineRun[];
+    attrs: ParagraphStyleAttrs;
+    level: number;
+    ordered: boolean;
+    listStyle?: string;
+  }
+  let pendingListItems: PendingListItem[] = [];
 
   const flushList = () => {
-    if (pendingList && pendingList.items.length > 0) {
-      const list = new Y.XmlElement(pendingList.ordered ? 'orderedList' : 'bulletList');
-      const items = pendingList.items.map((item) => {
-        const li = new Y.XmlElement('listItem');
-        li.insert(0, [makeRichParagraph(item.runs, item.attrs)]);
-        return li;
-      });
-      list.insert(0, items);
-      elements.push(list);
-    }
-    pendingList = null;
+    if (pendingListItems.length === 0) return;
+
+    const buildNestedLists = (
+      items: PendingListItem[],
+      startIdx: number,
+      baseLevel: number,
+    ): { nodes: Y.XmlElement[]; nextIdx: number } => {
+      const nodes: Y.XmlElement[] = [];
+      let i = startIdx;
+      while (i < items.length) {
+        const cur = items[i];
+        if (cur.level < baseLevel) break;
+        const groupOrdered = cur.ordered;
+        const groupListStyle = cur.listStyle;
+        const listEl = new Y.XmlElement(groupOrdered ? 'orderedList' : 'bulletList');
+        if (groupOrdered && groupListStyle && groupListStyle !== 'decimal') {
+          listEl.setAttribute('listStyleType', groupListStyle);
+        }
+        const liNodes: Y.XmlElement[] = [];
+        while (i < items.length && items[i].level === baseLevel && items[i].ordered === groupOrdered) {
+          const item = items[i];
+          const li = new Y.XmlElement('listItem');
+          const liChildren: Y.XmlElement[] = [makeRichParagraph(item.runs, item.attrs)];
+          i++;
+          if (i < items.length && items[i].level > baseLevel) {
+            const sub = buildNestedLists(items, i, items[i].level);
+            liChildren.push(...sub.nodes);
+            i = sub.nextIdx;
+          }
+          li.insert(0, liChildren);
+          liNodes.push(li);
+        }
+        if (liNodes.length > 0) {
+          listEl.insert(0, liNodes);
+          nodes.push(listEl);
+        } else {
+          // Guard against unexpected level jump
+          i++;
+        }
+      }
+      return { nodes, nextIdx: i };
+    };
+
+    const minLevel = Math.min(...pendingListItems.map((it) => it.level));
+    const built = buildNestedLists(pendingListItems, 0, minLevel);
+    elements.push(...built.nodes);
+    pendingListItems = [];
   };
 
   const buildParagraphAttrs = (
@@ -733,15 +1033,157 @@ export async function parseDocxHighFidelity(params: {
     const align = pProps.align ?? style?.align;
     const indent = pProps.indentLeftPx ?? style?.indentLeftPx;
     const firstLineIndent = pProps.firstLinePx ?? style?.firstLinePx;
-    const lineHeightNum = pProps.lineHeight ?? style?.lineHeight;
+    const lineHeight = pProps.lineHeight ?? style?.lineHeight;
     return {
       textAlign: align,
-      indent,
-      firstLineIndent,
-      lineHeight: lineHeightNum ? String(lineHeightNum) : undefined,
+      indent: indent && indent > 0 ? indent : undefined,
+      firstLineIndent: firstLineIndent && firstLineIndent > 0 ? firstLineIndent : undefined,
+      lineHeight,
       marginTop: pProps.spaceBeforePx ?? style?.spaceBeforePx,
       marginBottom: pProps.spaceAfterPx ?? style?.spaceAfterPx,
+      backgroundColor: pProps.backgroundColor ?? style?.backgroundColor,
+      borderBottom: pProps.borderBottom ?? style?.borderBottom,
     };
+  };
+
+  const buildTableElement = async (tblNode: XmlNode): Promise<Y.XmlElement | null> => {
+    tableCount++;
+    const trNodes = findChildren(tblNode, 'tr');
+    if (trNodes.length === 0) return null;
+
+    const tblPr = findChild(tblNode, 'tblPr');
+    const tblBorders = findChild(tblPr, 'tblBorders');
+    const tblTopCss = parseWordBorderCss(findChild(tblBorders, 'top'));
+    const tblBottomCss = parseWordBorderCss(findChild(tblBorders, 'bottom'));
+    const tblLeftCss = parseWordBorderCss(findChild(tblBorders, 'left'));
+    const tblRightCss = parseWordBorderCss(findChild(tblBorders, 'right'));
+    const tblInsideHCss = parseWordBorderCss(findChild(tblBorders, 'insideH'));
+    const tblInsideVCss = parseWordBorderCss(findChild(tblBorders, 'insideV'));
+
+    // Grid tracking for vertical merges (w:vMerge) and horizontal spans (w:gridSpan)
+    interface CellSpec {
+      isHeader: boolean;
+      colspan: number;
+      rowspan: number;
+      bgColor?: string;
+      borderTop?: string;
+      borderRight?: string;
+      borderBottom?: string;
+      borderLeft?: string;
+      hidden: boolean;
+      vMergeStart?: boolean;
+      vMergeContinue?: boolean;
+      colStart: number;
+      paragraphs: Y.XmlElement[];
+    }
+
+    const rowSpecs: CellSpec[][] = [];
+    for (let rIdx = 0; rIdx < trNodes.length; rIdx++) {
+      const tr = trNodes[rIdx];
+      const trPr = findChild(tr, 'trPr');
+      const isHeaderRow = rIdx === 0 || Boolean(findChild(trPr, 'tblHeader'));
+      const tcNodes = findChildren(tr, 'tc');
+      const cells: CellSpec[] = [];
+      let colCursor = 0;
+
+      for (let cIdx = 0; cIdx < tcNodes.length; cIdx++) {
+        const tc = tcNodes[cIdx];
+        const tcPr = findChild(tc, 'tcPr');
+        const gridSpanVal = Number(findChild(tcPr, 'gridSpan')?.attrs.val ?? 1);
+        const colspan = Number.isFinite(gridSpanVal) && gridSpanVal > 1 ? gridSpanVal : 1;
+        const vMergeNode = findChild(tcPr, 'vMerge');
+        const vMergeStart = Boolean(vMergeNode && vMergeNode.attrs.val === 'restart');
+        const vMergeContinue = Boolean(vMergeNode && vMergeNode.attrs.val !== 'restart');
+        const bgColor = normalizeHex(findChild(tcPr, 'shd')?.attrs.fill);
+
+        const tcBorders = findChild(tcPr, 'tcBorders');
+        const borderTop = parseWordBorderCss(findChild(tcBorders, 'top')) ?? (rIdx === 0 ? tblTopCss : tblInsideHCss);
+        const borderBottom = parseWordBorderCss(findChild(tcBorders, 'bottom')) ?? (rIdx === trNodes.length - 1 ? tblBottomCss : tblInsideHCss);
+        const borderLeft = parseWordBorderCss(findChild(tcBorders, 'left')) ?? (cIdx === 0 ? tblLeftCss : tblInsideVCss);
+        const borderRight = parseWordBorderCss(findChild(tcBorders, 'right')) ?? (cIdx === tcNodes.length - 1 ? tblRightCss : tblInsideVCss);
+
+        const cellBlocks: Y.XmlElement[] = [];
+        for (const tcChild of tc.children) {
+          if (tcChild.local === 'p') {
+            const cpPr = findChild(tcChild, 'pPr');
+            const cStyle = resolveStyle(findChild(cpPr, 'pStyle')?.attrs.val);
+            const cAttrs = buildParagraphAttrs(cpPr, cStyle);
+            const ext = await extractParagraphContent(tcChild, cStyle);
+            for (const img of ext.images) {
+              cellBlocks.push(makeDocImageNode({ src: img.src, width: img.width ? Math.min(280, img.width) : undefined }));
+            }
+            if (ext.runs.length > 0 || cellBlocks.length === 0) {
+              cellBlocks.push(makeRichParagraph(ext.runs, cAttrs));
+            }
+          } else if (tcChild.local === 'tbl') {
+            // Preserve nested OOXML tables recursively inside tableCell!
+            const nestedTbl = await buildTableElement(tcChild);
+            if (nestedTbl) cellBlocks.push(nestedTbl);
+          }
+        }
+        if (cellBlocks.length === 0) cellBlocks.push(makeRichParagraph([]));
+
+        cells.push({
+          isHeader: isHeaderRow,
+          colspan,
+          rowspan: 1,
+          bgColor,
+          borderTop,
+          borderRight,
+          borderBottom,
+          borderLeft,
+          hidden: vMergeContinue,
+          vMergeStart,
+          vMergeContinue,
+          colStart: colCursor,
+          paragraphs: cellBlocks,
+        });
+        colCursor += colspan;
+      }
+      rowSpecs.push(cells);
+    }
+
+    // Compute exact rowspan for vertical merges
+    for (let r = 0; r < rowSpecs.length; r++) {
+      for (const cell of rowSpecs[r]) {
+        if (!cell.vMergeStart || cell.hidden) continue;
+        let span = 1;
+        while (r + span < rowSpecs.length) {
+          const below = rowSpecs[r + span].find((c) => c.colStart === cell.colStart);
+          if (below && below.vMergeContinue) {
+            span++;
+          } else {
+            break;
+          }
+        }
+        cell.rowspan = span;
+      }
+    }
+
+    const table = new Y.XmlElement('table');
+    const rowEls: Y.XmlElement[] = [];
+    for (const cells of rowSpecs) {
+      const visible = cells.filter((c) => !c.hidden);
+      if (visible.length === 0) continue;
+      const trEl = new Y.XmlElement('tableRow');
+      const tdEls = visible.map((c) => {
+        const td = new Y.XmlElement(c.isHeader ? 'tableHeader' : 'tableCell');
+        if (c.colspan > 1) td.setAttribute('colspan', c.colspan as unknown as string);
+        if (c.rowspan > 1) td.setAttribute('rowspan', c.rowspan as unknown as string);
+        if (c.bgColor) td.setAttribute('backgroundColor', c.bgColor);
+        if (c.borderTop) td.setAttribute('borderTop', c.borderTop);
+        if (c.borderRight) td.setAttribute('borderRight', c.borderRight);
+        if (c.borderBottom) td.setAttribute('borderBottom', c.borderBottom);
+        if (c.borderLeft) td.setAttribute('borderLeft', c.borderLeft);
+        td.insert(0, c.paragraphs);
+        return td;
+      });
+      trEl.insert(0, tdEls);
+      rowEls.push(trEl);
+    }
+    if (rowEls.length === 0) return null;
+    table.insert(0, rowEls);
+    return table;
   };
 
   const processBlockNode = async (child: XmlNode) => {
@@ -762,8 +1204,12 @@ export async function parseDocxHighFidelity(params: {
       const numPr = findChild(pPr, 'numPr');
       const pAttrs = buildParagraphAttrs(pPr, paraStyle);
       const extracted = await extractParagraphContent(child, paraStyle);
+      // Section break inside pPr implies a page break after this paragraph
+      if (findChild(pPr, 'sectPr')) {
+        extracted.hasPageBreakAfter = true;
+      }
 
-      if (extracted.hasPageBreakBefore) {
+      if (extracted.hasPageBreakBefore && elements.length > 0) {
         flushList();
         elements.push(makePageBreakNode());
       }
@@ -797,20 +1243,45 @@ export async function parseDocxHighFidelity(params: {
           elements.push(makeRichHeading(headingLevel, extracted.runs, pAttrs));
         } else if (numPr) {
           const numId = findChild(numPr, 'numId')?.attrs.val ?? '';
-          const ordered = numOrderedMap.get(numId) ?? false;
-          if (!pendingList || pendingList.ordered !== ordered) {
-            flushList();
-            pendingList = { ordered, items: [] };
-          }
-          pendingList.items.push({ runs: extracted.runs, attrs: pAttrs });
+          const ilvlRaw = Number(findChild(numPr, 'ilvl')?.attrs.val ?? 0);
+          const level = Number.isFinite(ilvlRaw) && ilvlRaw >= 0 ? Math.min(6, ilvlRaw) : 0;
+          const lvlMap = numLevelMap.get(numId);
+          const lvlInfo = lvlMap?.get(level) ?? lvlMap?.get(0) ?? { ordered: false };
+          pendingListItems.push({
+            runs: extracted.runs,
+            attrs: pAttrs,
+            level,
+            ordered: lvlInfo.ordered,
+            listStyle: lvlInfo.listStyle,
+          });
         } else {
           flushList();
           elements.push(makeRichParagraph(extracted.runs, pAttrs));
         }
-      } else if (extracted.images.length === 0 && !extracted.hasPageBreakAfter && !extracted.hasPageBreakBefore) {
+      } else if (
+        extracted.images.length === 0 &&
+        extracted.textBoxes.length === 0 &&
+        !extracted.hasPageBreakAfter &&
+        !extracted.hasPageBreakBefore
+      ) {
         // Preserve intentional blank spacing paragraph if document isn't empty
-        if (elements.length > 0 && !pendingList) {
+        if (elements.length > 0 && pendingListItems.length === 0) {
           elements.push(makeRichParagraph([], pAttrs));
+        }
+      }
+
+      // Render extracted DrawingML floating textboxes as distinct shaded callout blocks
+      if (extracted.textBoxes.length > 0) {
+        flushList();
+        for (const tb of extracted.textBoxes) {
+          elements.push(
+            makeRichParagraph([{ text: tb.text, bold: true, color: '#78350F' }], {
+              backgroundColor: tb.bgColor,
+              borderColor: tb.borderColor,
+              marginTop: 8,
+              marginBottom: 8,
+            }),
+          );
         }
       }
 
@@ -823,112 +1294,8 @@ export async function parseDocxHighFidelity(params: {
 
     if (child.local === 'tbl') {
       flushList();
-      tableCount++;
-      const trNodes = findChildren(child, 'tr');
-      if (trNodes.length === 0) return;
-
-      // Grid tracking for vertical merges (w:vMerge) and horizontal spans (w:gridSpan)
-      interface CellSpec {
-        isHeader: boolean;
-        colspan: number;
-        rowspan: number;
-        bgColor?: string;
-        hidden: boolean;
-        vMergeStart?: boolean;
-        vMergeContinue?: boolean;
-        colStart: number;
-        paragraphs: Y.XmlElement[];
-      }
-
-      const rowSpecs: CellSpec[][] = [];
-      for (let rIdx = 0; rIdx < trNodes.length; rIdx++) {
-        const tr = trNodes[rIdx];
-        const trPr = findChild(tr, 'trPr');
-        const isHeaderRow = rIdx === 0 || Boolean(findChild(trPr, 'tblHeader'));
-        const tcNodes = findChildren(tr, 'tc');
-        const cells: CellSpec[] = [];
-        let colCursor = 0;
-
-        for (const tc of tcNodes) {
-          const tcPr = findChild(tc, 'tcPr');
-          const gridSpanVal = Number(findChild(tcPr, 'gridSpan')?.attrs.val ?? 1);
-          const colspan = Number.isFinite(gridSpanVal) && gridSpanVal > 1 ? gridSpanVal : 1;
-          const vMergeNode = findChild(tcPr, 'vMerge');
-          const vMergeStart = Boolean(vMergeNode && vMergeNode.attrs.val === 'restart');
-          const vMergeContinue = Boolean(vMergeNode && vMergeNode.attrs.val !== 'restart');
-          const bgColor = normalizeHex(findChild(tcPr, 'shd')?.attrs.fill);
-
-          const cellBlocks: Y.XmlElement[] = [];
-          for (const tcChild of tc.children) {
-            if (tcChild.local === 'p') {
-              const cpPr = findChild(tcChild, 'pPr');
-              const cStyle = resolveStyle(findChild(cpPr, 'pStyle')?.attrs.val);
-              const cAttrs = buildParagraphAttrs(cpPr, cStyle);
-              const ext = await extractParagraphContent(tcChild, cStyle);
-              for (const img of ext.images) {
-                cellBlocks.push(makeDocImageNode({ src: img.src, width: img.width ? Math.min(280, img.width) : undefined }));
-              }
-              if (ext.runs.length > 0 || cellBlocks.length === 0) {
-                cellBlocks.push(makeRichParagraph(ext.runs, cAttrs));
-              }
-            }
-          }
-          if (cellBlocks.length === 0) cellBlocks.push(makeRichParagraph([]));
-
-          cells.push({
-            isHeader: isHeaderRow,
-            colspan,
-            rowspan: 1,
-            bgColor,
-            hidden: vMergeContinue,
-            vMergeStart,
-            vMergeContinue,
-            colStart: colCursor,
-            paragraphs: cellBlocks,
-          });
-          colCursor += colspan;
-        }
-        rowSpecs.push(cells);
-      }
-
-      // Compute exact rowspan for vertical merges
-      for (let r = 0; r < rowSpecs.length; r++) {
-        for (const cell of rowSpecs[r]) {
-          if (!cell.vMergeStart || cell.hidden) continue;
-          let span = 1;
-          while (r + span < rowSpecs.length) {
-            const below = rowSpecs[r + span].find((c) => c.colStart === cell.colStart);
-            if (below && below.vMergeContinue) {
-              span++;
-            } else {
-              break;
-            }
-          }
-          cell.rowspan = span;
-        }
-      }
-
-      const table = new Y.XmlElement('table');
-      const rowEls: Y.XmlElement[] = [];
-      for (const cells of rowSpecs) {
-        const visible = cells.filter((c) => !c.hidden);
-        if (visible.length === 0) continue;
-        const trEl = new Y.XmlElement('tableRow');
-        const tdEls = visible.map((c) => {
-          const td = new Y.XmlElement(c.isHeader ? 'tableHeader' : 'tableCell');
-          if (c.colspan > 1) td.setAttribute('colspan', c.colspan as unknown as string);
-          if (c.rowspan > 1) td.setAttribute('rowspan', c.rowspan as unknown as string);
-          if (c.bgColor) td.setAttribute('backgroundColor', c.bgColor);
-          td.insert(0, c.paragraphs);
-          return td;
-        });
-        trEl.insert(0, tdEls);
-        rowEls.push(trEl);
-      }
-      if (rowEls.length > 0) {
-        table.insert(0, rowEls);
-        elements.push(table);
-      }
+      const tblEl = await buildTableElement(child);
+      if (tblEl) elements.push(tblEl);
     }
   };
 
@@ -936,6 +1303,27 @@ export async function parseDocxHighFidelity(params: {
     await processBlockNode(child);
   }
   flushList();
+
+  // Append referenced footnotes & document footers cleanly at bottom of document
+  if (referencedFootnotes.length > 0) {
+    for (let fi = 0; fi < referencedFootnotes.length; fi++) {
+      const fn = referencedFootnotes[fi];
+      elements.push(
+        makeRichParagraph(
+          [{ text: `[${fn.num}] ${fn.text}`, color: '#475569', fontSize: '12px' }],
+          { marginTop: fi === 0 ? 18 : 4, ...(fi === 0 ? { borderBottom: 'none' } : {}) },
+        ),
+      );
+    }
+  }
+  if (footerTexts.length > 0) {
+    elements.push(
+      makeRichParagraph(
+        [{ text: footerTexts[0], color: '#64748B', fontSize: '12px' }],
+        { textAlign: 'center', marginTop: 16 },
+      ),
+    );
+  }
 
   if (elements.length === 0) {
     elements.push(makeRichParagraph([]));

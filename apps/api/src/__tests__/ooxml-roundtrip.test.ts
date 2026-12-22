@@ -230,4 +230,168 @@ describe('Offline OOXML Importers & Compatibility Warnings', () => {
     expect(slides[0].notes).toContain('Remember to demo live rollback');
     expect(extractPlainTextExcerpt(ydoc)).toContain('CTO Review Deck');
   });
+
+  it('prevents Yjs mark bleeding and preserves nested tables, OMML math, multi-level lists, and textboxes in .docx', async () => {
+    const zip = new JSZip();
+    zip.file(
+      'word/styles.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:style w:type="paragraph" w:styleId="BreakHeading">
+          <w:name w:val="Heading 1"/>
+          <w:pPr><w:pageBreakBefore/></w:pPr>
+        </w:style>
+      </w:styles>`,
+    );
+    zip.file(
+      'word/numbering.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:abstractNum w:abstractNumId="1">
+          <w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl>
+          <w:lvl w:ilvl="1"><w:numFmt w:val="lowerLetter"/></w:lvl>
+          <w:lvl w:ilvl="2"><w:numFmt w:val="bullet"/></w:lvl>
+        </w:abstractNum>
+        <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+      </w:numbering>`,
+    );
+    zip.file(
+      'word/footnotes.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:footnote w:id="1"><w:p><w:r><w:t>Footnote body text</w:t></w:r></w:p></w:footnote>
+      </w:footnotes>`,
+    );
+    zip.file(
+      'word/document.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+        <w:body>
+          <w:p>
+            <w:r><w:rPr><w:strike/><w:highlight w:val="yellow"/></w:rPr><w:t>struck</w:t></w:r>
+            <w:r><w:t> plain tail</w:t></w:r>
+            <w:r><w:footnoteReference w:id="1"/></w:r>
+          </w:p>
+          <w:p><w:pPr><w:pStyle w:val="BreakHeading"/></w:pPr><w:r><w:t>Section Two</w:t></w:r></w:p>
+          <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Level 0</w:t></w:r></w:p>
+          <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Level 1</w:t></w:r></w:p>
+          <w:p><w:pPr><w:numPr><w:ilvl w:val="2"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Level 2</w:t></w:r></w:p>
+          <w:p>
+            <w:r><w:t>Formula: </w:t></w:r>
+            <m:oMath><m:r><m:t>x=</m:t></m:r><m:f><m:num><m:r><m:t>-b</m:t></m:r></m:num><m:den><m:r><m:t>2a</m:t></m:r></m:den></m:f></m:oMath>
+          </w:p>
+          <w:tbl>
+            <w:tr><w:tc>
+              <w:p><w:r><w:t>Outer</w:t></w:r></w:p>
+              <w:tbl><w:tr><w:tc><w:p><w:r><w:t>InnerCell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+            </w:tc></w:tr>
+          </w:tbl>
+        </w:body>
+      </w:document>`,
+    );
+    const buffer = await zip.generateAsync({ type: 'nodebuffer' });
+    const ydoc = new Y.Doc();
+    const parsed = await parseDocxHighFidelity({ ydoc, buffer });
+    const frag = ydoc.getXmlFragment(YDOC_ROOTS.PROSEMIRROR);
+    frag.insert(0, parsed.elements);
+
+    // 1. Mark bleeding prevented on first paragraph's Y.XmlText delta!
+    const firstP = frag.get(0) as Y.XmlElement;
+    const xmlText = firstP.get(0) as Y.XmlText;
+    const delta = xmlText.toDelta();
+    expect(delta[0].insert).toBe('struck');
+    expect(delta[0].attributes?.strike).toBeDefined();
+    expect(delta[1].insert).toBe(' plain tail');
+    expect(delta[1].attributes?.strike).toBeUndefined();
+    expect(delta[1].attributes?.textStyle).toBeUndefined();
+
+    // 2. Style-inherited pageBreakBefore, nested table, OMML math, multi-level list & footnote
+    // Note: Yjs XmlFragment.toString() serializes element names in lowercase (<pagebreak>, <bulletlist>)
+    const serialized = frag.toString();
+    expect(serialized).toContain('<pagebreak>');
+    expect(parsed.tableCount).toBe(2);
+    expect(serialized).toContain('InnerCell');
+    expect(serialized).toContain('x=(-b) / (2a)');
+    expect(serialized).toContain('listStyleType="lower-alpha"');
+    expect(serialized).toContain('<bulletlist>');
+    expect(serialized).toContain('Footnote body text');
+  });
+
+  it('imports .pptx ellipse without 9999px pill radius and parses multiLvlStrCache chart categories', async () => {
+    const zip = new JSZip();
+    zip.file(
+      'ppt/presentation.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+        <p:sldSz cx="9144000" cy="5143500"/>
+      </p:presentation>`,
+    );
+    zip.file(
+      'ppt/_rels/presentation.xml.rels',
+      `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>`,
+    );
+    zip.file(
+      'ppt/slides/slide1.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+        <p:cSld><p:spTree>
+          <p:sp>
+            <p:nvSpPr><p:cNvPr id="2" name="Oval"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+            <p:spPr><a:xfrm><a:off x="914400" y="914400"/><a:ext cx="2743200" cy="1371600"/></a:xfrm><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="10B981"/></a:solidFill></p:spPr>
+          </p:sp>
+          <p:graphicFrame>
+            <p:nvGraphicFramePr><p:cNvPr id="3" name="Chart"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+            <p:xfrm><a:off x="4572000" y="914400"/><a:ext cx="3657600" cy="2743200"/></p:xfrm>
+            <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rIdChart"/></a:graphicData></a:graphic>
+          </p:graphicFrame>
+        </p:spTree></p:cSld>
+      </p:sld>`,
+    );
+    zip.file(
+      'ppt/slides/_rels/slide1.xml.rels',
+      `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdChart" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/></Relationships>`,
+    );
+    zip.file(
+      'ppt/charts/chart1.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+        <c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser>
+          <c:idx val="0"/><c:order val="0"/>
+          <c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>Q1</c:v></c:pt></c:strCache></c:strRef></c:tx>
+          <c:cat><c:multiLvlStrRef><c:multiLvlStrCache><c:lvl><c:pt idx="0"><c:v>Word</c:v></c:pt><c:pt idx="1"><c:v>Excel</c:v></c:pt></c:lvl></c:multiLvlStrCache></c:multiLvlStrRef></c:cat>
+          <c:val><c:numRef><c:numCache><c:pt idx="0"><c:v>92</c:v></c:pt><c:pt idx="1"><c:v>96</c:v></c:pt></c:numCache></c:numRef></c:val>
+        </c:ser></c:barChart></c:plotArea><c:legend><c:legendPos val="b"/></c:legend></c:chart>
+      </c:chartSpace>`,
+    );
+    const buffer = await zip.generateAsync({ type: 'nodebuffer' });
+    const ydoc = new Y.Doc();
+    await populateSlideYDocFromPptxHighFidelity({ ydoc, buffer });
+    const slides = new SlidesYjsModel(ydoc).listSlides();
+    const ellipse = slides[0].elements.find((e) => e.shapeKind === 'ellipse');
+    const chartEl = slides[0].elements.find((e) => e.type === 'chart');
+    expect(ellipse).toBeDefined();
+    expect(ellipse?.borderRadius).toBeUndefined();
+    expect(chartEl?.chart?.categories).toEqual(['Word', 'Excel']);
+    expect(chartEl?.chart?.showLegend).toBe(true);
+  });
+
+  it('imports .xlsx <dxf> custom tableStyle solid fill when patternType is omitted', async () => {
+    const zip = new JSZip();
+    zip.file('xl/workbook.xml', `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>`);
+    zip.file('xl/_rels/workbook.xml.rels', `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`);
+    zip.file('xl/styles.xml', `<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/></border></borders><cellXfs count="1"><xf fontId="0" fillId="0" borderId="0"/></cellXfs><dxfs count="1"><dxf><fill><patternFill><bgColor rgb="FFF79646"/></patternFill></fill></dxf></dxfs><tableStyles count="1"><tableStyle name="CustomOrange" count="1"><tableStyleElement type="wholeTable" dxfId="0"/></tableStyle></tableStyles></styleSheet>`);
+    zip.file('xl/worksheets/sheet1.xml', `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Col1</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Val1</t></is></c></row></sheetData><tableParts count="1"><tablePart r:id="rIdT1"/></tableParts></worksheet>`);
+    zip.file('xl/worksheets/_rels/sheet1.xml.rels', `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdT1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>`);
+    zip.file('xl/tables/table1.xml', `<?xml version="1.0" encoding="UTF-8"?><table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="T1" displayName="T1" ref="A1:A2"><tableColumns count="1"><tableColumn id="1" name="Col1"/></tableColumns><tableStyleInfo name="CustomOrange" showRowStripes="1"/></table>`);
+    const buffer = await zip.generateAsync({ type: 'nodebuffer' });
+    const ydoc = new Y.Doc();
+    await populateSheetYDocFromXlsxHighFidelity({ ydoc, docId: 'test-dxf', title: 'DXF', buffer });
+    const snap = new UniverYjsModel(ydoc).toWorkbookSnapshot();
+    const sheet = snap.sheets[snap.sheetOrder[0]];
+    const styleId = sheet.cellData[1]?.[0]?.s;
+    expect(styleId).toBeDefined();
+    expect(snap.styles?.[styleId!]?.bg?.rgb).toBe('#F79646');
+  });
 });

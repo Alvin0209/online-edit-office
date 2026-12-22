@@ -174,8 +174,37 @@ function computeNiceAxisScale(
   explicitMin: number | undefined,
   explicitMax: number | undefined,
   reserveLabelHeadroom: boolean,
+  minDataVal?: number,
 ): { min: number; max: number; ticks: number[] } {
-  const min = explicitMin ?? 0;
+  const effectiveMax = Math.max(1, maxVal);
+  let min = explicitMin ?? 0;
+
+  // Microsoft Office / PowerPoint standard auto-scaling rule:
+  // When no explicit <c:min> is set and all positive series values cluster tightly above 5/6 of max
+  // (e.g. 85..99), Office auto-offsets the value axis minimum instead of anchoring at 0.
+  if (
+    explicitMin === undefined &&
+    minDataVal !== undefined &&
+    minDataVal > 0 &&
+    minDataVal > (effectiveMax * 5) / 6 &&
+    effectiveMax > minDataVal
+  ) {
+    const dataSpan = effectiveMax - minDataVal;
+    const rawStep = Math.max(dataSpan / 3, effectiveMax * 0.05);
+    const mag = Math.pow(10, Math.floor(Math.log10(rawStep || 1)));
+    const norm = rawStep / mag;
+    const step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * mag;
+    const autoMin = Math.max(0, Math.floor((minDataVal - step * 1.1) / step) * step);
+    const autoMax = explicitMax !== undefined && explicitMax > autoMin
+      ? explicitMax
+      : Math.ceil(effectiveMax / step) * step;
+    const ticks: number[] = [];
+    for (let v = autoMin; v <= autoMax + step * 0.01; v += step) {
+      ticks.push(Math.round(v * 1000) / 1000);
+    }
+    return { min: autoMin, max: autoMax, ticks };
+  }
+
   if (explicitMax !== undefined && explicitMax > min) {
     const span = explicitMax - min;
     const rawStep = span / 5;
@@ -189,7 +218,6 @@ function computeNiceAxisScale(
     return { min, max: explicitMax, ticks };
   }
 
-  const effectiveMax = Math.max(1, maxVal);
   // PowerPoint auto-scales horizontal bar charts with data max=100 to 120 (step 20)
   if (effectiveMax <= 100 && effectiveMax >= 50 && reserveLabelHeadroom) {
     return { min: 0, max: 120, ticks: [0, 20, 40, 60, 80, 100, 120] };
@@ -530,13 +558,19 @@ function SlideChartRenderer({
   }
 
   // Vertical Column / Line / Area Chart
+  const rawMin = allValues.length > 0 ? Math.min(...allValues) : 0;
+  const titleSz = titleFontSize ? Math.max(10, Math.min(20, titleFontSize)) : 12;
+  const legendFontSz = 9.5;
+  const hasHorizLegend = Boolean(showLegend && series.length > 0 && (legendPos === 'b' || legendPos === 't'));
+  const hasRightLegend = Boolean(showLegend && series.length > 0 && !hasHorizLegend);
+  const sideLegendW = hasRightLegend ? Math.min(100, Math.max(52, Math.max(...series.map((s) => estimateTextWidthPx(s.name, legendFontSz))) + 20)) : 0;
   const padLeft = 36;
-  const padRight = 14;
-  const padTop = title ? 26 : showDataLabels ? 18 : 10;
-  const padBottom = showLegend ? 38 : 24;
+  const padRight = hasRightLegend ? sideLegendW + 8 : 14;
+  const padTop = (title ? Math.ceil(titleSz * 1.45) + 6 : showDataLabels ? 18 : 10) + (hasHorizLegend && legendPos === 't' ? 18 : 0);
+  const padBottom = hasHorizLegend && legendPos === 'b' ? 40 : 24;
   const plotW = Math.max(40, w - padLeft - padRight);
   const plotH = Math.max(30, h - padTop - padBottom);
-  const scale = computeNiceAxisScale(rawMax, valMin, valMax, Boolean(showDataLabels));
+  const scale = computeNiceAxisScale(rawMax, valMin, valMax, Boolean(showDataLabels), rawMin);
   const span = Math.max(1e-6, scale.max - scale.min);
   const yOf = (val: number) => padTop + plotH - ((val - scale.min) / span) * plotH;
   const catCount = Math.max(1, categories.length);
@@ -546,6 +580,16 @@ function SlideChartRenderer({
   const barW = Math.max(4, (slotW * groupRatio) / sCount);
   const groupW = barW * sCount;
 
+  const horizLegendItems = hasHorizLegend
+    ? series.map((ser, sIdx) => ({
+        idx: sIdx,
+        name: ser.name,
+        color: ser.color ?? '#087E8B',
+        itemW: Math.ceil(12 + estimateTextWidthPx(ser.name, legendFontSz) + 12),
+      }))
+    : [];
+  const horizLegendTotalW = horizLegendItems.reduce((sum, it) => sum + it.itemW, 0) - 10;
+
   return (
     <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} style={{ display: 'block', fontFamily: FONT_FALLBACK }}>
       {bgColor && bgColor !== 'transparent' && <rect x={0} y={0} width={w} height={h} fill={bgColor} />}
@@ -553,7 +597,7 @@ function SlideChartRenderer({
         <rect x={padLeft} y={padTop} width={plotW} height={plotH} fill={plotBgColor} />
       )}
       {title && (
-        <text x={w / 2} y={16} textAnchor="middle" fill="#1E293B" fontSize={12} fontWeight={700}>
+        <text x={w / 2} y={Math.round(titleSz * 1.15)} textAnchor="middle" fill={titleColor ?? '#1E293B'} fontSize={titleSz} fontWeight={500}>
           {title}
         </text>
       )}
@@ -639,6 +683,38 @@ function SlideChartRenderer({
       )}
       <line x1={padLeft} y1={padTop} x2={padLeft} y2={padTop + plotH} stroke={axisColor} strokeWidth={1} />
       <line x1={padLeft} y1={padTop + plotH} x2={padLeft + plotW} y2={padTop + plotH} stroke={axisColor} strokeWidth={1} />
+      {hasHorizLegend && (() => {
+        let cursorX = Math.max(6, (w - horizLegendTotalW) / 2);
+        const ly = legendPos === 't' ? (title ? Math.ceil(titleSz * 1.45) + 4 : 4) : h - 16;
+        return (
+          <g transform={`translate(0, ${ly})`}>
+            {horizLegendItems.map((it) => {
+              const x0 = cursorX;
+              cursorX += it.itemW;
+              return (
+                <g key={`leg_${it.idx}`} transform={`translate(${x0}, 0)`}>
+                  <rect x={0} y={2} width={8} height={8} rx={1} fill={it.color} />
+                  <text x={12} y={9.5} fill={catLabelColor} fontSize={legendFontSz}>
+                    {it.name}
+                  </text>
+                </g>
+              );
+            })}
+          </g>
+        );
+      })()}
+      {hasRightLegend && (
+        <g transform={`translate(${padLeft + plotW + 10}, ${padTop + 8})`}>
+          {series.map((ser, sIdx) => (
+            <g key={`rleg_${sIdx}`} transform={`translate(0, ${sIdx * 16})`}>
+              <rect x={0} y={2} width={8} height={8} rx={1} fill={ser.color ?? '#087E8B'} />
+              <text x={12} y={9.5} fill={catLabelColor} fontSize={legendFontSz}>
+                {ser.name}
+              </text>
+            </g>
+          ))}
+        </g>
+      )}
     </svg>
   );
 }
@@ -826,7 +902,7 @@ function SlideSurfaceImpl({
     backgroundImage: page.backgroundImageUrl
       ? `url(${page.backgroundImageUrl})`
       : page.backgroundGradient,
-    backgroundSize: 'cover',
+    backgroundSize: page.backgroundImageUrl ? '100% 100%' : 'cover',
     backgroundPosition: 'center',
     fontFamily: FONT_FALLBACK,
   };
@@ -1012,6 +1088,12 @@ function SlideSurfaceImpl({
           if (el.type === 'image' && el.imageUrl) {
             const crop = el.imageCrop;
             let imgStyle: React.CSSProperties;
+            const imgRadius =
+              el.shapeKind === 'ellipse'
+                ? '50%'
+                : el.borderRadius
+                  ? `${el.borderRadius}px`
+                  : undefined;
             if (crop) {
               const visW = Math.max(0.02, 1 - crop.left - crop.right);
               const visH = Math.max(0.02, 1 - crop.top - crop.bottom);
@@ -1031,7 +1113,7 @@ function SlideSurfaceImpl({
                 width: '100%',
                 height: '100%',
                 objectFit: el.imageFit ?? 'fill',
-                borderRadius: el.borderRadius ? `${el.borderRadius}px` : undefined,
+                borderRadius: imgRadius,
                 display: 'block',
               };
             }
@@ -1048,7 +1130,7 @@ function SlideSurfaceImpl({
                   height: `${el.h}px`,
                   backgroundColor: el.bgColor,
                   overflow: 'hidden',
-                  borderRadius: el.borderRadius ? `${el.borderRadius}px` : undefined,
+                  borderRadius: imgRadius,
                   border: el.borderColor
                     ? `${el.borderWidth ?? 1}px ${el.borderDash ?? 'solid'} ${el.borderColor}`
                     : undefined,
@@ -1065,7 +1147,7 @@ function SlideSurfaceImpl({
                     width: '100%',
                     height: '100%',
                     overflow: 'hidden',
-                    borderRadius: el.borderRadius ? `${el.borderRadius}px` : undefined,
+                    borderRadius: imgRadius,
                   }}
                 >
                   <img src={el.imageUrl} alt="" draggable={false} style={imgStyle} />
@@ -1208,10 +1290,10 @@ function SlideSurfaceImpl({
                 : 'flex-start';
 
           const computedRadius =
-            el.borderRadius !== undefined
-              ? `${el.borderRadius}px`
-              : el.shapeKind === 'ellipse'
-                ? '50%'
+            el.shapeKind === 'ellipse'
+              ? '50%'
+              : el.borderRadius !== undefined
+                ? `${el.borderRadius}px`
                 : !el.shapeKind && el.bgColor
                   ? '10px'
                   : '0px';
@@ -1240,7 +1322,7 @@ function SlideSurfaceImpl({
                     ? `url(${el.imageUrl})`
                     : el.bgGradient
                   : undefined,
-                backgroundSize: el.imageUrl ? 'cover' : undefined,
+                backgroundSize: el.imageUrl ? '100% 100%' : undefined,
                 border:
                   !isSvgShape && el.borderColor
                     ? `${el.borderWidth ?? 1}px ${el.borderDash ?? 'solid'} ${el.borderColor}`

@@ -907,9 +907,32 @@ function parseChartXml(
     }
   }
 
-  // Helper to extract ordered string/numeric cache points
+  // Helper to extract ordered string/numeric cache points (including OOXML <c:multiLvlStrCache>)
   const extractPoints = (container: XmlNode | undefined): string[] => {
     if (!container) return [];
+    const multiCache = findFirstDesc(container, 'multiLvlStrCache');
+    if (multiCache) {
+      const lvls = findChildren(multiCache, 'lvl');
+      if (lvls.length > 0) {
+        const merged: string[] = [];
+        // OOXML lists innermost level first; combine across levels cleanly when multiple exist
+        for (let li = lvls.length - 1; li >= 0; li--) {
+          const pts = findChildren(lvls[li], 'pt')
+            .map((pt) => ({
+              idx: Number(pt.attrs.idx ?? 0),
+              val: findChild(pt, 'v')?.text ?? '',
+            }))
+            .sort((a, b) => a.idx - b.idx);
+          for (const pt of pts) {
+            if (!pt.val) continue;
+            merged[pt.idx] = merged[pt.idx] ? `${merged[pt.idx]} ${pt.val}` : pt.val;
+          }
+        }
+        if (merged.some((v) => Boolean(v))) {
+          return Array.from({ length: merged.length }, (_, idx) => merged[idx] ?? '');
+        }
+      }
+    }
     const cache =
       findFirstDesc(container, 'strCache') ??
       findFirstDesc(container, 'strLit') ??
@@ -2185,7 +2208,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
           h,
           content: '',
           shapeKind,
-          borderRadius: shapeKind === 'ellipse' ? 9999 : shapeKind === 'roundRect' ? Math.round(Math.min(w, h) * 0.12) : undefined,
+          borderRadius: shapeKind === 'roundRect' ? Math.round(Math.min(w, h) * 0.12) : undefined,
           borderColor,
           borderWidth,
           shadow: parseOuterShadow(findChild(spPr, 'effectLst'), theme, transform.scaleX),
@@ -2576,10 +2599,9 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         const borderDash = borderColor ? parseBorderDash(findChild(ln, 'prstDash')?.attrs.val) : undefined;
 
         // Exact rounded corner radius from <a:avLst><a:gd name="adj" fmla="val ..."/>
+        // Note: ellipses use CSS `border-radius: 50%` via `shapeKind === 'ellipse'` (never 9999px stadium/pill!)
         let borderRadius: number | undefined;
-        if (shapeKind === 'ellipse') {
-          borderRadius = 9999;
-        } else if (shapeKind === 'roundRect') {
+        if (shapeKind === 'roundRect') {
           const gd = findChildren(findChild(prstGeom, 'avLst'), 'gd').find(
             (g) => !g.attrs.name || g.attrs.name === 'adj' || g.attrs.name === 'adj1',
           );

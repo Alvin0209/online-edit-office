@@ -162,22 +162,79 @@ export const ParagraphLayoutExt = Extension.create({
                 ? { style: `margin-bottom: ${attrs.marginBottom}px` }
                 : {},
           },
+          backgroundColor: {
+            default: null,
+            parseHTML: (el) => (el as HTMLElement).style.backgroundColor || null,
+            renderHTML: (attrs) =>
+              attrs.backgroundColor
+                ? { style: `background-color: ${attrs.backgroundColor}; padding: 4px 8px; border-radius: 4px` }
+                : {},
+          },
+          borderBottom: {
+            default: null,
+            renderHTML: (attrs) =>
+              attrs.borderBottom && attrs.borderBottom !== 'none'
+                ? { style: `border-bottom: ${attrs.borderBottom}; padding-bottom: 4px` }
+                : {},
+          },
+          borderColor: {
+            default: null,
+            renderHTML: (attrs) =>
+              attrs.borderColor
+                ? { style: `border: 1.5px solid ${attrs.borderColor}; padding: 8px 12px; border-radius: 8px` }
+                : {},
+          },
+        },
+      },
+      {
+        types: ['orderedList'],
+        attributes: {
+          listStyleType: {
+            default: null,
+            parseHTML: (el) => (el as HTMLElement).style.listStyleType || null,
+            renderHTML: (attrs) =>
+              attrs.listStyleType ? { style: `list-style-type: ${attrs.listStyleType}` } : {},
+          },
         },
       },
     ];
   },
 });
 
+const tableCellExtraAttrs = {
+  backgroundColor: {
+    default: null,
+    parseHTML: (el: HTMLElement) => el.style.backgroundColor || null,
+    renderHTML: (attrs: Record<string, any>) =>
+      attrs.backgroundColor ? { style: `background-color: ${attrs.backgroundColor}` } : {},
+  },
+  borderTop: {
+    default: null,
+    renderHTML: (attrs: Record<string, any>) =>
+      attrs.borderTop ? { style: `border-top: ${attrs.borderTop}` } : {},
+  },
+  borderRight: {
+    default: null,
+    renderHTML: (attrs: Record<string, any>) =>
+      attrs.borderRight ? { style: `border-right: ${attrs.borderRight}` } : {},
+  },
+  borderBottom: {
+    default: null,
+    renderHTML: (attrs: Record<string, any>) =>
+      attrs.borderBottom ? { style: `border-bottom: ${attrs.borderBottom}` } : {},
+  },
+  borderLeft: {
+    default: null,
+    renderHTML: (attrs: Record<string, any>) =>
+      attrs.borderLeft ? { style: `border-left: ${attrs.borderLeft}` } : {},
+  },
+};
+
 export const StyledTableCell = TableCell.extend({
   addAttributes() {
     return {
       ...this.parent?.(),
-      backgroundColor: {
-        default: null,
-        parseHTML: (el) => (el as HTMLElement).style.backgroundColor || null,
-        renderHTML: (attrs) =>
-          attrs.backgroundColor ? { style: `background-color: ${attrs.backgroundColor}` } : {},
-      },
+      ...tableCellExtraAttrs,
     };
   },
 });
@@ -186,12 +243,7 @@ export const StyledTableHeader = TableHeader.extend({
   addAttributes() {
     return {
       ...this.parent?.(),
-      backgroundColor: {
-        default: null,
-        parseHTML: (el) => (el as HTMLElement).style.backgroundColor || null,
-        renderHTML: (attrs) =>
-          attrs.backgroundColor ? { style: `background-color: ${attrs.backgroundColor}` } : {},
-      },
+      ...tableCellExtraAttrs,
     };
   },
 });

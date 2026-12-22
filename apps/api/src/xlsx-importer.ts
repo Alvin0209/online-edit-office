@@ -645,12 +645,13 @@ function parseFillNode(
   if (!node) return undefined;
   const pf = findChild(node, 'patternFill');
   if (pf) {
-    const pType = pf.attrs.patternType ?? '';
+    // OOXML ECMA-376 §18.8.14: inside <dxf> (tableStyles / conditional formatting), Excel omits
+    // patternType on <patternFill> and writes the solid fill color directly into <bgColor>.
+    const pType = pf.attrs.patternType ?? (isDxf ? 'solid' : '');
     if (!pType || pType === 'none') return undefined;
     const fg = resolveSpreadsheetColor(findChild(pf, 'fgColor'), ctx);
     const bg = resolveSpreadsheetColor(findChild(pf, 'bgColor'), ctx);
     if (pType === 'solid') {
-      // OOXML quirk: inside <dxf>, Excel writes solid fill color into bgColor when fgColor is indexed=64/omitted
       return isDxf ? (bg ?? fg) : (fg ?? bg);
     }
     const density = PATTERN_DENSITY[pType];

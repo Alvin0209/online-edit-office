@@ -290,13 +290,36 @@ function applyConditionalFormattingResource(ws: any, resource: any): void {
     const style = univerStyleToExcel(rule.style);
     let mapped: any;
     if (rule.type === 'colorScale') {
-      mapped = {
-        type: 'colorScale',
-        cfvo: (rule.config ?? []).map((entry: any) => ({ type: entry.value?.type ?? 'num', value: entry.value?.value })),
-        color: (rule.config ?? []).map((entry: any) => toExcelColor(entry.color) ?? { argb: 'FFFFFFFF' }),
-      };
+      const cfg = Array.isArray(rule.config) ? rule.config : [];
+      if (cfg.length >= 2) {
+        mapped = {
+          type: 'colorScale',
+          cfvo: cfg.map((entry: any) => ({
+            type: entry.value?.type ?? 'num',
+            ...(entry.value?.value !== undefined ? { value: entry.value.value } : {}),
+          })),
+          color: cfg.map((entry: any) => toExcelColor(entry.color) ?? { argb: 'FFFFFFFF' }),
+        };
+      }
     } else if (rule.type === 'dataBar') {
-      mapped = { type: 'dataBar', showValue: rule.isShowValue !== false, gradient: rule.config?.isGradient !== false };
+      const minCfg = rule.config?.min;
+      const maxCfg = rule.config?.max;
+      const toCfvo = (v: any, fallbackType: 'min' | 'max') => {
+        if (!v || !v.type) return { type: fallbackType };
+        const t = v.type === 'min' || v.type === 'max' || v.type === 'num' || v.type === 'percent' || v.type === 'percentile' || v.type === 'formula'
+          ? v.type
+          : fallbackType;
+        return t === 'min' || t === 'max'
+          ? { type: t }
+          : { type: t, ...(v.value !== undefined ? { value: v.value } : {}) };
+      };
+      mapped = {
+        type: 'dataBar',
+        showValue: rule.isShowValue !== false,
+        gradient: rule.config?.isGradient !== false,
+        cfvo: [toCfvo(minCfg, 'min'), toCfvo(maxCfg, 'max')],
+        ...(toExcelColor(rule.config?.positiveColor) ? { color: toExcelColor(rule.config?.positiveColor) } : {}),
+      };
     } else if (rule.type === 'highlightCell') {
       const sub = rule.subType;
       if (sub === 'number') mapped = { type: 'cellIs', operator: rule.operator, formulae: Array.isArray(rule.value) ? rule.value : [rule.value] };
@@ -1410,14 +1433,18 @@ function UniverSheetPaneImpl({
             const c = cIdx + 1;
             const target = ws.getCell(r, c);
             if (cell.f) {
-              // Read live evaluated cached result from Univer formula engine when available!
-              const liveEvaluated = liveWs?.getCell?.(rIdx, cIdx)?.v;
-              const resultVal =
-                liveEvaluated !== undefined && liveEvaluated !== null
-                  ? liveEvaluated
-                  : cell.v !== undefined && cell.v !== null
-                    ? cell.v
-                    : undefined;
+              // Read live evaluated cached result from Univer formula engine when available,
+              // preserving raw numeric values rather than formatted currency/percentage strings!
+              const rawLive = liveWs?.getCell?.(rIdx, cIdx)?.v;
+              const liveUsable =
+                rawLive !== undefined &&
+                rawLive !== null &&
+                !(typeof cell.v === 'number' && typeof rawLive === 'string');
+              const resultVal = liveUsable
+                ? rawLive
+                : cell.v !== undefined && cell.v !== null
+                  ? cell.v
+                  : undefined;
               target.value = {
                 formula: cell.f.replace(/^=/, ''),
                 ...(resultVal !== undefined ? { result: resultVal } : {}),
@@ -1508,17 +1535,51 @@ function UniverSheetPaneImpl({
           const tableName = String(table?.name ?? '').replace(/[^A-Za-z0-9_]/g, '_');
           if (!ref || !tableName) continue;
           try {
+            const startCol = Number(ref.startColumn);
+            const endCol = Number(ref.endColumn);
+            const totalsRowIdx = Number(ref.endRow);
             const columns = Array.isArray(table.columns) && table.columns.length > 0
-              ? table.columns.map((column: any, index: number) => ({ name: String(column?.name || `Column${index + 1}`) }))
+              ? table.columns.map((column: any, index: number) => {
+                  const colDef: Record<string, any> = { name: String(column?.name || `Column${index + 1}`) };
+                  if (table.totalsRow === true) {
+                    const tCell = sheetView.cellData[totalsRowIdx]?.[startCol + index];
+                    if (tCell?.f) {
+                      colDef.totalsRowFunction = 'custom';
+                      colDef.totalsRowFormula = tCell.f.replace(/^=/, '');
+                    } else if (tCell?.v !== undefined && tCell?.v !== null && String(tCell.v).trim() !== '') {
+                      colDef.totalsRowLabel = String(tCell.v);
+                    }
+                  }
+                  return colDef;
+                })
               : undefined;
             const tableRows: any[][] = [];
             const bodyStart = Number(ref.startRow) + (table.headerRow !== false ? 1 : 0);
             const bodyEnd = Number(ref.endRow) - (table.totalsRow === true ? 1 : 0);
             for (let rowIndex = bodyStart; rowIndex <= bodyEnd; rowIndex++) {
               const row: any[] = [];
-              for (let colIndex = Number(ref.startColumn); colIndex <= Number(ref.endColumn); colIndex++) {
+              for (let colIndex = startCol; colIndex <= endCol; colIndex++) {
                 const cell = sheetView.cellData[rowIndex]?.[colIndex];
-                row.push(cell?.f ? { formula: cell.f.replace(/^=/, ''), ...(cell.v !== undefined ? { result: cell.v } : {}) } : cell?.p ? (richCellValue(cell) ?? cell.v ?? null) : cell?.v ?? null);
+                if (cell?.f) {
+                  const rawLive = liveWs?.getCell?.(rowIndex, colIndex)?.v;
+                  const liveUsable =
+                    rawLive !== undefined &&
+                    rawLive !== null &&
+                    !(typeof cell.v === 'number' && typeof rawLive === 'string');
+                  const resultVal = liveUsable
+                    ? rawLive
+                    : cell.v !== undefined && cell.v !== null
+                      ? cell.v
+                      : undefined;
+                  row.push({
+                    formula: cell.f.replace(/^=/, ''),
+                    ...(resultVal !== undefined ? { result: resultVal } : {}),
+                  });
+                } else if (cell?.p) {
+                  row.push(richCellValue(cell) ?? cell.v ?? null);
+                } else {
+                  row.push(cell?.v ?? null);
+                }
               }
               tableRows.push(row);
             }
@@ -1537,6 +1598,33 @@ function UniverSheetPaneImpl({
                 showColumnStripes: Boolean(table.showColumnStripes),
               },
             });
+            // Re-apply exact cached formula values & styles on the totals row after ExcelJS addTable()
+            // so SUBTOTAL(109, ...) formulas & cached values are never wiped to null!
+            if (table.totalsRow === true) {
+              for (let colIndex = startCol; colIndex <= endCol; colIndex++) {
+                const tCell = sheetView.cellData[totalsRowIdx]?.[colIndex];
+                if (!tCell) continue;
+                const target = ws.getCell(totalsRowIdx + 1, colIndex + 1);
+                if (tCell.f) {
+                  const rawLive = liveWs?.getCell?.(totalsRowIdx, colIndex)?.v;
+                  const liveUsable =
+                    rawLive !== undefined &&
+                    rawLive !== null &&
+                    !(typeof tCell.v === 'number' && typeof rawLive === 'string');
+                  const resultVal = liveUsable
+                    ? rawLive
+                    : tCell.v !== undefined && tCell.v !== null
+                      ? tCell.v
+                      : undefined;
+                  target.value = {
+                    formula: tCell.f.replace(/^=/, ''),
+                    ...(resultVal !== undefined ? { result: resultVal } : {}),
+                  } as any;
+                }
+                const excelStyle = getCachedExcelStyle(tCell.s);
+                if (excelStyle) Object.assign(target, excelStyle);
+              }
+            }
           } catch {
             // Invalid table metadata should not abort workbook export
           }

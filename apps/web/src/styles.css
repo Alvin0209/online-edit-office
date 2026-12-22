@@ -1735,6 +1735,21 @@ body {
   contain-intrinsic-size: auto 72px;
 }
 
+.ProseMirror td table,
+.ProseMirror th table {
+  margin: 4px 0;
+  width: 100%;
+  border-collapse: collapse;
+}
+
+@media print {
+  .ProseMirror > *,
+  .ProseMirror > p,
+  .ProseMirror > table {
+    content-visibility: visible !important;
+  }
+}
+
 .doc-fontsize-select {
   border: 1px solid var(--border);
   border-radius: 6px;
