@@ -1,6 +1,7 @@
 import { Suspense, lazy } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import './styles.css';
 
 const StandalonePreviewPage = lazy(() =>
@@ -18,17 +19,19 @@ function isPreviewRoute(): boolean {
 
 // Avoid React.StrictMode double mount/unmount cycles on heavy Canvas/WebWorker engines (Univer, PDF.js)
 createRoot(document.getElementById('root')!).render(
-  isPreviewRoute() ? (
-    <Suspense
-      fallback={
-        <div className="preview-center-state" style={{ height: '100vh' }}>
-          <strong>正在启动文件在线预览...</strong>
-        </div>
-      }
-    >
-      <StandalonePreviewPage />
-    </Suspense>
-  ) : (
-    <App />
-  ),
+  <ErrorBoundary>
+    {isPreviewRoute() ? (
+      <Suspense
+        fallback={
+          <div className="preview-center-state" style={{ height: '100vh' }}>
+            <strong>正在启动文件在线预览…</strong>
+          </div>
+        }
+      >
+        <StandalonePreviewPage />
+      </Suspense>
+    ) : (
+      <App />
+    )}
+  </ErrorBoundary>,
 );

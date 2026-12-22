@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DocType, ExcelTemplateMeta, OrgNodeDto, OrgNodeType } from '@online-office/shared-schema';
 import {
+  AlertTriangle,
   ArrowUpDown,
   Building2,
   CheckSquare,
@@ -71,7 +72,7 @@ import {
   getOrgNodeAncestors,
 } from './components/OrgTreePanel';
 import { type ToastItem, ToastStack, type ToastTone } from './components/ToastStack';
-import { DOC_TYPE_LABELS, DOC_TYPE_SHORT_LABELS, ROLE_LABELS } from './i18n';
+import { DOC_TYPE_LABELS, DOC_TYPE_SHORT_LABELS, ROLE_LABELS, formatRelativeTime } from './i18n';
 
 type FilterTab = 'all' | 'starred' | DocType;
 type SortKey = 'updated' | 'title' | 'created';
@@ -110,6 +111,8 @@ export function App() {
   const [demoResetKey, setDemoResetKey] = useState(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [backendError, setBackendError] = useState<string | null>(null);
+  const [orgRenameReq, setOrgRenameReq] = useState<{ nodeId: string; seq: number } | null>(null);
 
   // Commercial Workspace UX: Theme, Resizable & Collapsible Sidebar, Sort, Command Palette, Context Menu
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
@@ -120,7 +123,7 @@ export function App() {
   );
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem('office_sidebar_width'));
-    return Number.isFinite(saved) && saved >= 240 && saved <= 440 ? saved : 300;
+    return Number.isFinite(saved) && saved >= 240 && saved <= 440 ? saved : 276;
   });
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const [sortBy, setSortBy] = useState<SortKey>('updated');
@@ -449,12 +452,21 @@ export function App() {
     [pushToast],
   );
 
+  const loadUsers = useCallback(async () => {
+    try {
+      const res = await api.listUsers();
+      setUsers(Array.isArray(res.users) ? res.users : []);
+      setBackendError(null);
+    } catch (err) {
+      const msg = (err as Error).message || '后端服务暂不可达';
+      setBackendError(msg);
+      setGlobalBanner(`无法连接后端服务：${msg}`);
+    }
+  }, [setGlobalBanner]);
+
   useEffect(() => {
-    api
-      .listUsers()
-      .then((res) => setUsers(res.users))
-      .catch((err) => setGlobalBanner(`无法连接后端服务：${(err as Error).message}`));
-  }, []);
+    void loadUsers();
+  }, [loadUsers]);
 
   useEffect(() => {
     localStorage.setItem('office_demo_user', currentUserId);
@@ -919,21 +931,32 @@ export function App() {
             </div>
           )}
 
-        <div className="user-switcher">
-          <label>切换演示协作者身份（多标签可测多人协同）</label>
+        <div className="user-switcher" title="切换演示协作者身份（多标签可测试多人实时协同）">
+          <span
+            className="user-switcher-dot"
+            style={{
+              backgroundColor:
+                users.find((u) => u.id === currentUserId)?.avatar_color ?? '#3b82f6',
+            }}
+          />
           <select
+            aria-label="切换协作者身份"
             value={currentUserId}
             onChange={(e) => setCurrentUserId(e.target.value)}
           >
-            {users.map((u) => (
-              <option key={u.id} value={u.id}>
-                {u.name}
-              </option>
-            ))}
+            {users.length === 0 ? (
+              <option value={currentUserId}>连接协作者服务…</option>
+            ) : (
+              users.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.name}
+                </option>
+              ))
+            )}
           </select>
         </div>
 
-        {/* 新建全家桶入口 + 外部批量上传入口 + 快捷四按钮 */}
+        {/* 新建全家桶入口 + 外部批量上传 + 快捷引擎/模板入口 */}
         <div className="sidebar-create-block">
           <div className="sidebar-primary-actions">
             <button
@@ -941,39 +964,39 @@ export function App() {
               onClick={() => setCreateModalType('doc')}
               title="新建 Word / Excel / PPT / PDF（Ctrl+Alt+N）"
             >
-              <Plus size={15} />
-              新建全家桶
+              <Plus size={14} />
+              新建文档
             </button>
             <button
               className="btn btn-upload-batch"
               onClick={() => setBatchModalOpen(true)}
               title="批量上传 Word / Excel / PPT / PDF（Ctrl+Alt+U）"
             >
-              <UploadCloud size={15} />
+              <UploadCloud size={14} />
               批量上传
             </button>
           </div>
           <div className="quick-suite-row">
             <button title="新建 Word 文档" onClick={() => setCreateModalType('doc')}>
-              <FileText size={14} className="icon-doc" /> Word
+              <FileText size={13} className="icon-doc" /> Word
             </button>
             <button title="新建 Excel 表格" onClick={() => setCreateModalType('sheet')}>
-              <FileSpreadsheet size={14} className="icon-sheet" /> Excel
+              <FileSpreadsheet size={13} className="icon-sheet" /> Excel
             </button>
             <button title="新建 PPT 演示" onClick={() => setCreateModalType('slide')}>
-              <Presentation size={14} className="icon-slide" /> PPT
+              <Presentation size={13} className="icon-slide" /> PPT
             </button>
             <button title="新建 PDF 文档" onClick={() => setCreateModalType('pdf')}>
-              <FileType2 size={14} className="icon-pdf" /> PDF
+              <FileType2 size={13} className="icon-pdf" /> PDF
+            </button>
+            <button
+              className="quick-tpl-btn"
+              title="浏览 10 套开源企业级带公式 Excel 模板"
+              onClick={() => setExcelTemplatesOpen(true)}
+            >
+              <LayoutTemplate size={13} /> 模板
             </button>
           </div>
-          <button
-            className="btn-excel-templates-sidebar"
-            onClick={() => setExcelTemplatesOpen(true)}
-            title="浏览 10 套开源企业级带公式 Excel 模板"
-          >
-            <LayoutTemplate size={14} /> Excel 开源模板库（10 套）
-          </button>
         </div>
 
         {/* 空间切换：组织文档 vs 回收站 */}
@@ -1011,6 +1034,7 @@ export function App() {
             onRenameNode={handleRenameOrgNode}
             onDeleteNode={(node) => setConfirmTarget({ mode: 'delete_org_node', node })}
             onDropDocToOrg={handleDropDocToOrg}
+            renameRequest={orgRenameReq}
             onContextMenuNode={(e, node) => {
               setContextMenu({
                 x: e.clientX,
@@ -1036,12 +1060,7 @@ export function App() {
                     label: '重命名节点',
                     icon: <Pencil size={14} />,
                     dividerBefore: true,
-                    onClick: () => {
-                      const next = window.prompt(`重命名组织节点「${node.name}」：`, node.name);
-                      if (next && next.trim() && next.trim() !== node.name) {
-                        void handleRenameOrgNode(node, next.trim());
-                      }
-                    },
+                    onClick: () => setOrgRenameReq({ nodeId: node.id, seq: Date.now() }),
                   },
                   {
                     id: 'org-delete',
@@ -1342,9 +1361,12 @@ export function App() {
                         {d.title}
                       </span>
                     )}
+                    {!batchSelectMode && scope === 'active' && d.isStarred && (
+                      <Star size={11} className="doc-starred-indicator" fill="#F59E0B" color="#F59E0B" />
+                    )}
                   </div>
 
-                  {/* 悬浮快捷操作 */}
+                  {/* 悬浮快捷操作（静默隐藏，释放完整文档标题宽度） */}
                   {!batchSelectMode && (
                     <div className="doc-item-actions" onClick={(e) => e.stopPropagation()}>
                       {scope === 'active' ? (
@@ -1450,8 +1472,11 @@ export function App() {
                       {ROLE_LABELS[d.role]}
                     </span>
                   </span>
-                  <span>
-                    第 {d.docEpoch} 纪元 · 第 {d.latestVersionNo} 版
+                  <span
+                    className="doc-item-time"
+                    title={`最后更新：${new Date(d.updatedAt).toLocaleString('zh-CN')} · 第 ${d.docEpoch} 纪元 · 第 ${d.latestVersionNo} 版`}
+                  >
+                    {formatRelativeTime(d.updatedAt)} · v{d.latestVersionNo}
                   </span>
                 </div>
               </div>
@@ -1484,7 +1509,33 @@ export function App() {
 
       {/* 主工作区 */}
       <main className="main-stage">
-        {loading && !activeSession ? (
+        {backendError && !activeSession ? (
+          <div className="empty-stage backend-offline-stage" role="alert">
+            <div className="fatal-error-icon">
+              <AlertTriangle size={24} />
+            </div>
+            <h2>暂时无法连接到协同后端服务</h2>
+            <p className="muted-text">
+              请确认数据库（PostgreSQL）与 API 服务已启动，随后点击下方按钮重新连接。
+            </p>
+            <code className="backend-error-code">{backendError}</code>
+            <div className="empty-suite-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  void loadUsers();
+                  void refreshSidebarAll(currentUserId);
+                }}
+              >
+                <RefreshCw size={15} /> 重新连接服务
+              </button>
+              <a className="btn btn-ghost" href="/preview">
+                打开独立 URL 预览服务
+              </a>
+            </div>
+          </div>
+        ) : loading && !activeSession ? (
           <div className="editor-skeleton-stage">
             <div className="skeleton-bar skeleton-toolbar" />
             <div className="skeleton-paper">

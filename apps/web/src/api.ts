@@ -72,8 +72,22 @@ async function request<T>(
 }
 
 const liveApi = {
-  listUsers: () =>
-    fetch(`${API_BASE}/api/users`).then((r) => r.json() as Promise<{ users: WorkspaceUser[] }>),
+  listUsers: async (): Promise<{ users: WorkspaceUser[] }> => {
+    const res = await fetch(`${API_BASE}/api/users`);
+    if (!res.ok) {
+      const text = await res.text();
+      let detail = text;
+      try {
+        const parsed = JSON.parse(text) as { message?: string };
+        if (parsed?.message) detail = parsed.message;
+      } catch {
+        // keep raw text
+      }
+      throw new ApiError(detail || `无法连接服务（状态码 ${res.status}）`, res.status);
+    }
+    const data = (await res.json()) as { users?: WorkspaceUser[] };
+    return { users: Array.isArray(data?.users) ? data.users : [] };
+  },
 
   listOrgNodes: (userId: string) =>
     request<{ nodes: OrgNodeDto[]; allDocCount: number; unassignedDocCount: number }>(
