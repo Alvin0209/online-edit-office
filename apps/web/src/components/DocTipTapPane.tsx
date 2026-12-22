@@ -265,8 +265,17 @@ const DocImageNode = Node.create({
   renderHTML({ HTMLAttributes }) {
     const align = HTMLAttributes.align || 'left';
     const justify = align === 'center' ? 'center' : align === 'right' ? 'flex-end' : 'flex-start';
-    const imgStyle: string[] = ['max-width: 100%', 'height: auto', 'border-radius: 3px'];
-    if (HTMLAttributes.width) imgStyle.push(`width: ${HTMLAttributes.width}px`);
+    const w = Number(HTMLAttributes.width);
+    const h = Number(HTMLAttributes.height);
+    const imgStyle: string[] = ['max-width: 100%', 'height: auto', 'border-radius: 4px'];
+    if (Number.isFinite(w) && w > 0) {
+      imgStyle.push(`width: ${w}px`);
+      if (Number.isFinite(h) && h > 0) {
+        imgStyle.push(`aspect-ratio: ${w} / ${h}`);
+      }
+    } else if (Number.isFinite(h) && h > 0) {
+      imgStyle.push(`max-height: ${h}px`);
+    }
     return [
       'figure',
       { class: 'doc-image-figure', style: `display: flex; justify-content: ${justify}; margin: 10px 0;` },
@@ -443,6 +452,7 @@ interface DocTipTapPaneProps {
   userName: string;
   userColor: string;
   onDocReplaced?: (msg: string) => void;
+  onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
 const TEXT_COLORS = ['#0F172A', '#DC2626', '#EA580C', '#D97706', '#059669', '#2563EB', '#7C3AED', '#64748B'];
@@ -460,6 +470,7 @@ function DocTipTapPaneImpl({
   userName,
   userColor,
   onDocReplaced,
+  onNotify,
 }: DocTipTapPaneProps) {
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
@@ -555,12 +566,12 @@ function DocTipTapPaneImpl({
           })
           .run();
       } catch (err) {
-        window.alert(`插入图片失败：${(err as Error).message}`);
+        onNotify?.(`插入图片失败：${(err as Error).message}`, 'error');
       } finally {
         setUploadingImg(false);
       }
     },
-    [editor, canEdit, userId],
+    [editor, canEdit, userId, onNotify],
   );
 
   // Floating Bubble Menu + Slash Command detector + Table context + Ctrl+V screenshot paste
@@ -1561,7 +1572,7 @@ function DocTipTapPaneImpl({
 
         <div className="editor-scroll-canvas">
           <div
-            className={`editor-paper ${pageMode === 'a4' ? 'paper-a4' : 'paper-flow'}`}
+            className={`editor-paper ${pageMode === 'a4' ? 'paper-a4' : 'paper-flow'}${zoom <= 1 ? ' zoom-fit-bound' : ''}`}
             style={
               zoom !== 1
                 ? ({

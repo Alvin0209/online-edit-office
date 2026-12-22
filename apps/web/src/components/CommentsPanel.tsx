@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import * as Y from 'yjs';
 import { YDOC_ROOTS } from '@online-office/shared-schema';
 import {
@@ -57,7 +57,7 @@ function renderMentionText(text: string) {
   );
 }
 
-export function CommentsPanel({
+function CommentsPanelImpl({
   ydoc,
   canComment,
   currentUser,
@@ -374,3 +374,5 @@ export function CommentsPanel({
     </div>
   );
 }
+
+export const CommentsPanel = memo(CommentsPanelImpl);

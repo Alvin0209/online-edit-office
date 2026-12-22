@@ -199,13 +199,15 @@ export class CollabStorage {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      const lastActor = actorIds[actorIds.length - 1] ?? null;
       const seqRes = await client.query<{ latest_update_seq: string }>(
         `UPDATE documents
             SET latest_update_seq = latest_update_seq + 1,
-                updated_at = now()
+                updated_at = now(),
+                updated_by = COALESCE($3::uuid, updated_by)
           WHERE id = $1 AND doc_epoch = $2 AND deleted_at IS NULL
           RETURNING latest_update_seq::text`,
-        [docId, docEpoch],
+        [docId, docEpoch, lastActor],
       );
 
       if (seqRes.rowCount === 0) {
@@ -214,13 +216,6 @@ export class CollabStorage {
       }
 
       const nextSeq = BigInt(seqRes.rows[0].latest_update_seq);
-      const lastActor = actorIds[actorIds.length - 1];
-      if (lastActor) {
-        await client.query(
-          `UPDATE documents SET updated_by = $2 WHERE id = $1`,
-          [docId, lastActor],
-        );
-      }
 
       await client.query(
         `INSERT INTO doc_yjs_updates

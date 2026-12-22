@@ -17,6 +17,7 @@ import {
 } from '@online-office/shared-schema';
 import { encodeYDocSnapshotZstd } from '@online-office/shared-schema/node';
 import { config } from './config.js';
+import { registerHttpCompression } from './http-compression.js';
 import { registerPreviewRoutes } from './preview-routes.js';
 import {
   detectDocTypeFromFileName,
@@ -56,6 +57,7 @@ await app.register(cors, {
   origin: true,
   credentials: true,
 });
+registerHttpCompression(app);
 
 // ============================================================================
 // Lightweight Real-Time Workspace Event Bus (SSE) for instant multi-tab sync
@@ -674,7 +676,8 @@ app.post<{
 });
 
 // List curated open-source enterprise Excel templates
-app.get('/api/templates/excel', async () => {
+app.get('/api/templates/excel', async (_req, reply) => {
+  reply.header('Cache-Control', 'public, max-age=300');
   return { templates: EXCEL_TEMPLATES };
 });
 

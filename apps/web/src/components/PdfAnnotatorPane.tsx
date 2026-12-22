@@ -835,7 +835,7 @@ function PdfAnnotatorPaneImpl({
   const [pdfProxy, setPdfProxy] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState(1);
   const [pageNumber, setPageNumber] = useState(1);
-  const [scale, setScale] = useState(1.2);
+  const [scale, setScale] = useState(1.0);
   const [rotation, setRotation] = useState(0);
   const [viewMode, setViewMode] = useState<'continuous' | 'single'>('continuous');
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -908,7 +908,14 @@ function PdfAnnotatorPaneImpl({
           const p1 = await doc.getPage(1);
           const vp1 = p1.getViewport({ scale: 1 });
           if (!cancelled) {
-            setBasePageSize({ width: Math.floor(vp1.width), height: Math.floor(vp1.height) });
+            const pageW = Math.floor(vp1.width);
+            const pageH = Math.floor(vp1.height);
+            setBasePageSize({ width: pageW, height: pageH });
+            const stageW = stageRef.current?.clientWidth ?? 0;
+            if (stageW > 120 && pageW > 0) {
+              const fitted = Math.max(0.65, Math.min(1.1, Number(((stageW - 44) / pageW).toFixed(2))));
+              setScale(fitted);
+            }
           }
         } catch {}
 

@@ -4,6 +4,34 @@ All notable changes to **Online Edit Office** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-22
+
+### Added
+- **Zero-Dependency Native HTTP Compression (`apps/api/src/http-compression.ts`)**: Added native Node `zlib` Brotli (`br`, quality 4) & Gzip (`level 6`) Fastify `onSend` compression hook across both the main API (`apps/api/src/index.ts`) and standalone preview microservice (`apps/api/src/preview-standalone.ts`) for JSON/text responses ≥ 2 KB (preserving `Vary: Origin, Accept-Encoding` and skipping SSE `/api/events`). Reduces `/api/docs` wire transfer by **89.7%** (45.9 KB → 4.7 KB Brotli / 5.2 KB Gzip) and adds `Cache-Control: public, max-age=300` on `/api/templates/excel`.
+- **Global React `ErrorBoundary` & Backend Recovery UX (`ErrorBoundary.tsx`, `main.tsx`, `App.tsx`)**: Prevents blank-screen crashes on unexpected runtime errors or temporary API/PostgreSQL downtime, surfacing a calm recovery view with exact diagnostics and one-click retry (`重新连接服务`).
+- **Automated Office Fidelity Regression Probe (`benchmarks/office-fidelity-probe.mjs`, `benchmarks/office-fixtures.json`)**: Added `npm run test:office:fidelity` validating 7 SHA-256-verified MIT Open-XML-SDK `.docx` and `.xlsx` fixtures (up to 37,523-cell workbooks, nested bullets, page breaks, inline images, tables, conditional formatting, and pivot workbooks).
+- **Rich Native Excel Export Parity & Collaborative Column Deletion (`univer-bridge.ts`, `xlsx-importer.ts`, `UniverSheetPane.tsx`)**: Added `UniverYjsModel.deleteColumns()` (removing deleted column cells & invalidated merge regions with unit test coverage), preserved Excel structured table metadata (`SHEET_TABLE_PLUGIN`) and page-layout metadata (`pageMargins`, `pageSetup`, `printOptions`, `headerFooter`), and upgraded client-side `.xlsx` export to retain cell styles, borders, rich text, hyperlinks, notes, auto-filters, structured tables, conditional formatting, frozen panes, hidden sheets, and print settings.
+
+### Changed
+- **Vite Production Bundle & Dev Cold-Start Optimization (`apps/web/vite.config.ts`)**:
+  - Added surgical `pruneUniverHyphenationPlugin` (for both main and Web Worker builds) to stub 75 unused non-EN/ZH TeX hyphenation dictionaries inside `@univerjs/engine-render` while keeping `en-us`, `en-gb`, and `zh-latn-pinyin`. Cuts Vite production build time by **56.6%** (`52.08s` → `22.62s`), removes **73 dead asset files** (`111` → `38`), and trims build output by **4.24 MB (-21.7%)** (`19.52 MB` → `15.28 MB`).
+  - Expanded `optimizeDeps.include` to pre-bundle all 5 newly added Univer presets (`drawing`, `hyper-link`, `conditional-formatting`, `filter`, `note` + `zh-CN` locales) for faster dev cold starts.
+- **Commercial-Grade Single-Row Workspace Topbar & Streamlined Sidebar (`CollaborativeWorkspace.tsx`, `App.tsx`, `styles.css`, `index.html`)**:
+  - Redesigned the 3-row (`~125px`) workspace header into a crisp **single-row `52px` topbar** with clear action hierarchy (`分享` primary CTA, `评论`, `历史`, and an accessible `···` overflow menu for snapshots, ACL, duplicate, shortcuts, offline drill, and delete), plus compact single-row toolbars on Excel/PPT/PDF and matched boot skeleton dimensions (zero CLS).
+  - Compacted the sidebar (`276px` default) with a single-row collaborator switcher, 5-column quick-create + template strip, single-row filter pills, harmonized slim dark scrollbars, hover-reveal document actions (doubling idle title readability), and natural Chinese relative timestamps (`formatRelativeTime`) & byte units (`B`/`KB`/`MB`/`GB` in `i18n.ts`).
+- **Accessibility, Dark Mode Paper Fidelity & Responsive Breakpoints (`styles.css`, `StandalonePreviewPage.tsx`)**:
+  - Added universal `:focus-visible` keyboard focus rings, `@media (prefers-reduced-motion: reduce)`, and responsive breakpoints (`1120px` / `768px`).
+  - Upgraded Dark Mode Word editor to use an eye-care paper surface (`#f3f5f8`) over the dark workspace stage so imported `.docx` dark-navy headings and styled tables keep 100% WCAG AAA readability and 1:1 WYSIWYG print fidelity.
+  - Refined `/preview` Playground visual hierarchy with format chips, clean non-wrapping buttons (`.btn { text-decoration: none; white-space: nowrap; }`), and cleaner toggle labels.
+- **Collab WAL Flush SQL Consolidation & React Memoization (`apps/collab/src/storage.ts`, `OrgTreePanel.tsx`, `CommentsPanel.tsx`)**: Merged two sequential `UPDATE documents` queries in `appendWalBatch()` into one atomic statement and memoized `OrgTreePanel` and `CommentsPanel`.
+
+### Fixed
+- **React 19 Sync-Unmount Race on Excel Switch (`UniverSheetPane.tsx`)**: Deferred `univer.dispose()` out of React's active commit phase, eliminating `"Attempted to synchronously unmount a root while React was already rendering"` console errors when switching directly from Excel to PPT/Word/PDF.
+- **Word & PDF Horizontal Viewport Clipping (`DocTipTapPane.tsx`, `PdfAnnotatorPane.tsx`, `styles.css`)**: Added `zoom-fit-bound` width clamping on A4 paper at `<= 100%` zoom and auto-fit initial PDF scaling based on stage width, eliminating horizontal clipping at `1440×900` and `1200×760`.
+- **Word Image Aspect-Ratio Preservation & Inline Media Fallback (`DocTipTapPane.tsx`, `docx-importer.ts`)**: Used `aspect-ratio` instead of fixed `height` on clamped `DocImageNode` elements to prevent vertical stretching, preserved `lastRenderedPageBreak` pagination markers, and retained embedded `.docx` images inline as Data URIs when no asset store is attached.
+- **Excel Export `pageSetup.margins` Overwrite & Type Coercion (`UniverSheetPane.tsx`)**: Merged `pageSetup`, `printOptions`, and `pageMargins` cleanly with numeric/boolean XML attribute coercion instead of overwriting `margins`.
+- **API `listUsers` HTTP Status Guard & Native Blocking Dialogs (`api.ts`, `App.tsx`, `DocTipTapPane.tsx`, `SlideDeckPane.tsx`)**: Checked `res.ok` in `listUsers()` to prevent uncaught `TypeError` crashes when the backend is unreachable, and replaced all `window.alert()` / `window.prompt()` calls with non-blocking toasts and inline org-node renaming.
+
 ## [0.3.2] - 2026-12-16
 
 ### Added

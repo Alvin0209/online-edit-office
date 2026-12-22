@@ -2256,6 +2256,10 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
   // Plugin resources aggregated across all sheets
   const drawingResource: Record<string, { data: Record<string, unknown>; order: string[] }> = {};
   const filterResource: Record<string, unknown> = {};
+  // Preserve table definitions for a lossless XLSX export. Univer renders
+  // table styles as cell styles, while ExcelJS needs the original range and
+  // table name to recreate a structured table.
+  const tableResource: Record<string, Array<Record<string, unknown>>> = {};
   const noteResource: Record<string, Record<number, Record<number, unknown>>> = {};
   const cfResource: Record<string, Array<Record<string, unknown>>> = {};
 
@@ -2314,6 +2318,13 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       Number.isFinite(zoomScale) && zoomScale >= 25 && zoomScale <= 400
         ? Math.round(zoomScale) / 100
         : 1;
+    // Univer does not expose these page-layout parts in its canvas model.
+    // Keep their attributes in sheet metadata so an import/export cycle does
+    // not silently discard print settings, margins, or headers and footers.
+    const printOptionsNode = findChild(wsNode, 'printOptions');
+    const pageMarginsNode = findChild(wsNode, 'pageMargins');
+    const pageSetupNode = findChild(wsNode, 'pageSetup');
+    const headerFooterNode = findChild(wsNode, 'headerFooter');
     if (!activeSheetId && view?.attrs.tabSelected === '1' && entry.hidden === 0) {
       activeSheetId = entry.sheetId;
     }
@@ -2363,6 +2374,25 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
     }
 
     const resolvedTableStyles = entry.tables.map((t) => resolveTableStyleDef(t, styles));
+    if (entry.tables.length > 0) {
+      tableResource[entry.sheetId] = entry.tables.map((tbl) => ({
+        name: tbl.name,
+        ref: {
+          startRow: tbl.range.startRow,
+          endRow: tbl.range.endRow,
+          startColumn: tbl.range.startCol,
+          endColumn: tbl.range.endCol,
+        },
+        headerRow: tbl.headerRowCount > 0,
+        totalsRow: tbl.totalsRowCount > 0,
+        styleName: tbl.styleName,
+        showFirstColumn: tbl.showFirstColumn,
+        showLastColumn: tbl.showLastColumn,
+        showRowStripes: tbl.showRowStripes,
+        showColumnStripes: tbl.showColumnStripes,
+        columns: tbl.columns.map((column) => ({ name: column.name })),
+      }));
+    }
     for (const tbl of entry.tables) {
       totalTables++;
       if (tbl.range.endRow > maxRow) maxRow = tbl.range.endRow;
@@ -2974,6 +3004,16 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
     if (Object.keys(rowData).length > 0) metaEntries.push(['rowData', rowData]);
     if (freeze) metaEntries.push(['freeze', freeze]);
     if (backgroundImage) metaEntries.push(['backgroundImage', backgroundImage]);
+    if (printOptionsNode) metaEntries.push(['printOptions', { ...printOptionsNode.attrs }]);
+    if (pageMarginsNode) metaEntries.push(['pageMargins', { ...pageMarginsNode.attrs }]);
+    if (pageSetupNode) metaEntries.push(['pageSetup', { ...pageSetupNode.attrs }]);
+    if (headerFooterNode) {
+      const headerFooter: Record<string, unknown> = { ...headerFooterNode.attrs };
+      for (const child of headerFooterNode.children) {
+        if (child.text) headerFooter[localName(child.name)] = child.text;
+      }
+      metaEntries.push(['headerFooter', headerFooter]);
+    }
 
     preparedSheets.push({
       sheetId: entry.sheetId,
@@ -3006,6 +3046,9 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
   }
   if (Object.keys(filterResource).length > 0) {
     resources.push({ name: 'SHEET_FILTER_PLUGIN', data: JSON.stringify(filterResource) });
+  }
+  if (Object.keys(tableResource).length > 0) {
+    resources.push({ name: 'SHEET_TABLE_PLUGIN', data: JSON.stringify(tableResource) });
   }
   if (Object.keys(noteResource).length > 0) {
     resources.push({ name: 'SHEET_NOTE_PLUGIN', data: JSON.stringify(noteResource) });

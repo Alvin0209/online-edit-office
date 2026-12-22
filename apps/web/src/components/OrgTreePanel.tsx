@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import type { OrgNodeDto, OrgNodeType } from '@online-office/shared-schema';
 import {
   Building2,
@@ -86,9 +86,10 @@ interface OrgTreePanelProps {
   onDeleteNode: (node: OrgNodeDto) => void;
   onDropDocToOrg: (docId: string, targetOrgNodeId: string | null) => Promise<void>;
   onContextMenuNode?: (e: React.MouseEvent, node: OrgNodeDto) => void;
+  renameRequest?: { nodeId: string; seq: number } | null;
 }
 
-export function OrgTreePanel({
+function OrgTreePanelImpl({
   nodes,
   allDocCount,
   unassignedDocCount,
@@ -99,6 +100,7 @@ export function OrgTreePanel({
   onDeleteNode,
   onDropDocToOrg,
   onContextMenuNode,
+  renameRequest,
 }: OrgTreePanelProps) {
   const [collapsedPanel, setCollapsedPanel] = useState(false);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(
@@ -107,6 +109,15 @@ export function OrgTreePanel({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!renameRequest) return;
+    const target = nodes.find((n) => n.id === renameRequest.nodeId);
+    if (!target) return;
+    setCollapsedPanel(false);
+    setRenamingId(target.id);
+    setRenameDraft(target.name);
+  }, [renameRequest, nodes]);
 
   const childrenByParent = useMemo(() => {
     const map = new Map<string | null, OrgNodeDto[]>();
@@ -331,3 +342,5 @@ export function OrgTreePanel({
     </div>
   );
 }
+
+export const OrgTreePanel = memo(OrgTreePanelImpl);

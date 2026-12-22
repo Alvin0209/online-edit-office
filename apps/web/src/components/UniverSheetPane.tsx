@@ -66,6 +66,7 @@ const TRACKED_MUTATIONS = new Set([
   'sheet.mutation.insert-row',
   'sheet.mutation.remove-row',
   'sheet.mutation.insert-col',
+  'sheet.mutation.remove-col',
 ]);
 
 function cellSignature(cell: SheetCellData | null | undefined): string {
@@ -73,6 +74,143 @@ function cellSignature(cell: SheetCellData | null | undefined): string {
   if (cell.f) return `f:${cell.f}|s:${cell.s ?? ''}`;
   if (cell.p) return `p:${String((cell.p as { id?: string }).id ?? '')}|v:${cell.v ?? ''}|s:${cell.s ?? ''}`;
   return `v:${cell.v === undefined || cell.v === null ? '' : String(cell.v)}|t:${cell.t ?? ''}|s:${cell.s ?? ''}`;
+}
+
+type ExcelColorValue = { argb: string };
+
+function toExcelArgb(value: unknown): string | undefined {
+  const raw = typeof value === 'string' ? value : (value as { rgb?: unknown } | undefined)?.rgb;
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().replace(/^#/, '').toUpperCase();
+  if (/^[0-9A-F]{8}$/.test(clean)) return clean;
+  if (/^[0-9A-F]{6}$/.test(clean)) return `FF${clean}`;
+  return undefined;
+}
+
+function toExcelColor(value: unknown): ExcelColorValue | undefined {
+  const argb = toExcelArgb(value);
+  return argb ? { argb } : undefined;
+}
+
+function univerStyleToExcel(style: Record<string, any> | undefined): Record<string, any> {
+  if (!style) return {};
+  const out: Record<string, any> = {};
+  if (style.ff || style.fs || style.bl || style.it || style.st || style.ul || style.cl || style.va) {
+    const font: Record<string, any> = {};
+    if (style.ff) font.name = style.ff;
+    if (style.fs !== undefined) font.size = Number(style.fs);
+    if (style.bl !== undefined) font.bold = Boolean(style.bl);
+    if (style.it !== undefined) font.italic = Boolean(style.it);
+    if (style.st !== undefined) font.strike = Boolean(style.st?.s ?? style.st);
+    if (style.ul !== undefined) {
+      const underline = Number(style.ul?.t ?? 1) === 2 ? 'double' : 'single';
+      font.underline = style.ul?.s === 0 ? false : underline;
+    }
+    if (style.va === 2) font.vertAlign = 'subscript';
+    if (style.va === 3) font.vertAlign = 'superscript';
+    const color = toExcelColor(style.cl);
+    if (color) font.color = color;
+    out.font = font;
+  }
+  if (style.bg) {
+    const color = toExcelColor(style.bg);
+    if (color) out.fill = { type: 'pattern', pattern: 'solid', fgColor: color };
+  }
+  if (style.bd) {
+    const border: Record<string, any> = {};
+    const sideName: Record<string, string> = { t: 'top', r: 'right', b: 'bottom', l: 'left' };
+    const borderName: Record<number, string> = {
+      1: 'thin', 2: 'hair', 3: 'dotted', 4: 'dashed', 5: 'dashDot', 6: 'dashDotDot',
+      7: 'double', 8: 'medium', 9: 'mediumDashed', 10: 'mediumDashDot', 11: 'mediumDashDotDot',
+      12: 'slantDashDot', 13: 'thick',
+    };
+    for (const [key, name] of Object.entries(sideName)) {
+      const side = style.bd[key];
+      if (!side || Number(side.s) === 0) continue;
+      border[name] = {
+        style: borderName[Number(side.s)] ?? 'thin',
+        ...(toExcelColor(side.cl) ? { color: toExcelColor(side.cl) } : {}),
+      };
+    }
+    if (Object.keys(border).length > 0) out.border = border;
+  }
+  if (style.ht || style.vt || style.tb || style.stf || style.tr || style.pd) {
+    const alignment: Record<string, any> = {};
+    const horizontal: Record<number, string> = { 1: 'left', 2: 'center', 3: 'right', 4: 'justify', 6: 'distributed' };
+    const vertical: Record<number, string> = { 1: 'top', 2: 'middle', 3: 'bottom' };
+    if (horizontal[Number(style.ht)]) alignment.horizontal = horizontal[Number(style.ht)];
+    if (vertical[Number(style.vt)]) alignment.vertical = vertical[Number(style.vt)];
+    if (style.tb === 3) alignment.wrapText = true;
+    if (style.stf === 1) alignment.shrinkToFit = true;
+    if (style.tr?.v === 1) alignment.textRotation = 'vertical';
+    else if (style.tr?.a !== undefined) alignment.textRotation = Number(style.tr.a);
+    if (style.pd?.l !== undefined) alignment.indent = Math.max(0, Math.round(Number(style.pd.l) / 12));
+    if (Object.keys(alignment).length > 0) out.alignment = alignment;
+  }
+  if (style.n?.pattern) out.numFmt = style.n.pattern;
+  return out;
+}
+
+function excelColumnRef(index: number): string {
+  return colIndexToLetters(index);
+}
+
+function excelRangeRef(range: any): string {
+  return `${excelColumnRef(Number(range.startColumn))}${Number(range.startRow) + 1}:${excelColumnRef(Number(range.endColumn))}${Number(range.endRow) + 1}`;
+}
+
+function richCellValue(cell: SheetCellData): any | undefined {
+  const doc = cell.p as any;
+  const body = doc?.body;
+  const stream = typeof body?.dataStream === 'string' ? body.dataStream : '';
+  const plain = stream.replace(/\r\n?$/, '').replace(/\r/g, '\n');
+  if (!plain) return undefined;
+  const textRuns = Array.isArray(body?.textRuns) ? body.textRuns : [];
+  const ranges = Array.isArray(body?.customRanges) ? body.customRanges : [];
+  const hyperlink = ranges.find((range: any) => range?.properties?.url)?.properties?.url as string | undefined;
+  if (textRuns.length === 0) {
+    return hyperlink ? { text: plain, hyperlink } : { text: plain };
+  }
+  const richText: Array<Record<string, any>> = [];
+  for (const run of textRuns) {
+    const start = Math.max(0, Number(run.st ?? 0));
+    const end = Math.min(plain.length, Number(run.ed ?? start));
+    if (end <= start) continue;
+    const ts = run.ts ?? {};
+    const font = univerStyleToExcel(ts).font ?? {};
+    richText.push({ text: plain.slice(start, end), ...(Object.keys(font).length > 0 ? { font } : {}), ...(hyperlink ? { hyperlink } : {}) });
+  }
+  if (richText.length === 0) return hyperlink ? { text: plain, hyperlink } : { text: plain };
+  return { richText };
+}
+
+function applyConditionalFormattingResource(ws: any, resource: any): void {
+  if (!resource || typeof ws.addConditionalFormatting !== 'function') return;
+  for (const item of Array.isArray(resource) ? resource : []) {
+    const ranges = Array.isArray(item?.ranges) ? item.ranges : [];
+    const ref = ranges.map(excelRangeRef).join(' ');
+    const rule = item?.rule;
+    if (!ref || !rule) continue;
+    const style = univerStyleToExcel(rule.style);
+    let mapped: any;
+    if (rule.type === 'colorScale') {
+      mapped = {
+        type: 'colorScale',
+        cfvo: (rule.config ?? []).map((entry: any) => ({ type: entry.value?.type ?? 'num', value: entry.value?.value })),
+        color: (rule.config ?? []).map((entry: any) => toExcelColor(entry.color) ?? { argb: 'FFFFFFFF' }),
+      };
+    } else if (rule.type === 'dataBar') {
+      mapped = { type: 'dataBar', showValue: rule.isShowValue !== false, gradient: rule.config?.isGradient !== false };
+    } else if (rule.type === 'highlightCell') {
+      const sub = rule.subType;
+      if (sub === 'number') mapped = { type: 'cellIs', operator: rule.operator, formulae: Array.isArray(rule.value) ? rule.value : [rule.value] };
+      else if (sub === 'formula') mapped = { type: 'expression', formulae: [String(rule.value ?? '')] };
+      else if (sub === 'text') mapped = { type: 'containsText', operator: rule.operator === 'notContainsText' ? 'notContains' : 'containsText', text: String(rule.value ?? '') };
+    }
+    if (!mapped) continue;
+    if (Object.keys(style).length > 0) mapped.style = style;
+    ws.addConditionalFormatting({ ref, rules: [{ priority: Number(item.priority ?? 1), stopIfTrue: Boolean(item.stopIfTrue), ...mapped }] });
+  }
 }
 
 /**
@@ -480,6 +618,11 @@ function UniverSheetPaneImpl({
           const count = params.range.endColumn - params.range.startColumn + 1;
           model.insertColumns(sheetId, params.range.startColumn, count, 'local-univer');
           appliedCells.clear();
+        } else if (cmdId === 'sheet.mutation.remove-col' && params.range) {
+          flushOutboundQueue();
+          const count = params.range.endColumn - params.range.startColumn + 1;
+          model.deleteColumns(sheetId, params.range.startColumn, count, 'local-univer');
+          appliedCells.clear();
         }
       },
     );
@@ -548,7 +691,7 @@ function UniverSheetPaneImpl({
                   appliedCells.set(appKey, sig);
                   if (!deltaMatrix[r]) deltaMatrix[r] = {};
                   deltaMatrix[r][c] = cell.f
-                    ? { f: cell.f, v: null, s: cell.s }
+                    ? { f: cell.f, ...(cell.v !== undefined ? { v: cell.v } : {}), s: cell.s }
                     : { v: cell.v ?? null, f: null, s: cell.s, t: cell.t };
                 }
                 changeCount++;
@@ -592,7 +735,7 @@ function UniverSheetPaneImpl({
                 appliedCells.set(key, sig);
                 if (!deltaMatrix[r]) deltaMatrix[r] = {};
                 deltaMatrix[r][c] = cell.f
-                  ? { f: cell.f, v: null, s: cell.s }
+                  ? { f: cell.f, ...(cell.v !== undefined ? { v: cell.v } : {}), s: cell.s }
                   : { v: cell.v ?? null, f: null, s: cell.s, t: cell.t };
                 changeCount++;
               }
@@ -677,11 +820,16 @@ function UniverSheetPaneImpl({
       cmdDisposable?.dispose?.();
       undoManager.destroy();
       const workerToStop = formulaWorker;
-      try {
-        univer.dispose();
-      } catch {
-        // ignore dispose cleanup noise
-      }
+      const univerToDispose = univer;
+      // Defer Univer internal React root unmount out of React 19's active commit phase
+      // to eliminate "Attempted to synchronously unmount a root while React was already rendering".
+      window.setTimeout(() => {
+        try {
+          univerToDispose.dispose();
+        } catch {
+          // ignore dispose cleanup noise
+        }
+      }, 0);
       // Allow any in-flight RPC promise to settle before terminating the worker
       if (workerToStop) {
         window.setTimeout(() => {
@@ -736,22 +884,196 @@ function UniverSheetPaneImpl({
       const model = new UniverYjsModel(ydoc);
       const snap = model.toWorkbookSnapshot();
       const wb = new ExcelJS.Workbook();
+      if (snap.dateSystem === 'date1904') wb.properties.date1904 = true;
+      const activeIndex = snap.activeSheetId ? snap.sheetOrder.indexOf(snap.activeSheetId) : 0;
+      if (activeIndex >= 0) (wb as any).views = [{ activeTab: activeIndex }];
+      const resources = new Map<string, any>();
+      for (const resource of snap.resources ?? []) {
+        try {
+          resources.set(resource.name, JSON.parse(resource.data));
+        } catch {
+          // Ignore a plugin payload that is not JSON. The document remains
+          // editable and the core cell model can still be exported.
+        }
+      }
+      const tableResources = resources.get('SHEET_TABLE_PLUGIN') ?? {};
+      const filterResources = resources.get('SHEET_FILTER_PLUGIN') ?? {};
+      const noteResources = resources.get('SHEET_NOTE_PLUGIN') ?? {};
+      const cfResources = resources.get('SHEET_CONDITIONAL_FORMATTING_PLUGIN') ?? {};
+
       for (const sid of snap.sheetOrder) {
         const sheetView = snap.sheets[sid];
         if (!sheetView) continue;
         const ws = wb.addWorksheet(sheetView.name || '工作表');
+        if (sheetView.hidden === 1) ws.state = 'hidden';
+        else if (sheetView.hidden === 2) ws.state = 'veryHidden';
+        ws.properties.showGridLines = sheetView.showGridlines !== 0;
+        if (sheetView.tabColor) ws.properties.tabColor = { argb: toExcelArgb(sheetView.tabColor) ?? 'FFFFFFFF' };
+        if (sheetView.defaultRowHeight !== undefined) ws.properties.defaultRowHeight = Number(sheetView.defaultRowHeight) * 0.75;
+        if (sheetView.defaultColumnWidth !== undefined) ws.properties.defaultColWidth = Number(sheetView.defaultColumnWidth) / 7;
+        const sheetViewConfig: Record<string, any> = {
+          rightToLeft: sheetView.rightToLeft === 1,
+          showGridLines: sheetView.showGridlines !== 0,
+          showRowColHeaders: !(sheetView.rowHeader?.hidden === 1 || sheetView.columnHeader?.hidden === 1),
+          ...(sheetView.zoomRatio !== undefined ? { zoomScale: Math.round(Number(sheetView.zoomRatio) * 100) } : {}),
+        };
+        if (sheetView.freeze && (sheetView.freeze.xSplit > 0 || sheetView.freeze.ySplit > 0)) {
+          Object.assign(sheetViewConfig, {
+            state: 'frozen',
+            xSplit: sheetView.freeze.xSplit,
+            ySplit: sheetView.freeze.ySplit,
+            topLeftCell: `${excelColumnRef(sheetView.freeze.startColumn)}${sheetView.freeze.startRow + 1}`,
+          });
+        }
+        (ws as any).views = [sheetViewConfig];
+
+        const styles = snap.styles ?? {};
         for (const [rStr, cols] of Object.entries(sheetView.cellData)) {
           const r = Number(rStr) + 1;
           for (const [cStr, cell] of Object.entries(cols)) {
             const c = Number(cStr) + 1;
             const target = ws.getCell(r, c);
             if (cell.f) {
-              target.value = { formula: cell.f.replace(/^=/, '') };
+              target.value = {
+                formula: cell.f.replace(/^=/, ''),
+                ...(cell.v !== undefined && cell.v !== null ? { result: cell.v } : {}),
+              } as any;
+            } else if (cell.p) {
+              const rich = richCellValue(cell);
+              if (rich) target.value = rich;
+              else if (cell.v !== undefined && cell.v !== null) target.value = cell.v as any;
             } else if (cell.v !== undefined && cell.v !== null) {
               target.value = cell.v as any;
             }
+            const style = cell.s ? styles[cell.s] : undefined;
+            Object.assign(target, univerStyleToExcel(style));
           }
         }
+
+        for (const [cStr, column] of Object.entries(sheetView.columnData ?? {})) {
+          const target = ws.getColumn(Number(cStr) + 1);
+          if (column.w !== undefined) target.width = Math.max(0, Number(column.w) / 7);
+          if (column.hd !== undefined) target.hidden = column.hd === 1;
+        }
+        for (const [rStr, row] of Object.entries(sheetView.rowData ?? {})) {
+          const target = ws.getRow(Number(rStr) + 1);
+          if (row.h !== undefined) target.height = Math.max(2, Number(row.h) * 0.75);
+          if (row.hd !== undefined) target.hidden = row.hd === 1;
+          if (row.s && styles[row.s]) Object.assign(target, { style: univerStyleToExcel(styles[row.s]) });
+        }
+        for (const merge of sheetView.mergeData ?? []) {
+          ws.mergeCells(merge.startRow + 1, merge.startColumn + 1, merge.endRow + 1, merge.endColumn + 1);
+        }
+
+        const filter = filterResources[sid]?.ref;
+        if (filter) ws.autoFilter = excelRangeRef(filter);
+
+        const notes = noteResources[sid];
+        if (notes) {
+          for (const [rStr, cols] of Object.entries(notes)) {
+            for (const [cStr, note] of Object.entries(cols as Record<string, any>)) {
+              if ((note as any)?.note) ws.getCell(Number(rStr) + 1, Number(cStr) + 1).note = (note as any).note;
+            }
+          }
+        }
+
+        const tables = Array.isArray(tableResources[sid]) ? tableResources[sid] : [];
+        for (const table of tables) {
+          const ref = table?.ref;
+          const tableName = String(table?.name ?? '').replace(/[^A-Za-z0-9_]/g, '_');
+          if (!ref || !tableName) continue;
+          try {
+            const columns = Array.isArray(table.columns) && table.columns.length > 0
+              ? table.columns.map((column: any, index: number) => ({ name: String(column?.name || `Column${index + 1}`) }))
+              : undefined;
+            const tableRows: any[][] = [];
+            const bodyStart = Number(ref.startRow) + (table.headerRow !== false ? 1 : 0);
+            const bodyEnd = Number(ref.endRow) - (table.totalsRow === true ? 1 : 0);
+            for (let rowIndex = bodyStart; rowIndex <= bodyEnd; rowIndex++) {
+              const row: any[] = [];
+              for (let colIndex = Number(ref.startColumn); colIndex <= Number(ref.endColumn); colIndex++) {
+                const cell = sheetView.cellData[rowIndex]?.[colIndex];
+                row.push(cell?.f ? { formula: cell.f.replace(/^=/, ''), ...(cell.v !== undefined ? { result: cell.v } : {}) } : cell?.p ? (richCellValue(cell) ?? cell.v ?? null) : cell?.v ?? null);
+              }
+              tableRows.push(row);
+            }
+            (ws as any).addTable({
+              name: tableName,
+              ref: excelRangeRef(ref),
+              headerRow: table.headerRow !== false,
+              totalsRow: table.totalsRow === true,
+              ...(columns ? { columns } : {}),
+              rows: tableRows,
+              style: {
+                theme: typeof table.styleName === 'string' && table.styleName.startsWith('TableStyle') ? table.styleName : 'TableStyleMedium2',
+                showFirstColumn: Boolean(table.showFirstColumn),
+                showLastColumn: Boolean(table.showLastColumn),
+                showRowStripes: table.showRowStripes !== false,
+                showColumnStripes: Boolean(table.showColumnStripes),
+              },
+            });
+          } catch {
+            // Invalid or duplicate table names should not prevent a workbook
+            // export. The cell values and styles have already been preserved.
+          }
+        }
+        applyConditionalFormattingResource(ws, cfResources[sid]);
+
+        const coercePageAttr = (key: string, value: unknown): unknown => {
+          if (typeof value !== 'string') return value;
+          const numericKeys = new Set([
+            'paperSize',
+            'scale',
+            'firstPageNumber',
+            'fitToWidth',
+            'fitToHeight',
+            'horizontalDpi',
+            'verticalDpi',
+            'copies',
+          ]);
+          const boolKeys = new Set([
+            'blackAndWhite',
+            'draft',
+            'useFirstPageNumber',
+            'gridLines',
+            'headings',
+            'horizontalCentered',
+            'verticalCentered',
+            'fitToPage',
+          ]);
+          if (numericKeys.has(key)) {
+            const n = Number(value);
+            return Number.isFinite(n) ? n : value;
+          }
+          if (boolKeys.has(key)) {
+            return value === '1' || value.toLowerCase() === 'true';
+          }
+          return value;
+        };
+        const mergedPageSetup: Record<string, unknown> = { ...(ws.pageSetup as Record<string, unknown>) };
+        const pageSetup = sheetView.pageSetup;
+        if (pageSetup) {
+          for (const [k, v] of Object.entries(pageSetup)) {
+            mergedPageSetup[k] = coercePageAttr(k, v);
+          }
+        }
+        const printOptions = sheetView.printOptions;
+        if (printOptions) {
+          for (const [k, v] of Object.entries(printOptions)) {
+            mergedPageSetup[k] = coercePageAttr(k, v);
+          }
+        }
+        const pageMargins = sheetView.pageMargins;
+        if (pageMargins) {
+          mergedPageSetup.margins = Object.fromEntries(
+            Object.entries(pageMargins).map(([key, value]) => [key, Number(value)]),
+          );
+        }
+        if (pageSetup || printOptions || pageMargins) {
+          ws.pageSetup = mergedPageSetup as any;
+        }
+        const headerFooter = sheetView.headerFooter;
+        if (headerFooter) ws.headerFooter = { ...headerFooter } as any;
       }
       const buffer = await wb.xlsx.writeBuffer();
       const blob = new Blob([buffer], {
@@ -819,8 +1141,9 @@ function UniverSheetPaneImpl({
             <LayoutTemplate size={14} /> 模板库
           </button>
         )}
-        <span className="muted-text">
-          {ready ? '独立公式线程 + O(Δ) 增量同步已开启' : '正在初始化电子表格引擎...'}
+        <span className={`sheet-status-chip ${ready ? 'ready' : ''}`}>
+          <span className="sheet-status-dot" />
+          {ready ? '公式引擎与实时协同已就绪' : '正在初始化表格引擎…'}
         </span>
 
         {peerCursors.length > 0 && (

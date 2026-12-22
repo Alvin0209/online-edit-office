@@ -574,9 +574,16 @@ export function StandalonePreviewPage() {
               setTargetUrl(draftUrl.trim());
             }}
           >
-            <label className="field-label">
-              目标文件 URL（必填，支持 .docx / .xlsx / .csv / .pptx / .pdf / .md / .txt / .png / .jpg / .svg）
-            </label>
+                <label className="field-label">
+                  目标文件 URL（必填）
+                </label>
+                <div className="preview-format-chips" aria-label="支持格式">
+                  {['.docx', '.xlsx', '.csv', '.pptx', '.pdf', '.md', '.png / .jpg / .svg'].map((ext) => (
+                    <span key={ext} className="preview-format-chip">
+                      {ext}
+                    </span>
+                  ))}
+                </div>
             <input
               type="url"
               className="text-input"
@@ -616,7 +623,7 @@ export function StandalonePreviewPage() {
                   checked={showToolbar}
                   onChange={(e) => setShowToolbar(e.target.checked)}
                 />
-                显示顶部预览条（toolbar=1）
+                <span>显示顶部预览栏</span>
               </label>
               <label>
                 <input
@@ -624,7 +631,7 @@ export function StandalonePreviewPage() {
                   checked={allowDownload}
                   onChange={(e) => setAllowDownload(e.target.checked)}
                 />
-                允许下载原文件（download=1）
+                <span>允许下载原件</span>
               </label>
               <label>
                 <input
@@ -632,7 +639,7 @@ export function StandalonePreviewPage() {
                   checked={theme === 'dark'}
                   onChange={(e) => setTheme(e.target.checked ? 'dark' : 'light')}
                 />
-                深色主题（theme=dark）
+                <span>深色外观</span>
               </label>
             </div>
 

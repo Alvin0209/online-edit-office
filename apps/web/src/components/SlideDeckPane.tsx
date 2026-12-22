@@ -50,6 +50,7 @@ interface SlideDeckPaneProps {
   userName: string;
   userColor: string;
   onPptReplaced?: (msg: string) => void;
+  onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
 const BG_PRESETS = [
@@ -176,6 +177,7 @@ function SlideDeckPaneImpl({
   userName,
   userColor,
   onPptReplaced,
+  onNotify,
 }: SlideDeckPaneProps) {
   const model = useMemo(() => new SlidesYjsModel(ydoc), [ydoc]);
   const [slides, setSlides] = useState<SlidePageData[]>([]);
@@ -938,7 +940,7 @@ function SlideDeckPaneImpl({
       });
       if (added) setSelectedElId(added.id);
     } catch (err) {
-      window.alert(`插入图片失败：${(err as Error).message}`);
+      onNotify?.(`插入图片失败：${(err as Error).message}`, 'error');
     } finally {
       setUploadingImage(false);
     }

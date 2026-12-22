@@ -23,6 +23,7 @@ import {
   Link2,
   Loader2,
   MessageSquare,
+  MoreHorizontal,
   PanelLeft,
   Save,
   Shield,
@@ -41,6 +42,7 @@ import {
 import type { ToastTone } from './ToastStack';
 import {
   DOC_TYPE_LABELS,
+  DOC_TYPE_SHORT_LABELS,
   ROLE_LABELS,
   SNAPSHOT_KIND_LABELS,
   formatByteSize,
@@ -136,9 +138,12 @@ function CollaborativeWorkspaceImpl({
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [openCommentCount, setOpenCommentCount] = useState(0);
   const [pendingAnchorText, setPendingAnchorText] = useState<string | null>(null);
+
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
 
   const epochReloadingRef = useRef(false);
   const lastQuickSaveAtRef = useRef(0);
@@ -647,9 +652,36 @@ function CollaborativeWorkspaceImpl({
     }
   };
 
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMoreMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [moreMenuOpen]);
+
+  const formattedSaveTime = useMemo(
+    () =>
+      new Date(lastSavedAt).toLocaleTimeString('zh-CN', {
+        hour: '2-digit',
+        minute: '2-digit',
+      }),
+    [lastSavedAt],
+  );
+
   return (
     <div className="workspace-main">
-      {/* 统一顶部协同状态栏 */}
+      {/* 单行高质感顶部协同状态栏 */}
       <header className="doc-topbar">
         <div className="doc-title-group">
           {onToggleSidebar && (
@@ -658,12 +690,13 @@ function CollaborativeWorkspaceImpl({
               className={`tool-btn sidebar-collapse-btn ${sidebarCollapsed ? 'active' : ''}`}
               onClick={onToggleSidebar}
               title={sidebarCollapsed ? '展开左侧组织导航（Ctrl+\\）' : '收起左侧导航进入沉浸全屏（Ctrl+\\）'}
+              aria-label={sidebarCollapsed ? '展开左侧导航栏' : '收起左侧导航栏'}
             >
               <PanelLeft size={16} />
             </button>
           )}
           <span className={`badge type-${docMeta.docType}`}>
-            {DOC_TYPE_LABELS[docMeta.docType]}
+            {DOC_TYPE_SHORT_LABELS[docMeta.docType]}
           </span>
           <input
             className="doc-title-input"
@@ -671,18 +704,22 @@ function CollaborativeWorkspaceImpl({
             disabled={!canEditBody}
             onChange={(e) => setTitleDraft(e.target.value)}
             onBlur={handleRenameBlur}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur();
+            }}
             aria-label="文档标题"
           />
           {canEditBody && (
             <button
+              type="button"
               className={`tool-btn ${isStarred ? 'star-active' : ''}`}
               onClick={handleToggleStar}
               title={isStarred ? '取消星标收藏' : '添加星标收藏'}
+              aria-label={isStarred ? '取消星标收藏' : '添加星标收藏'}
             >
-              <Star size={16} fill={isStarred ? '#F59E0B' : 'none'} />
+              <Star size={15} fill={isStarred ? '#F59E0B' : 'none'} />
             </button>
           )}
-          <span className={`badge role-${role}`}>{ROLE_LABELS[role]}</span>
           {canEditBody && onRequestMoveDoc ? (
             <button
               type="button"
@@ -694,67 +731,78 @@ function CollaborativeWorkspaceImpl({
                   parentFolderId: docMeta.parentFolderId ?? null,
                 })
               }
-              title="点击调整文档归属组织或部门目录"
+              title={
+                docMeta.orgPath && docMeta.orgPath.length > 0
+                  ? `所属组织：${docMeta.orgPath.join(' / ')}（点击调整）`
+                  : '未归类文档（点击归档到组织部门）'
+              }
             >
               <Building2 size={12} />
               <span>
                 {docMeta.orgPath && docMeta.orgPath.length > 0
-                  ? docMeta.orgPath.join(' / ')
-                  : '未归类 · 归档到部门'}
+                  ? docMeta.orgPath[docMeta.orgPath.length - 1]
+                  : '归档到部门'}
               </span>
             </button>
           ) : (
             docMeta.orgPath &&
             docMeta.orgPath.length > 0 && (
-              <span className="org-header-pill" title="所属组织目录">
+              <span className="org-header-pill" title={`所属组织：${docMeta.orgPath.join(' / ')}`}>
                 <Building2 size={12} />
-                <span>{docMeta.orgPath.join(' / ')}</span>
+                <span>{docMeta.orgPath[docMeta.orgPath.length - 1]}</span>
               </span>
             )
           )}
-          <span className="badge badge-epoch">第 {docMeta.docEpoch} 纪元</span>
-          <span
+          <button
+            type="button"
             className={`save-status-pill save-${saveState}`}
+            disabled={!canEditBody}
+            onClick={() => {
+              if (canEditBody) void handleQuickSave();
+            }}
             title={
               saveState === 'saved'
-                ? `所有修改已持久保存至云端数据库（最后保存：${new Date(lastSavedAt).toLocaleTimeString('zh-CN')}），按 Ctrl+S 可立即创建命名快照`
+                ? `已持久保存至云端（${new Date(lastSavedAt).toLocaleTimeString('zh-CN')} · 第 ${docMeta.docEpoch} 纪元 · ${ROLE_LABELS[role]}），点击或按 Ctrl+S 创建命名快照`
                 : saveState === 'saving'
-                  ? '正在将最新修改同步并落盘到云端数据库...'
+                  ? '正在同步并落盘至云端数据库…'
                   : saveState === 'offline_saved'
-                    ? '当前离线，修改已保存在浏览器本地缓存中，恢复联网后将自动同步至云端'
-                    : '正在连接协同服务并加载最新内容...'
+                    ? '当前离线，修改已保存在浏览器本地缓存中，恢复联网后将自动合并同步'
+                    : '正在连接协同服务并加载最新内容…'
             }
           >
             {saveState === 'saved' && (
               <>
                 <CheckCircle2 size={13} />
-                <span>已自动保存 {new Date(lastSavedAt).toLocaleTimeString('zh-CN')}</span>
+                <span>已保存 {formattedSaveTime}</span>
               </>
             )}
             {saveState === 'saving' && (
               <>
                 <Loader2 size={13} className="spin-icon" />
-                <span>正在保存至云端...</span>
+                <span>保存中…</span>
               </>
             )}
             {saveState === 'offline_saved' && (
               <>
                 <CloudOff size={13} />
-                <span>离线 · 已存本地 {new Date(lastSavedAt).toLocaleTimeString('zh-CN')}</span>
+                <span>离线已缓存</span>
               </>
             )}
             {saveState === 'loading' && (
               <>
                 <Loader2 size={13} className="spin-icon" />
-                <span>正在加载同步...</span>
+                <span>同步中…</span>
               </>
             )}
-          </span>
+          </button>
         </div>
 
         <div className="doc-actions-group">
-          <div className="peer-stack" title="当前在线协作者">
-            {peers.map((p) => (
+          <div
+            className="peer-stack"
+            title={`当前 ${peers.length} 人在线协同${peers.length > 0 ? `：${peers.map((p) => p.name).join('、')}` : ''}`}
+          >
+            {peers.slice(0, 4).map((p) => (
               <span
                 key={p.clientId}
                 className="peer-avatar"
@@ -764,73 +812,33 @@ function CollaborativeWorkspaceImpl({
                 {p.name.slice(0, 1)}
               </span>
             ))}
-            <span className="peer-count">{peers.length} 人在线</span>
+            <span className="peer-count">{peers.length}</span>
           </div>
 
-          {canEditBody && (
+          {simulatedOffline && (
             <button
-              className="btn btn-ghost btn-sm"
-              onClick={() => void handleQuickSave()}
-              title="立即保存版本快照（Ctrl+S）"
+              type="button"
+              className="btn btn-warning btn-sm"
+              onClick={toggleOfflineSimulation}
+              title="当前处于离线模拟状态，点击恢复联网并自动合并修改"
             >
-              <Save size={14} /> 保存
+              <WifiOff size={14} /> 恢复联网
             </button>
           )}
 
           {onCopyShareLink && (
             <button
-              className="btn btn-ghost btn-sm"
+              type="button"
+              className="btn btn-primary btn-sm"
               onClick={() => onCopyShareLink(docMeta.id, titleDraft)}
-              title="复制直达协作链接发给同事"
+              title="复制直达协作链接发送给同事"
             >
-              <Link2 size={14} /> 分享链接
+              <Link2 size={14} /> 分享
             </button>
           )}
 
           <button
-            className="btn btn-ghost btn-sm"
-            onClick={() => setShowShortcuts(true)}
-            title="查看全家桶快捷键（Ctrl+/ 或 F1）"
-          >
-            <Keyboard size={14} /> 快捷键
-          </button>
-
-          <button
-            className="btn btn-ghost btn-sm"
-            onClick={() => setShowAcl(true)}
-            title="管理协作成员权限"
-          >
-            <Shield size={14} /> 权限
-          </button>
-
-          <button
-            className="btn btn-ghost btn-sm"
-            onClick={handleDuplicate}
-            title="复制一份完整副本"
-          >
-            <Copy size={14} /> 复制
-          </button>
-
-          {canEditBody && (
-            <button
-              className="btn btn-ghost btn-sm danger-outline"
-              onClick={() => setShowDeleteConfirm(true)}
-              title="删除文档（移入回收站）"
-            >
-              <Trash2 size={14} /> 删除
-            </button>
-          )}
-
-          <button
-            className={`btn btn-sm ${simulatedOffline ? 'btn-warning' : 'btn-ghost'}`}
-            onClick={toggleOfflineSimulation}
-            title="模拟断网测试离线编辑与重连自动合并"
-          >
-            {simulatedOffline ? <WifiOff size={14} /> : <Wifi size={14} />}
-            {simulatedOffline ? '恢复联网' : '模拟断网'}
-          </button>
-
-          <button
+            type="button"
             className={`btn btn-sm ${activeDrawer === 'comments' ? 'btn-active' : 'btn-ghost'}`}
             onClick={() => setActiveDrawer(activeDrawer === 'comments' ? null : 'comments')}
             title="协同评论（Ctrl+Shift+M）"
@@ -840,16 +848,121 @@ function CollaborativeWorkspaceImpl({
           </button>
 
           <button
+            type="button"
             className={`btn btn-sm ${activeDrawer === 'history' ? 'btn-active' : 'btn-ghost'}`}
             onClick={() => {
               const next = activeDrawer === 'history' ? null : 'history';
               setActiveDrawer(next);
               if (next === 'history') void refreshSnapshots();
             }}
-            title="版本历史（Ctrl+Shift+H）"
+            title="版本历史与快照回滚（Ctrl+Shift+H）"
           >
             <History size={14} /> 历史
           </button>
+
+          <div className="topbar-more-wrap" ref={moreMenuRef}>
+            <button
+              type="button"
+              className={`tool-btn topbar-more-btn ${moreMenuOpen ? 'active' : ''}`}
+              onClick={() => setMoreMenuOpen((v) => !v)}
+              title="更多文档操作（保存快照、权限、复制、快捷键、删除）"
+              aria-label="更多文档操作"
+              aria-expanded={moreMenuOpen}
+            >
+              <MoreHorizontal size={17} />
+            </button>
+
+            {moreMenuOpen && (
+              <div className="topbar-more-popover" role="menu">
+                <div className="topbar-more-meta">
+                  <span className={`badge role-${role}`}>{ROLE_LABELS[role]}</span>
+                  <span className="muted-text">第 {docMeta.docEpoch} 纪元</span>
+                </div>
+                {canEditBody && (
+                  <button
+                    type="button"
+                    className="topbar-more-item"
+                    role="menuitem"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void handleQuickSave();
+                    }}
+                  >
+                    <Save size={14} />
+                    <span>保存版本快照</span>
+                    <kbd>Ctrl+S</kbd>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="topbar-more-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    setShowAcl(true);
+                  }}
+                >
+                  <Shield size={14} />
+                  <span>协作成员与权限</span>
+                </button>
+                <button
+                  type="button"
+                  className="topbar-more-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    void handleDuplicate();
+                  }}
+                >
+                  <Copy size={14} />
+                  <span>复制文档副本</span>
+                </button>
+                <button
+                  type="button"
+                  className="topbar-more-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    setShowShortcuts(true);
+                  }}
+                >
+                  <Keyboard size={14} />
+                  <span>键盘快捷键</span>
+                  <kbd>Ctrl+/</kbd>
+                </button>
+                <div className="topbar-more-divider" />
+                <button
+                  type="button"
+                  className="topbar-more-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    toggleOfflineSimulation();
+                  }}
+                >
+                  {simulatedOffline ? <Wifi size={14} /> : <WifiOff size={14} />}
+                  <span>{simulatedOffline ? '恢复在线协同' : '离线编辑演练'}</span>
+                </button>
+                {canEditBody && (
+                  <>
+                    <div className="topbar-more-divider" />
+                    <button
+                      type="button"
+                      className="topbar-more-item danger"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setShowDeleteConfirm(true);
+                      }}
+                    >
+                      <Trash2 size={14} />
+                      <span>移入回收站</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
@@ -891,6 +1004,7 @@ function CollaborativeWorkspaceImpl({
               userName={user.name}
               userColor={user.avatarColor}
               onDocReplaced={(msg) => onEpochReloadRequired(msg)}
+              onNotify={onNotify}
             />
           )}
 
@@ -920,6 +1034,7 @@ function CollaborativeWorkspaceImpl({
               userName={user.name}
               userColor={user.avatarColor}
               onPptReplaced={(msg) => onEpochReloadRequired(msg)}
+              onNotify={onNotify}
             />
           )}
 
