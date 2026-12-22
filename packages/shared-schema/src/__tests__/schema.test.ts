@@ -256,4 +256,32 @@ describe('SlidesYjsModel collaborative slide deck', () => {
     expect(cloned.sheetOrder).toContain('sheet_01');
     expect(cloned.styles).toEqual({});
   });
+
+  it('removes deleted columns and invalid merge regions from the shared model', () => {
+    const doc = new Y.Doc();
+    initializeUnifiedYDoc(doc, { docId: 'sheet-delete-col', docType: 'sheet', title: 'Delete column' });
+    const model = new UniverYjsModel(doc);
+    model.setRangeCells('sheet_01', [
+      { row: 0, col: 0, cell: { v: 'A1' } },
+      { row: 0, col: 1, cell: { v: 'B1' } },
+      { row: 0, col: 2, cell: { v: 'C1' } },
+    ]);
+
+    const sheet = model.getSheetMap('sheet_01');
+    const rowOrder = sheet.get('rowOrder') as Y.Array<string>;
+    const colOrder = sheet.get('colOrder') as Y.Array<string>;
+    const merges = sheet.get('mergeData') as Y.Map<Record<string, string>>;
+    merges.set('m1', {
+      startRowId: rowOrder.get(0),
+      endRowId: rowOrder.get(0),
+      startColId: colOrder.get(1),
+      endColId: colOrder.get(2),
+    });
+
+    model.deleteColumns('sheet_01', 1, 1);
+    const snapshot = model.toWorkbookSnapshot();
+    expect(snapshot.sheets.sheet_01.cellData[0][0].v).toBe('A1');
+    expect(snapshot.sheets.sheet_01.cellData[0][1].v).toBe('C1');
+    expect(snapshot.sheets.sheet_01.mergeData).toHaveLength(0);
+  });
 });

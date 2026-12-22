@@ -51,6 +51,11 @@ export interface SheetSnapshotView {
   rowHeader?: { width: number; hidden?: number };
   columnHeader?: { height: number; hidden?: number };
   backgroundImage?: Record<string, unknown>;
+  /** Preserved Excel print/layout metadata used by the native XLSX exporter. */
+  printOptions?: Record<string, unknown>;
+  pageMargins?: Record<string, unknown>;
+  pageSetup?: Record<string, unknown>;
+  headerFooter?: Record<string, unknown>;
 }
 
 export interface WorkbookResourceEntry {
@@ -206,6 +211,13 @@ export class UniverYjsModel {
           cells.delete(key);
         }
       }
+
+      const merges = sheet.get('mergeData') as Y.Map<Record<string, string>> | undefined;
+      merges?.forEach((merge, key) => {
+        if (removedIds.has(merge.startRowId) || removedIds.has(merge.endRowId)) {
+          merges.delete(key);
+        }
+      });
     }, origin);
   }
 
@@ -223,6 +235,33 @@ export class UniverYjsModel {
       colOrder.insert(index, inserted);
     }, origin);
     return inserted;
+  }
+
+  deleteColumns(sheetId: string, index: number, count: number, origin = 'local-univer'): void {
+    this.doc.transact(() => {
+      const sheet = this.getSheetMap(sheetId);
+      const colOrder = sheet.get('colOrder') as Y.Array<string>;
+      const actualCount = Math.min(count, Math.max(0, colOrder.length - index));
+      if (actualCount <= 0) return;
+      const removedIds = new Set<string>();
+      for (let i = 0; i < actualCount; i++) {
+        removedIds.add(colOrder.get(index + i));
+      }
+      colOrder.delete(index, actualCount);
+
+      const cells = sheet.get('cells') as Y.Map<SheetCellData>;
+      for (const key of Array.from(cells.keys()) as string[]) {
+        const colId = key.split(':')[1];
+        if (removedIds.has(colId)) cells.delete(key);
+      }
+
+      const merges = sheet.get('mergeData') as Y.Map<Record<string, string>> | undefined;
+      merges?.forEach((merge, key) => {
+        if (removedIds.has(merge.startColId) || removedIds.has(merge.endColId)) {
+          merges.delete(key);
+        }
+      });
+    }, origin);
   }
 
   /**
@@ -290,6 +329,10 @@ export class UniverYjsModel {
       const rowHeader = unwrap<{ width: number; hidden?: number }>(meta?.get('rowHeader'));
       const columnHeader = unwrap<{ height: number; hidden?: number }>(meta?.get('columnHeader'));
       const backgroundImage = unwrap<Record<string, unknown>>(meta?.get('backgroundImage'));
+      const printOptions = unwrap<Record<string, unknown>>(meta?.get('printOptions'));
+      const pageMargins = unwrap<Record<string, unknown>>(meta?.get('pageMargins'));
+      const pageSetup = unwrap<Record<string, unknown>>(meta?.get('pageSetup'));
+      const headerFooter = unwrap<Record<string, unknown>>(meta?.get('headerFooter'));
 
       sheets[sheetId] = {
         id: sheetId,
@@ -313,6 +356,10 @@ export class UniverYjsModel {
         ...(rowHeader ? { rowHeader } : {}),
         ...(columnHeader ? { columnHeader } : {}),
         ...(backgroundImage ? { backgroundImage } : {}),
+        ...(printOptions ? { printOptions } : {}),
+        ...(pageMargins ? { pageMargins } : {}),
+        ...(pageSetup ? { pageSetup } : {}),
+        ...(headerFooter ? { headerFooter } : {}),
       };
     }
 

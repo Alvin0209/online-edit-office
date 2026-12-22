@@ -523,7 +523,7 @@ export async function parseDocxHighFidelity(params: {
   let imageCount = 0;
 
   const resolveWordImageUrl = async (rId: string | undefined): Promise<string | null> => {
-    if (!rId || !storeMediaAsset) return null;
+    if (!rId) return null;
     const rel = relsMap.get(rId);
     if (!rel || rel.external || !rel.target) return null;
     if (mediaUrlCache.has(rel.target)) return mediaUrlCache.get(rel.target)!;
@@ -540,20 +540,33 @@ export async function parseDocxHighFidelity(params: {
     }
     try {
       const buf = await entry.async('nodebuffer');
-      const stored = await storeMediaAsset({ buffer: buf, mimeType });
-      const url = stored.url ?? `/api/assets/${stored.id}`;
+      // API imports persist media in SeaweedFS. The preview and CLI paths do
+      // not always have an asset store, so retain the image inline instead of
+      // silently dropping it from the document.
+      if (storeMediaAsset) {
+        try {
+          const stored = await storeMediaAsset({ buffer: buf, mimeType });
+          const url = stored.url ?? `/api/assets/${stored.id}`;
+          mediaUrlCache.set(rel.target, url);
+          imageCount++;
+          ydoc.transact(() => {
+            ydoc.getMap(YDOC_ROOTS.ASSETS).set(stored.id, {
+              assetId: stored.id,
+              sha256: stored.sha256,
+              mimeType: stored.mimeType,
+              byteSize: stored.byteSize,
+              refType: 'image',
+              objectKey: stored.objectKey,
+            });
+          }, 'system-import');
+          return url;
+        } catch {
+          // Fall through to the inline representation when storage is down.
+        }
+      }
+      const url = `data:${mimeType};base64,${buf.toString('base64')}`;
       mediaUrlCache.set(rel.target, url);
       imageCount++;
-      ydoc.transact(() => {
-        ydoc.getMap(YDOC_ROOTS.ASSETS).set(stored.id, {
-          assetId: stored.id,
-          sha256: stored.sha256,
-          mimeType: stored.mimeType,
-          byteSize: stored.byteSize,
-          refType: 'image',
-          objectKey: stored.objectKey,
-        });
-      }, 'system-import');
       return url;
     } catch {
       mediaUrlCache.set(rel.target, null);
@@ -572,7 +585,7 @@ export async function parseDocxHighFidelity(params: {
     hasPageBreakAfter: boolean;
   }> => {
     const pPr = findChild(pNode, 'pPr');
-    const hasPageBreakBefore = flagEnabled(pPr, 'pageBreakBefore') === true;
+    let hasPageBreakBefore = flagEnabled(pPr, 'pageBreakBefore') === true;
     let hasPageBreakAfter = false;
     const runs: RichInlineRun[] = [];
     const images: Array<{ src: string; width?: number; height?: number }> = [];
@@ -637,6 +650,12 @@ export async function parseDocxHighFidelity(params: {
             }
           } else if (rc.local === 'cr') {
             text += '\n';
+          } else if (rc.local === 'lastRenderedPageBreak') {
+            // Word writes this marker after pagination has been calculated.
+            // Treat it as a page break so an imported document keeps the
+            // visible page boundary even when there is no explicit w:br.
+            if (runs.length === 0 && text.length === 0) hasPageBreakBefore = true;
+            else hasPageBreakAfter = true;
           } else if (rc.local === 'drawing' || rc.local === 'pict') {
             // Embedded Word image (<a:blip r:embed="..."/> or <v:imagedata r:id="..."/>)
             const blip = findFirstDesc(rc, 'blip');

@@ -35,3 +35,7 @@ Desktop.ini
 .idea/
 *.swp
 *.swo
+
+# Local strategy scratch file
+YouHaveYourStrategyIHaveMySolution.py
+benchmarks/.office-fixtures/

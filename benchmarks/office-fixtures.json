@@ -1,0 +1,58 @@
+[
+  {
+    "name": "complex-word-bullets",
+    "format": "docx",
+    "url": "https://raw.githubusercontent.com/dotnet/Open-XML-SDK/main/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/wordprocessing/bullet/bullet-complex.docx",
+    "license": "MIT",
+    "sha256": "167D4ECAB381D6855601BDDFAB40DAF43DD5CEB0D2AAA449CF24897092138619",
+    "checks": ["numbering", "nested-list", "mixed-runs"]
+  },
+  {
+    "name": "word-header-and-page-break",
+    "format": "docx",
+    "url": "https://raw.githubusercontent.com/dotnet/Open-XML-SDK/main/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/ForTestCase/header.docx",
+    "license": "MIT",
+    "sha256": "2102F7E1178BFAB7DA69CB4EA7CDE4DAFE5A44CDC278BF66415CE1C873C3090E",
+    "checks": ["header-part", "numbering", "explicit-page-break", "last-rendered-page-break"]
+  },
+  {
+    "name": "word-body-image",
+    "format": "docx",
+    "url": "https://raw.githubusercontent.com/dotnet/Open-XML-SDK/main/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/wordprocessing/bookmark/bookmark-pic.docx",
+    "license": "MIT",
+    "sha256": "2E4AC39D4773C9F0DA44D8DFE4A6ECE1E431CE7329E4507ABCBF39E6FCCB4D4D",
+    "checks": ["embedded-image", "bookmark-content"]
+  },
+  {
+    "name": "excel-styles-and-tables",
+    "format": "xlsx",
+    "url": "https://raw.githubusercontent.com/dotnet/Open-XML-SDK/main/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/spreadsheet/Styles.xlsx",
+    "license": "MIT",
+    "sha256": "A1CA7E60BEFE2CA550CD4729D68028DE2A96AA163574892ED6A0890595B26468",
+    "checks": ["cell-styles", "number-formats", "tables", "merged-cells"]
+  },
+  {
+    "name": "excel-conditional-formatting",
+    "format": "xlsx",
+    "url": "https://raw.githubusercontent.com/dotnet/Open-XML-SDK/main/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/spreadsheet/CF.xlsx",
+    "license": "MIT",
+    "sha256": "178903F3D1C053FC7E062A34E441C1192DBCAD1173C6AA63DB555FABEA430BC0",
+    "checks": ["conditional-formatting", "multiple-sheets"]
+  },
+  {
+    "name": "excel-performance-workbook",
+    "format": "xlsx",
+    "url": "https://raw.githubusercontent.com/dotnet/Open-XML-SDK/main/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/bvt/PerformanceEng.xlsx",
+    "license": "MIT",
+    "sha256": "230F7F9FD5139153D9B6DD7AF64645CD54D151920396448CD009BF50DB4CB42B",
+    "checks": ["large-sparse-range", "formulas", "styles"]
+  },
+  {
+    "name": "excel-pivot-workbook",
+    "format": "xlsx",
+    "url": "https://raw.githubusercontent.com/dotnet/Open-XML-SDK/main/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/spreadsheet/Pivot.xlsx",
+    "license": "MIT",
+    "sha256": "3775909266B336D7825B15F2B7E8985E7CB27408A6424114CAE2C1F8771A2B90",
+    "checks": ["pivot-parts", "hidden-support-sheets", "formulas"]
+  }
+]
