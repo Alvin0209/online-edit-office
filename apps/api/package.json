@@ -1,6 +1,6 @@
 {
   "name": "@online-office/api",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -9,14 +9,14 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "dev:preview": "tsx watch src/preview-standalone.ts",
-    "start:preview": "node dist/preview-standalone.js"
+    "start:preview": "node dist/preview-standalone.js",
+    "test": "vitest run --pool=forks --poolOptions.forks.singleFork"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.726.0",
     "@fastify/cors": "^10.0.1",
     "@online-office/shared-schema": "*",
     "dotenv": "^16.4.7",
-    "exceljs": "^4.4.0",
     "fastify": "^5.2.1",
     "ioredis": "^5.4.2",
     "jsonwebtoken": "^9.0.2",

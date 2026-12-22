@@ -14,11 +14,89 @@ export function viewportRectToNormalized(
   pageHeightPx: number,
 ): NormalizedRect {
   const clamp = (n: number) => Math.max(0, Math.min(1, Number(n.toFixed(6))));
+  if (!Number.isFinite(pageWidthPx) || pageWidthPx <= 0 || !Number.isFinite(pageHeightPx) || pageHeightPx <= 0) {
+    return { x: 0, y: 0, w: 0, h: 0 };
+  }
   return {
     x: clamp(rect.x / pageWidthPx),
     y: clamp(rect.y / pageHeightPx),
     w: clamp(rect.w / pageWidthPx),
     h: clamp(rect.h / pageHeightPx),
+  };
+}
+
+/**
+ * Normalizes any rotation angle to {0, 90, 180, 270}.
+ */
+export function normalizePdfRotation(deg: number): 0 | 90 | 180 | 270 {
+  const mod = ((Math.round(deg / 90) * 90) % 360 + 360) % 360;
+  return mod as 0 | 90 | 180 | 270;
+}
+
+/**
+ * Maps a normalized top-left [0, 1] point from a rotated viewport (`deltaDeg` clockwise)
+ * back into canonical unrotated (0°) normalized coordinates for rotation-invariant storage.
+ */
+export function rotatedPointToCanonical(
+  pt: [number, number],
+  deltaDeg: number,
+): [number, number] {
+  const rot = normalizePdfRotation(deltaDeg);
+  const [vx, vy] = pt;
+  if (rot === 90) return [vy, 1 - vx];
+  if (rot === 180) return [1 - vx, 1 - vy];
+  if (rot === 270) return [1 - vy, vx];
+  return [vx, vy];
+}
+
+/**
+ * Maps a canonical unrotated (0°) normalized point into a rotated viewport (`deltaDeg` clockwise).
+ */
+export function canonicalPointToRotated(
+  pt: [number, number],
+  deltaDeg: number,
+): [number, number] {
+  const rot = normalizePdfRotation(deltaDeg);
+  const [cx, cy] = pt;
+  if (rot === 90) return [1 - cy, cx];
+  if (rot === 180) return [1 - cx, 1 - cy];
+  if (rot === 270) return [cy, 1 - cx];
+  return [cx, cy];
+}
+
+/**
+ * Maps a normalized rect from a rotated viewport (`deltaDeg` clockwise) back to canonical 0° space.
+ */
+export function rotatedRectToCanonical(rect: NormalizedRect, deltaDeg: number): NormalizedRect {
+  const rot = normalizePdfRotation(deltaDeg);
+  if (rot === 0) return rect;
+  const p1 = rotatedPointToCanonical([rect.x, rect.y], rot);
+  const p2 = rotatedPointToCanonical([rect.x + rect.w, rect.y + rect.h], rot);
+  const x = Math.min(p1[0], p2[0]);
+  const y = Math.min(p1[1], p2[1]);
+  return {
+    x: Number(x.toFixed(6)),
+    y: Number(y.toFixed(6)),
+    w: Number(Math.abs(p2[0] - p1[0]).toFixed(6)),
+    h: Number(Math.abs(p2[1] - p1[1]).toFixed(6)),
+  };
+}
+
+/**
+ * Maps a canonical 0° normalized rect into a rotated viewport (`deltaDeg` clockwise).
+ */
+export function canonicalRectToRotated(rect: NormalizedRect, deltaDeg: number): NormalizedRect {
+  const rot = normalizePdfRotation(deltaDeg);
+  if (rot === 0) return rect;
+  const p1 = canonicalPointToRotated([rect.x, rect.y], rot);
+  const p2 = canonicalPointToRotated([rect.x + rect.w, rect.y + rect.h], rot);
+  const x = Math.min(p1[0], p2[0]);
+  const y = Math.min(p1[1], p2[1]);
+  return {
+    x: Number(x.toFixed(6)),
+    y: Number(y.toFixed(6)),
+    w: Number(Math.abs(p2[0] - p1[0]).toFixed(6)),
+    h: Number(Math.abs(p2[1] - p1[1]).toFixed(6)),
   };
 }
 
@@ -35,6 +113,39 @@ export function normalizedRectToPdfPoints(
   const x = rect.x * pdfPageWidthPt;
   const y = pdfPageHeightPt - (rect.y + rect.h) * pdfPageHeightPt;
   return { x, y, width, height };
+}
+
+/**
+ * Converts a canonical normalized rect (relative to a page's natural intrinsic upright view)
+ * into unrotated PDF page coordinates honoring CropBox offsets and intrinsic `/Rotate`.
+ */
+export function normalizedRectToPdfPointsWithBox(
+  rect: NormalizedRect,
+  cropBox: { x: number; y: number; width: number; height: number },
+  intrinsicRotationDeg: number,
+): { x: number; y: number; width: number; height: number } {
+  // Convert upright intrinsic-view rect back into raw unrotated CropBox top-left space
+  const rawRect = rotatedRectToCanonical(rect, intrinsicRotationDeg);
+  const base = normalizedRectToPdfPoints(rawRect, cropBox.width, cropBox.height);
+  return {
+    x: cropBox.x + base.x,
+    y: cropBox.y + base.y,
+    width: base.width,
+    height: base.height,
+  };
+}
+
+/**
+ * Converts a canonical normalized point (relative to a page's natural intrinsic upright view)
+ * into raw PDF point coordinates honoring CropBox offsets and intrinsic `/Rotate`.
+ */
+export function normalizedPointToPdfPointWithBox(
+  pt: [number, number],
+  cropBox: { x: number; y: number; width: number; height: number },
+  intrinsicRotationDeg: number,
+): [number, number] {
+  const [rx, ry] = rotatedPointToCanonical(pt, intrinsicRotationDeg);
+  return [cropBox.x + rx * cropBox.width, cropBox.y + (1 - ry) * cropBox.height];
 }
 
 function perpendicularDistance(
@@ -100,6 +211,16 @@ export class PdfYjsModel {
     return annotations;
   }
 
+  private getPageRotationsMap(): Y.Map<number> {
+    const layers = this.doc.getMap<unknown>(YDOC_ROOTS.PDF_LAYERS);
+    let rotations = layers.get('pageRotations') as Y.Map<number> | undefined;
+    if (!rotations) {
+      rotations = new Y.Map<number>();
+      layers.set('pageRotations', rotations);
+    }
+    return rotations;
+  }
+
   upsertAnnotation(annotation: PdfAnnotationData, origin = 'local-pdf'): void {
     const normalized: PdfAnnotationData = {
       ...annotation,
@@ -127,5 +248,25 @@ export class PdfYjsModel {
       }
     });
     return list.sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  /**
+   * Stores user-added rotation delta (0/90/180/270) for all pages (`'global'`) or a specific page.
+   */
+  setRotation(deltaDeg: number, pageKey = 'global', origin = 'local-pdf'): void {
+    const norm = normalizePdfRotation(deltaDeg);
+    this.doc.transact(() => {
+      const map = this.getPageRotationsMap();
+      if (norm === 0) map.delete(pageKey);
+      else map.set(pageKey, norm);
+    }, origin);
+  }
+
+  getRotation(pageKey = 'global'): 0 | 90 | 180 | 270 {
+    const layers = this.doc.getMap<unknown>(YDOC_ROOTS.PDF_LAYERS);
+    const rotations = layers.get('pageRotations') as Y.Map<number> | undefined;
+    if (!(rotations instanceof Y.Map)) return 0;
+    const raw = rotations.get(pageKey);
+    return typeof raw === 'number' ? normalizePdfRotation(raw) : 0;
   }
 }

@@ -42,8 +42,10 @@ export const WS_CLOSE_CODES = {
 export const STATELESS_EVENTS = {
   EPOCH_RESET: 'EPOCH_RESET',
   ROLE_UPDATED: 'ROLE_UPDATED',
+  CLOSE_ROOM: 'CLOSE_ROOM',
   SNAPSHOT_SAVED: 'SNAPSHOT_SAVED',
   WAL_SAVED: 'WAL_SAVED',
+  WAL_SAVE_FAILED: 'WAL_SAVE_FAILED',
 } as const;
 
 export interface CollabJwtPayload {
@@ -63,8 +65,23 @@ export interface AssetManifestItem {
   sha256: string;
   mimeType: string;
   byteSize: number;
-  refType: 'image' | 'attachment' | 'pdf_base' | 'stamp';
+  refType:
+    | 'image'
+    | 'attachment'
+    | 'pdf_base'
+    | 'stamp'
+    | 'doc_source'
+    | 'sheet_source'
+    | 'slide_source'
+    | 'pptx_source';
   objectKey?: string;
+}
+
+export interface ImportWarning {
+  code: string;
+  feature: string;
+  count: number;
+  message: string;
 }
 
 export interface CommentAnchor {
@@ -368,7 +385,11 @@ export interface StatelessControlMessage {
   newEpoch?: number;
   versionNo?: number;
   restoredBy?: string;
+  userId?: string;
   role?: DocRole;
   seq?: number;
+  /** Map of Yjs clientID (stringified) -> durably persisted clock after WAL commit */
+  persistedClocks?: Record<string, number>;
+  error?: string;
   timestamp: number;
 }

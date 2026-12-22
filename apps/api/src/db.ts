@@ -11,6 +11,7 @@ import pg from 'pg';
 import * as Y from 'yjs';
 import {
   type DocType,
+  type ImportWarning,
   YDOC_ROOTS,
   extractAssetManifest,
   extractPlainTextExcerpt,
@@ -37,6 +38,9 @@ export const SEED_USERS = {
 export const pool = new pg.Pool({
   connectionString: config.databaseUrl,
   max: 20,
+});
+pool.on('error', (err) => {
+  console.error('[api:pg] idle pool client error:', err.message);
 });
 
 export const s3 = new S3Client({
@@ -180,15 +184,18 @@ export async function generateStarterPdfBuffer(): Promise<Buffer> {
 
 /**
  * Content-addressed binary storage (SHA-256 deduplicated in document_assets + SeaweedFS S3).
+ * Uses atomic ON CONFLICT upsert so concurrent identical uploads never fail with 23505.
  */
 export async function storeAssetBlob(params: {
   buffer: Buffer;
   mimeType: string;
   creatorId: string;
   meta?: Record<string, unknown>;
+  queryable?: pg.Pool | pg.PoolClient;
 }): Promise<{ id: string; sha256: string; objectKey: string; byteSize: number }> {
+  const db = params.queryable ?? pool;
   const sha256 = sha256Hex(params.buffer);
-  const existing = await pool.query<{
+  const existing = await db.query<{
     id: string;
     object_key: string;
     byte_size: string;
@@ -200,7 +207,7 @@ export async function storeAssetBlob(params: {
   );
 
   if (existing.rows[0]) {
-    await pool.query(
+    await db.query(
       `UPDATE document_assets SET ref_count = ref_count + 1, gc_eligible_at = NULL WHERE id = $1`,
       [existing.rows[0].id],
     );
@@ -216,10 +223,18 @@ export async function storeAssetBlob(params: {
   const objectKey = `blobs/${sha256.slice(0, 2)}/${sha256.slice(2, 4)}/${sha256}`;
   await uploadS3(objectKey, params.buffer, params.mimeType);
 
-  await pool.query(
+  const upserted = await db.query<{
+    id: string;
+    object_key: string;
+    byte_size: string;
+  }>(
     `INSERT INTO document_assets
        (id, workspace_id, sha256, object_key, mime_type, byte_size, meta_json, ref_count, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 1, $8)`,
+     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 1, $8)
+     ON CONFLICT (workspace_id, sha256) DO UPDATE
+       SET ref_count = document_assets.ref_count + 1,
+           gc_eligible_at = NULL
+     RETURNING id, object_key, byte_size::text`,
     [
       assetId,
       DEFAULT_WORKSPACE_ID,
@@ -231,8 +246,13 @@ export async function storeAssetBlob(params: {
       params.creatorId,
     ],
   );
-
-  return { id: assetId, sha256, objectKey, byteSize: params.buffer.byteLength };
+  const row = upserted.rows[0];
+  return {
+    id: row.id,
+    sha256,
+    objectKey: row.object_key,
+    byteSize: Number(row.byte_size),
+  };
 }
 
 export async function loadSnapshotBytes(snap: {
@@ -247,12 +267,14 @@ export async function loadSnapshotBytes(snap: {
 }
 
 /**
- * Reconstructs the full latest Y.Doc from PostgreSQL (head snapshot + uncompacted WAL).
+ * Reconstructs the full latest Y.Doc from PostgreSQL (head snapshot + uncompacted WAL)
+ * and returns the exact `replayedMaxSeq` actually applied so snapshots never skip concurrent WAL.
  */
 export async function reconstructLatestYDoc(docId: string): Promise<{
   ydoc: Y.Doc;
   docEpoch: number;
   latestUpdateSeq: string;
+  replayedMaxSeq: string;
   docType: DocType;
   title: string;
   baseAssetId: string | null;
@@ -273,10 +295,11 @@ export async function reconstructLatestYDoc(docId: string): Promise<{
     [docId],
   );
   const docRow = docRes.rows[0];
-  if (!docRow) throw new Error('Document not found');
+  if (!docRow) throw Object.assign(new Error('Document not found'), { statusCode: 404 });
 
   const ydoc = new Y.Doc();
-  let compactedSeq = '0';
+  let compactedSeq = 0n;
+  let replayedMaxSeq = 0n;
 
   if (docRow.head_snapshot_id) {
     const snapRes = await pool.query<{
@@ -290,18 +313,19 @@ export async function reconstructLatestYDoc(docId: string): Promise<{
       [docRow.head_snapshot_id],
     );
     if (snapRes.rows[0]) {
-      compactedSeq = snapRes.rows[0].compacted_up_to_seq;
+      compactedSeq = BigInt(snapRes.rows[0].compacted_up_to_seq);
+      replayedMaxSeq = compactedSeq;
       const v2 = await loadSnapshotBytes(snapRes.rows[0]);
       Y.applyUpdateV2(ydoc, v2);
     }
   }
 
-  const walRes = await pool.query<{ encoding: string; update_data: Buffer }>(
-    `SELECT encoding, update_data
+  const walRes = await pool.query<{ seq: string; encoding: string; update_data: Buffer }>(
+    `SELECT seq::text, encoding, update_data
        FROM doc_yjs_updates
       WHERE doc_id = $1 AND doc_epoch = $2 AND seq > $3
       ORDER BY seq ASC`,
-    [docId, docRow.doc_epoch, compactedSeq],
+    [docId, docRow.doc_epoch, compactedSeq.toString()],
   );
   for (const row of walRes.rows) {
     if (row.encoding === 'yjs-v2') {
@@ -309,12 +333,15 @@ export async function reconstructLatestYDoc(docId: string): Promise<{
     } else {
       Y.applyUpdate(ydoc, new Uint8Array(row.update_data));
     }
+    const s = BigInt(row.seq);
+    if (s > replayedMaxSeq) replayedMaxSeq = s;
   }
 
   return {
     ydoc,
     docEpoch: docRow.doc_epoch,
     latestUpdateSeq: docRow.latest_update_seq,
+    replayedMaxSeq: replayedMaxSeq.toString(),
     docType: docRow.doc_type,
     title: docRow.title,
     baseAssetId: docRow.base_asset_id,
@@ -461,6 +488,7 @@ export async function createDocumentWithInitialSnapshot(params: {
   versionNo: number;
   parentFolderId: string | null;
   importSummary?: string;
+  importWarnings?: ImportWarning[];
 }> {
   const docId = crypto.randomUUID();
   let baseAssetId: string | undefined;
@@ -507,6 +535,7 @@ export async function createDocumentWithInitialSnapshot(params: {
 
   const ydoc = new Y.Doc();
   let importSummary: string | undefined;
+  let importWarnings: ImportWarning[] | undefined;
   let initialLabel = '初始版本';
   try {
     if (uploadedBuffer) {
@@ -529,6 +558,7 @@ export async function createDocumentWithInitialSnapshot(params: {
         },
       });
       importSummary = stats.summary;
+      importWarnings = stats.warnings;
       if (params.fileName) initialLabel = `本地导入：${params.fileName}`;
     } else if (params.docType === 'sheet' && params.templateId) {
       const tpl = populateYDocFromExcelTemplate({
@@ -584,7 +614,7 @@ export async function createDocumentWithInitialSnapshot(params: {
       parentFolderId: params.parentFolderId ?? null,
       initialLabel,
     });
-    return { ...created, importSummary };
+    return { ...created, importSummary, ...(importWarnings?.length ? { importWarnings } : {}) };
   } finally {
     ydoc.destroy();
   }
@@ -630,10 +660,15 @@ export async function callCollabInternal(
   payload: Record<string, unknown>,
 ): Promise<Record<string, unknown> | null> {
   try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (config.collabInternalSecret) {
+      headers['x-internal-secret'] = config.collabInternalSecret;
+    }
     const res = await fetch(`${config.collabInternalUrl}${pathName}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) return null;
     return (await res.json()) as Record<string, unknown>;
@@ -784,81 +819,110 @@ export async function restoreSnapshotWithNewEpoch(params: {
 }
 
 /**
- * Replaces an existing slide document's Y.Doc with a newly parsed high-fidelity .pptx upload,
- * safely incrementing doc_epoch so all active collaborators switch cleanly without ghost merges.
+ * Shared epoch-safe replacement helper for Word / Excel / PPT re-imports.
+ * Performs parsing, asset uploads, and Zstd encoding OUTSIDE the PostgreSQL transaction
+ * to avoid pool-exhaustion deadlocks and long row locks.
  */
-export async function replacePptDocumentFromFile(params: {
+async function replaceOfficeDocumentFromFile(params: {
   docId: string;
+  expectedDocType: 'doc' | 'sheet' | 'slide';
+  mimeType: string;
+  refType: 'doc_source' | 'sheet_source' | 'pptx_source';
+  typeLabel: string;
   actorId: string;
   actorName: string;
   fileName: string;
   fileBuffer: Buffer;
   title?: string;
-}): Promise<{ newEpoch: number; versionNo: number; importSummary: string }> {
-  await callCollabInternal(`/internal/docs/${params.docId}/flush`, {
-    freeze: true,
-    createBackup: true,
-    createdBy: params.actorId,
+}): Promise<{
+  newEpoch: number;
+  versionNo: number;
+  importSummary: string;
+  importWarnings: ImportWarning[];
+}> {
+  const preCheck = await pool.query<{ title: string; doc_epoch: number; latest_version_no: number }>(
+    `SELECT title, doc_epoch, latest_version_no
+       FROM documents
+      WHERE id = $1 AND doc_type = $2 AND deleted_at IS NULL`,
+    [params.docId, params.expectedDocType],
+  );
+  if (!preCheck.rows[0]) {
+    throw Object.assign(new Error(`未找到对应的 ${params.typeLabel} 文档`), { statusCode: 404 });
+  }
+
+  // Upload source blob & parse OOXML BEFORE opening the DB transaction or freezing the room
+  const storedSource = await storeAssetBlob({
+    buffer: params.fileBuffer,
+    mimeType: params.mimeType,
+    creatorId: params.actorId,
+    meta: { fileName: params.fileName },
   });
 
-  const client = await pool.connect();
+  const nextTitlePreview = params.title?.trim() || preCheck.rows[0].title;
+  const ydoc = new Y.Doc({ gc: true });
+  let importSummary = '';
+  let importWarnings: ImportWarning[] = [];
   try {
-    await client.query('BEGIN');
-    const docRes = await client.query<{
-      doc_type: DocType;
-      title: string;
-      schema_version: string;
-      doc_epoch: number;
-      latest_version_no: number;
-      head_snapshot_id: string | null;
-    }>(
-      `SELECT doc_type, title, schema_version, doc_epoch, latest_version_no, head_snapshot_id
-         FROM documents
-        WHERE id = $1 AND doc_type = 'slide' AND deleted_at IS NULL
-        FOR UPDATE`,
-      [params.docId],
-    );
-    const docRow = docRes.rows[0];
-    if (!docRow) throw Object.assign(new Error('未找到对应的 PPT 文档'), { statusCode: 404 });
+    const stats = await populateYDocFromUploadedFile({
+      ydoc,
+      docId: params.docId,
+      docType: params.expectedDocType,
+      title: nextTitlePreview,
+      fileName: params.fileName,
+      fileBuffer: params.fileBuffer,
+      storeMediaAsset: async ({ buffer, mimeType }) => {
+        const saved = await storeAssetBlob({
+          buffer,
+          mimeType,
+          creatorId: params.actorId,
+        });
+        return { ...saved, mimeType };
+      },
+    });
+    importSummary = stats.summary;
+    importWarnings = stats.warnings;
 
-    const newEpoch = docRow.doc_epoch + 1;
-    const nextVersionNo = docRow.latest_version_no + 1;
-    const nextTitle = params.title?.trim() || docRow.title;
-
-    const storedPptxSource = await storeAssetBlob({
-      buffer: params.fileBuffer,
-      mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-      creatorId: params.actorId,
+    await callCollabInternal(`/internal/docs/${params.docId}/flush`, {
+      freeze: true,
+      createBackup: true,
+      createdBy: params.actorId,
     });
 
-    const ydoc = new Y.Doc({ gc: true });
-    let importSummary = '';
+    const client = await pool.connect();
     try {
-      const stats = await populateYDocFromUploadedFile({
-        ydoc,
-        docId: params.docId,
-        docType: 'slide',
-        title: nextTitle,
-        fileName: params.fileName,
-        fileBuffer: params.fileBuffer,
-        storeMediaAsset: async ({ buffer, mimeType }) => {
-          const saved = await storeAssetBlob({
-            buffer,
-            mimeType,
-            creatorId: params.actorId,
-          });
-          return { ...saved, mimeType };
-        },
-      });
-      importSummary = stats.summary;
+      await client.query('BEGIN');
+      const docRes = await client.query<{
+        doc_type: DocType;
+        title: string;
+        schema_version: string;
+        doc_epoch: number;
+        latest_version_no: number;
+        head_snapshot_id: string | null;
+      }>(
+        `SELECT doc_type, title, schema_version, doc_epoch, latest_version_no, head_snapshot_id
+           FROM documents
+          WHERE id = $1 AND doc_type = $2 AND deleted_at IS NULL
+          FOR UPDATE`,
+        [params.docId, params.expectedDocType],
+      );
+      const docRow = docRes.rows[0];
+      if (!docRow) {
+        throw Object.assign(new Error(`未找到对应的 ${params.typeLabel} 文档`), { statusCode: 404 });
+      }
+
+      const newEpoch = docRow.doc_epoch + 1;
+      const nextVersionNo = docRow.latest_version_no + 1;
+      const nextTitle = params.title?.trim() || docRow.title;
+
       ydoc.transact(() => {
+        ydoc.getMap(YDOC_ROOTS.META).set('title', nextTitle);
         ydoc.getMap(YDOC_ROOTS.META).set('docEpoch', newEpoch);
-        ydoc.getMap(YDOC_ROOTS.ASSETS).set(storedPptxSource.id, {
-          assetId: storedPptxSource.id,
-          sha256: storedPptxSource.sha256,
-          mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-          byteSize: storedPptxSource.byteSize,
-          refType: 'pptx_source',
+        ydoc.getMap(YDOC_ROOTS.ASSETS).set(storedSource.id, {
+          assetId: storedSource.id,
+          sha256: storedSource.sha256,
+          mimeType: params.mimeType,
+          byteSize: storedSource.byteSize,
+          refType: params.refType,
         });
       }, 'system-import');
 
@@ -885,10 +949,10 @@ export async function replacePptDocumentFromFile(params: {
            asset_manifest, author_ids, created_by, ops_count, is_pinned
          ) VALUES (
            $1, $2, $3, $4, $5,
-           'named_version', $6, $7, 'slide', $8,
-           0, 'yjs-v2-zstd', $9, $10,
-           $11, $12, $13, $14,
-           $15::jsonb, $16::uuid[], $17, 0, TRUE
+           'named_version', $6, $7, $8, $9,
+           0, 'yjs-v2-zstd', $10, $11,
+           $12, $13, $14, $15,
+           $16::jsonb, $17::uuid[], $18, 0, TRUE
          )`,
         [
           newSnapshotId,
@@ -896,8 +960,9 @@ export async function replacePptDocumentFromFile(params: {
           newEpoch,
           nextVersionNo,
           docRow.head_snapshot_id,
-          `重新导入 PPT：${params.fileName}`,
+          `重新导入 ${params.typeLabel}：${params.fileName}`,
           `由 ${params.actorName} 重新高保真解析导入（${importSummary}）`,
+          params.expectedDocType,
           docRow.schema_version,
           inlinePayload,
           objectKey,
@@ -928,36 +993,49 @@ export async function replacePptDocumentFromFile(params: {
           newEpoch,
           nextVersionNo,
           newSnapshotId,
-          storedPptxSource.id,
+          storedSource.id,
           params.actorId,
         ],
       );
+
+      await client.query('COMMIT');
+
+      await callCollabInternal(`/internal/docs/${params.docId}/epoch-reset`, {
+        newEpoch,
+        versionNo: nextVersionNo,
+        restoredBy: params.actorName,
+      });
+
+      return { newEpoch, versionNo: nextVersionNo, importSummary, importWarnings };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      await callCollabInternal(`/internal/docs/${params.docId}/unfreeze`, {});
+      throw err;
     } finally {
-      ydoc.destroy();
+      client.release();
     }
-
-    await client.query('COMMIT');
-
-    await callCollabInternal(`/internal/docs/${params.docId}/epoch-reset`, {
-      newEpoch,
-      versionNo: nextVersionNo,
-      restoredBy: params.actorName,
-    });
-
-    return { newEpoch, versionNo: nextVersionNo, importSummary };
-  } catch (err) {
-    await client.query('ROLLBACK');
-    await callCollabInternal(`/internal/docs/${params.docId}/unfreeze`, {});
-    throw err;
   } finally {
-    client.release();
+    ydoc.destroy();
   }
 }
 
-/**
- * Replaces an existing Word ('doc') document with a freshly parsed high-fidelity .docx/.md/.html file,
- * bumping doc_epoch so all connected clients cleanly sync without stale merge conflicts.
- */
+export async function replacePptDocumentFromFile(params: {
+  docId: string;
+  actorId: string;
+  actorName: string;
+  fileName: string;
+  fileBuffer: Buffer;
+  title?: string;
+}) {
+  return replaceOfficeDocumentFromFile({
+    ...params,
+    expectedDocType: 'slide',
+    mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    refType: 'pptx_source',
+    typeLabel: 'PPT',
+  });
+}
+
 export async function replaceDocDocumentFromFile(params: {
   docId: string;
   actorId: string;
@@ -965,155 +1043,29 @@ export async function replaceDocDocumentFromFile(params: {
   fileName: string;
   fileBuffer: Buffer;
   title?: string;
-}): Promise<{ newEpoch: number; versionNo: number; importSummary: string }> {
-  await callCollabInternal(`/internal/docs/${params.docId}/flush`, {
-    freeze: true,
-    createBackup: true,
-    createdBy: params.actorId,
+}) {
+  return replaceOfficeDocumentFromFile({
+    ...params,
+    expectedDocType: 'doc',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    refType: 'doc_source',
+    typeLabel: 'Word',
   });
+}
 
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-
-    const docRes = await client.query<{
-      doc_type: DocType;
-      schema_version: string;
-      doc_epoch: number;
-      latest_version_no: number;
-      head_snapshot_id: string | null;
-      title: string;
-    }>(
-      `SELECT doc_type, schema_version, doc_epoch, latest_version_no, head_snapshot_id, title
-         FROM documents
-        WHERE id = $1 AND doc_type = 'doc' AND deleted_at IS NULL
-        FOR UPDATE`,
-      [params.docId],
-    );
-    const docRow = docRes.rows[0];
-    if (!docRow) throw Object.assign(new Error('未找到对应的 Word 文档'), { statusCode: 404 });
-
-    const newEpoch = docRow.doc_epoch + 1;
-    const nextVersionNo = docRow.latest_version_no + 1;
-    const nextTitle = params.title?.trim() || docRow.title;
-
-    const storedSource = await storeAssetBlob({
-      buffer: params.fileBuffer,
-      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      creatorId: params.actorId,
-    });
-
-    const ydoc = new Y.Doc({ gc: true });
-    let importSummary = '';
-    try {
-      const stats = await populateYDocFromUploadedFile({
-        ydoc,
-        docId: params.docId,
-        docType: 'doc',
-        title: nextTitle,
-        fileName: params.fileName,
-        fileBuffer: params.fileBuffer,
-        storeMediaAsset: async ({ buffer, mimeType }) => {
-          const saved = await storeAssetBlob({
-            buffer,
-            mimeType,
-            creatorId: params.actorId,
-          });
-          return { ...saved, mimeType };
-        },
-      });
-      importSummary = stats.summary;
-      ydoc.transact(() => {
-        ydoc.getMap(YDOC_ROOTS.META).set('docEpoch', newEpoch);
-        ydoc.getMap(YDOC_ROOTS.ASSETS).set(storedSource.id, {
-          assetId: storedSource.id,
-          sha256: storedSource.sha256,
-          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-          byteSize: storedSource.byteSize,
-          refType: 'doc_source',
-        });
-      }, 'system-import');
-
-      const encoded = encodeYDocSnapshotZstd(ydoc);
-      const excerpt = extractPlainTextExcerpt(ydoc, 500);
-      const manifest = extractAssetManifest(ydoc);
-
-      const newSnapshotId = crypto.randomUUID();
-      let inlinePayload: Buffer | null = null;
-      let objectKey: string | null = null;
-      if (encoded.compressed.byteLength <= config.snapshotInlineMaxBytes) {
-        inlinePayload = encoded.compressed;
-      } else {
-        objectKey = `snapshots/${params.docId}/e${newEpoch}_v${nextVersionNo}_${newSnapshotId}.yjs.zst`;
-        await uploadS3(objectKey, encoded.compressed, 'application/octet-stream');
-      }
-
-      await client.query(
-        `INSERT INTO doc_snapshots (
-           id, doc_id, doc_epoch, version_no, parent_snapshot_id,
-           snapshot_kind, label, description, doc_type, schema_version,
-           compacted_up_to_seq, yjs_encoding, yjs_state_inline, yjs_state_object_key,
-           yjs_state_vector, yjs_byte_size, yjs_sha256, plain_text_excerpt,
-           asset_manifest, author_ids, created_by, ops_count, is_pinned
-         ) VALUES (
-           $1, $2, $3, $4, $5,
-           'named_version', $6, $7, 'doc', $8,
-           0, 'yjs-v2-zstd', $9, $10,
-           $11, $12, $13, $14,
-           $15::jsonb, $16::uuid[], $17, 0, TRUE
-         )`,
-        [
-          newSnapshotId,
-          params.docId,
-          newEpoch,
-          nextVersionNo,
-          docRow.head_snapshot_id,
-          `重新导入 Word：${params.fileName}`,
-          `由 ${params.actorName} 重新高保真解析导入（${importSummary}）`,
-          docRow.schema_version,
-          inlinePayload,
-          objectKey,
-          encoded.stateVector,
-          encoded.compressed.byteLength,
-          encoded.sha256,
-          excerpt,
-          JSON.stringify(manifest),
-          [params.actorId],
-          params.actorId,
-        ],
-      );
-
-      await client.query(
-        `UPDATE documents
-            SET title = $2,
-                doc_epoch = $3,
-                latest_version_no = $4,
-                latest_update_seq = 0,
-                head_snapshot_id = $5,
-                base_asset_id = $6,
-                updated_by = $7,
-                updated_at = now()
-          WHERE id = $1`,
-        [params.docId, nextTitle, newEpoch, nextVersionNo, newSnapshotId, storedSource.id, params.actorId],
-      );
-    } finally {
-      ydoc.destroy();
-    }
-
-    await client.query('COMMIT');
-
-    await callCollabInternal(`/internal/docs/${params.docId}/epoch-reset`, {
-      newEpoch,
-      versionNo: nextVersionNo,
-      restoredBy: params.actorName,
-    });
-
-    return { newEpoch, versionNo: nextVersionNo, importSummary };
-  } catch (err) {
-    await client.query('ROLLBACK');
-    await callCollabInternal(`/internal/docs/${params.docId}/unfreeze`, {});
-    throw err;
-  } finally {
-    client.release();
-  }
+export async function replaceSheetDocumentFromFile(params: {
+  docId: string;
+  actorId: string;
+  actorName: string;
+  fileName: string;
+  fileBuffer: Buffer;
+  title?: string;
+}) {
+  return replaceOfficeDocumentFromFile({
+    ...params,
+    expectedDocType: 'sheet',
+    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    refType: 'sheet_source',
+    typeLabel: 'Excel',
+  });
 }

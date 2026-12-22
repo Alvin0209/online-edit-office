@@ -1,7 +1,13 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import cors from '@fastify/cors';
+import dotenv from 'dotenv';
 import Fastify from 'fastify';
 import { registerHttpCompression } from './http-compression.js';
 import { registerPreviewRoutes } from './preview-routes.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
 /**
  * Pure stateless standalone File Preview Microservice entrypoint.
@@ -32,3 +38,14 @@ app.listen({ port, host: '0.0.0.0' })
     app.log.error(err);
     process.exit(1);
   });
+
+const shutdown = async (signal: string) => {
+  console.log(`[preview-api] received ${signal}, shutting down...`);
+  try {
+    await app.close();
+  } finally {
+    process.exit(0);
+  }
+};
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('SIGINT', () => void shutdown('SIGINT'));

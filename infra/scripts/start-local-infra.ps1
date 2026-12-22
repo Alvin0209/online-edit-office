@@ -1,10 +1,13 @@
 $ErrorActionPreference = 'Stop'
 
-$PgBin = "E:\tools\postgres16\pgsql\bin"
-$PgData = "E:\data\online-office\pgdata"
-$PgLog = "E:\data\online-office\postgres.log"
-$WeedExe = "E:\tools\seaweedfs\weed.exe"
-$WeedData = "E:\data\online-office\seaweedfs"
+$PgBin = if ($env:PG_BIN) { $env:PG_BIN } else { "E:\tools\postgres16\pgsql\bin" }
+$DataDir = if ($env:OFFICE_DATA_DIR) { $env:OFFICE_DATA_DIR } else { "E:\data\online-office" }
+$PgData = Join-Path $DataDir "pgdata"
+$PgLog = Join-Path $DataDir "postgres.log"
+$WeedExe = if ($env:WEED_EXE) { $env:WEED_EXE } else { "E:\tools\seaweedfs\weed.exe" }
+$WeedData = Join-Path $DataDir "seaweedfs"
+$WeedOutLog = Join-Path $DataDir "seaweedfs.out.log"
+$WeedErrLog = Join-Path $DataDir "seaweedfs.err.log"
 $S3Config = (Resolve-Path (Join-Path $PSScriptRoot "..\seaweedfs\s3.json")).Path
 
 New-Item -ItemType Directory -Force -Path $PgData, $WeedData | Out-Null
@@ -49,8 +52,8 @@ if (-not $s3Up) {
     Start-Process -FilePath $WeedExe `
         -ArgumentList "server", "-dir=$WeedData", "-s3", "-s3.port=8333", "-s3.config=$S3Config", "-volume.max=100" `
         -WindowStyle Hidden `
-        -RedirectStandardOutput "E:\data\online-office\seaweedfs.out.log" `
-        -RedirectStandardError "E:\data\online-office\seaweedfs.err.log"
+        -RedirectStandardOutput $WeedOutLog `
+        -RedirectStandardError $WeedErrLog
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 500
         if (Test-NetConnection -ComputerName 127.0.0.1 -Port 8333 -InformationLevel Quiet -WarningAction SilentlyContinue) {

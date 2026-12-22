@@ -34,38 +34,87 @@ interface ConnectionContext {
   docEpoch: number;
 }
 
+const HOCUSPOCUS_MSG = {
+  SYNC: 0,
+  SYNC_REPLY: 4,
+  STATELESS: 5,
+  BROADCAST_STATELESS: 6,
+} as const;
+
+const REDIS_ORIGIN = '__hocuspocus__redis__origin__';
+const MAX_INTERNAL_BODY_BYTES = 1024 * 1024;
+
 const storage = new CollabStorage();
-const walManager = new WalCompactionManager(storage, (docId, seq) => {
-  const activeDoc = hocuspocus.documents.get(docId);
-  if (!activeDoc) return;
-  const msg: StatelessControlMessage = {
-    type: STATELESS_EVENTS.WAL_SAVED,
-    docId,
-    seq: Number(seq),
-    timestamp: Date.now(),
-  };
-  activeDoc.broadcastStateless(JSON.stringify(msg));
-});
-const frozenDocs = new Set<string>();
+const walManager = new WalCompactionManager(
+  storage,
+  (docId, seq, persistedClocks) => {
+    const activeDoc = hocuspocus.documents.get(docId);
+    if (!activeDoc) return;
+    const msg: StatelessControlMessage = {
+      type: STATELESS_EVENTS.WAL_SAVED,
+      docId,
+      seq: Number(seq),
+      persistedClocks,
+      timestamp: Date.now(),
+    };
+    activeDoc.broadcastStateless(JSON.stringify(msg));
+  },
+  (docId, errorMessage) => {
+    const activeDoc = hocuspocus.documents.get(docId);
+    if (!activeDoc) return;
+    const msg: StatelessControlMessage = {
+      type: STATELESS_EVENTS.WAL_SAVE_FAILED,
+      docId,
+      error: errorMessage,
+      timestamp: Date.now(),
+    };
+    activeDoc.broadcastStateless(JSON.stringify(msg));
+  },
+);
+
+/** Map of docId -> freeze expiry timestamp (ms) so a crashed API never freezes a room forever */
+const frozenDocs = new Map<string, number>();
 const roomEpochs = new Map<string, number>();
 
+function isDocFrozen(docId: string): boolean {
+  const expiresAt = frozenDocs.get(docId);
+  if (expiresAt === undefined) return false;
+  if (Date.now() > expiresAt) {
+    frozenDocs.delete(docId);
+    return false;
+  }
+  return true;
+}
+
+function freezeDoc(docId: string): void {
+  frozenDocs.set(docId, Date.now() + config.freezeTtlMs);
+}
+
+interface ParsedWireFrame {
+  messageType: number;
+  yjsUpdate: Uint8Array | null;
+}
+
 /**
- * Extracts raw Yjs V1 update payload from a Hocuspocus wire message if it is a SyncStep2 or SyncUpdate frame.
+ * Inspects a Hocuspocus v2 multiplexed wire frame.
+ * Extracts Yjs V1 update bytes for both MessageType.Sync (0) and MessageType.SyncReply (4),
+ * and surfaces MessageType.Stateless (5) / BroadcastStateless (6) so clients cannot spoof control events.
  */
-function extractYjsUpdateFromWireMessage(raw: Uint8Array): Uint8Array | null {
+function inspectWireMessage(raw: Uint8Array): ParsedWireFrame | null {
   try {
     const decoder = decoding.createDecoder(raw);
     // Hocuspocus v2 multiplex wire header starts with documentName varString
     decoding.readVarString(decoder);
     const messageType = decoding.readVarUint(decoder);
-    // 0 === MessageType.Sync in Hocuspocus / y-protocols
-    if (messageType !== 0) return null;
-    const syncMessageType = decoding.readVarUint(decoder);
-    // 1 === SyncStep2, 2 === SyncUpdate
-    if (syncMessageType === 1 || syncMessageType === 2) {
-      return decoding.readVarUint8Array(decoder);
+    if (messageType === HOCUSPOCUS_MSG.SYNC || messageType === HOCUSPOCUS_MSG.SYNC_REPLY) {
+      const syncMessageType = decoding.readVarUint(decoder);
+      // 1 === SyncStep2, 2 === SyncUpdate
+      if (syncMessageType === 1 || syncMessageType === 2) {
+        return { messageType, yjsUpdate: decoding.readVarUint8Array(decoder) };
+      }
+      return { messageType, yjsUpdate: null };
     }
-    return null;
+    return { messageType, yjsUpdate: null };
   } catch {
     return null;
   }
@@ -98,6 +147,7 @@ const hocuspocus = Server.configure({
   debounce: 60_000, // L1 WAL handles <1s durability; L2 compaction managed explicitly
   maxDebounce: 300_000,
   unloadImmediately: false,
+  stopOnSignals: false,
   extensions,
 
   async onAuthenticate(data: onAuthenticatePayload) {
@@ -128,14 +178,25 @@ const hocuspocus = Server.configure({
       throw { code: WS_CLOSE_CODES.ROLE_REVOKED, reason: 'Access revoked' };
     }
 
-    // Anti-ghost-edit Epoch guard: reject stale offline clients from older epochs
-    const clientEpochParam = requestParameters.get('epoch');
-    const clientEpoch = clientEpochParam ? Number(clientEpochParam) : payload.docEpoch;
-    if (Number.isFinite(clientEpoch) && clientEpoch < docRecord.doc_epoch) {
+    // Anti-ghost-edit Epoch guard:
+    // 1. Signed JWT epoch MUST NOT be behind the database epoch (cannot be bypassed via query string).
+    if (!Number.isInteger(payload.docEpoch) || payload.docEpoch < docRecord.doc_epoch) {
       throw {
         code: WS_CLOSE_CODES.EPOCH_MISMATCH,
         reason: `EPOCH_MISMATCH:${docRecord.doc_epoch}`,
       };
+    }
+
+    // 2. If query string supplies ?epoch=..., validate it strictly as well.
+    const clientEpochParam = requestParameters.get('epoch');
+    if (clientEpochParam !== null) {
+      const parsedEpoch = Number(clientEpochParam);
+      if (!Number.isInteger(parsedEpoch) || parsedEpoch < docRecord.doc_epoch) {
+        throw {
+          code: WS_CLOSE_CODES.EPOCH_MISMATCH,
+          reason: `EPOCH_MISMATCH:${docRecord.doc_epoch}`,
+        };
+      }
     }
 
     // Enforce server-side read-only on viewers
@@ -177,41 +238,55 @@ const hocuspocus = Server.configure({
       throw { code: 1009, reason: 'Frame exceeds max size limit' };
     }
 
-    if (frozenDocs.has(documentName)) {
-      const yjsUpdate = extractYjsUpdateFromWireMessage(update);
-      if (yjsUpdate) {
-        throw { code: 4423, reason: 'Document temporarily frozen for version restore' };
-      }
+    const frame = inspectWireMessage(update);
+    if (!frame) {
+      throw { code: WS_CLOSE_CODES.FORBIDDEN_WRITE, reason: 'Malformed wire frame' };
+    }
+
+    // Never allow client-injected stateless control frames (prevents EPOCH_RESET / WAL_SAVED spoofing)
+    if (
+      frame.messageType === HOCUSPOCUS_MSG.BROADCAST_STATELESS ||
+      frame.messageType === HOCUSPOCUS_MSG.STATELESS
+    ) {
+      throw {
+        code: WS_CLOSE_CODES.FORBIDDEN_WRITE,
+        reason: 'Client stateless control broadcasts are forbidden',
+      };
+    }
+
+    if (isDocFrozen(documentName) && frame.yjsUpdate) {
+      throw { code: 4423, reason: 'Document temporarily frozen for version restore' };
     }
 
     if (!ctx) return;
 
-    // Inspect incoming CRDT write frames before applying to room Y.Doc
-    if (ctx.role === 'viewer' || ctx.role === 'commenter') {
-      const yjsUpdate = extractYjsUpdateFromWireMessage(update);
-      if (yjsUpdate) {
-        const verdict = validateUpdateForRole(
-          document,
-          yjsUpdate,
-          ctx.role,
-          ctx.docType,
-          'v1',
+    // Inspect incoming CRDT write frames (Sync & SyncReply) before applying to room Y.Doc
+    if ((ctx.role === 'viewer' || ctx.role === 'commenter') && frame.yjsUpdate) {
+      const verdict = validateUpdateForRole(
+        document,
+        frame.yjsUpdate,
+        ctx.role,
+        ctx.docType,
+        'v1',
+      );
+      if (!verdict.allowed) {
+        console.warn(
+          `[collab:security] blocked unauthorized write by user=${ctx.userId} role=${ctx.role} doc=${documentName}: ${verdict.reason}`,
         );
-        if (!verdict.allowed) {
-          console.warn(
-            `[collab:security] blocked unauthorized write by user=${ctx.userId} role=${ctx.role} doc=${documentName}: ${verdict.reason}`,
-          );
-          throw {
-            code: WS_CLOSE_CODES.FORBIDDEN_WRITE,
-            reason: verdict.reason ?? 'Forbidden CRDT write',
-          };
-        }
+        throw {
+          code: WS_CLOSE_CODES.FORBIDDEN_WRITE,
+          reason: verdict.reason ?? 'Forbidden CRDT write',
+        };
       }
     }
   },
 
   async onChange(data: onChangePayload) {
-    const { documentName, document, update, context } = data;
+    const { documentName, document, update, context, transactionOrigin } = data;
+    // Skip updates replicated from another collab node via Redis or loaded from storage
+    if (transactionOrigin === REDIS_ORIGIN || transactionOrigin === 'storage-load') {
+      return;
+    }
     const ctx = context as ConnectionContext | undefined;
     const epoch = roomEpochs.get(documentName) ?? ctx?.docEpoch ?? 1;
     walManager.enqueueUpdate(documentName, epoch, document, update, ctx?.userId);
@@ -219,9 +294,15 @@ const hocuspocus = Server.configure({
 
   async afterUnloadDocument(data: afterUnloadDocumentPayload) {
     const { documentName } = data;
-    await walManager.flushAndCompact(documentName, 'auto_checkpoint');
-    walManager.dropRoom(documentName);
-    roomEpochs.delete(documentName);
+    try {
+      await walManager.flushAndCompact(documentName, 'auto_checkpoint');
+    } catch (err) {
+      console.error(`[collab] unload compact failed for room=${documentName}:`, err);
+    }
+    if (!hocuspocus.documents.has(documentName)) {
+      walManager.dropRoom(documentName);
+      roomEpochs.delete(documentName);
+    }
     console.log(`[collab] unloaded & compacted room=${documentName}`);
   },
 });
@@ -230,9 +311,7 @@ async function handleEpochReset(msg: StatelessControlMessage): Promise<void> {
   const { docId, newEpoch, versionNo, restoredBy } = msg;
   const activeDoc = hocuspocus.documents.get(docId);
   if (activeDoc) {
-    // Broadcast stateless EPOCH_RESET so connected clients wipe old IndexedDB and reconnect
     activeDoc.broadcastStateless(JSON.stringify(msg));
-    // Give clients a brief moment to receive the stateless notice before closing room
     await new Promise((r) => setTimeout(r, 150));
     activeDoc.getConnections().forEach((conn) => {
       conn.close({
@@ -248,6 +327,34 @@ async function handleEpochReset(msg: StatelessControlMessage): Promise<void> {
     roomEpochs.set(docId, newEpoch);
   }
   console.log(`[collab] epoch reset processed doc=${docId} newEpoch=${newEpoch}`);
+}
+
+function handleRevokeUser(docId: string, targetUserId: string): number {
+  const activeDoc = hocuspocus.documents.get(docId);
+  let kicked = 0;
+  if (activeDoc) {
+    activeDoc.getConnections().forEach((conn) => {
+      const ctx = conn.context as ConnectionContext | undefined;
+      if (ctx?.userId === targetUserId) {
+        conn.close({ code: WS_CLOSE_CODES.ROLE_REVOKED, reason: 'Role updated or revoked' });
+        kicked++;
+      }
+    });
+  }
+  return kicked;
+}
+
+function handleCloseRoom(docId: string): void {
+  const activeDoc = hocuspocus.documents.get(docId);
+  if (activeDoc) {
+    activeDoc.getConnections().forEach((conn) => {
+      conn.close({ code: 4410, reason: 'Document deleted' });
+    });
+    hocuspocus.unloadDocument(activeDoc);
+  }
+  walManager.dropRoom(docId);
+  frozenDocs.delete(docId);
+  roomEpochs.delete(docId);
 }
 
 /**
@@ -269,11 +376,33 @@ const internalServer = http.createServer(async (req, res) => {
     });
   }
 
-  let bodyText = '';
-  for await (const chunk of req) {
-    bodyText += chunk;
+  if (config.internalAuthSecret) {
+    const provided = req.headers['x-internal-secret'];
+    if (provided !== config.internalAuthSecret) {
+      return sendJson(401, { ok: false, error: 'Unauthorized internal control request' });
+    }
   }
-  const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+
+  let bodyBytes = 0;
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bodyBytes += buf.byteLength;
+    if (bodyBytes > MAX_INTERNAL_BODY_BYTES) {
+      return sendJson(413, { ok: false, error: 'Payload too large' });
+    }
+    chunks.push(buf);
+  }
+
+  const bodyText = Buffer.concat(chunks).toString('utf8').trim();
+  let body: Record<string, unknown> = {};
+  if (bodyText) {
+    try {
+      body = JSON.parse(bodyText) as Record<string, unknown>;
+    } catch {
+      return sendJson(400, { ok: false, error: 'Invalid JSON body' });
+    }
+  }
 
   // POST /internal/docs/:docId/flush
   const flushMatch = url.pathname.match(/^\/internal\/docs\/([^/]+)\/flush$/);
@@ -282,7 +411,7 @@ const internalServer = http.createServer(async (req, res) => {
     const freeze = Boolean(body.freeze);
     const createBackup = Boolean(body.createBackup);
     const createdBy = typeof body.createdBy === 'string' ? body.createdBy : null;
-    if (freeze) frozenDocs.add(docId);
+    if (freeze) freezeDoc(docId);
 
     try {
       let snapshot = null;
@@ -326,33 +455,14 @@ const internalServer = http.createServer(async (req, res) => {
   if (req.method === 'POST' && revokeMatch) {
     const docId = revokeMatch[1];
     const targetUserId = String(body.userId ?? '');
-    const activeDoc = hocuspocus.documents.get(docId);
-    let kicked = 0;
-    if (activeDoc) {
-      activeDoc.getConnections().forEach((conn) => {
-        const ctx = conn.context as ConnectionContext | undefined;
-        if (ctx?.userId === targetUserId) {
-          conn.close({ code: WS_CLOSE_CODES.ROLE_REVOKED, reason: 'Role updated or revoked' });
-          kicked++;
-        }
-      });
-    }
+    const kicked = handleRevokeUser(docId, targetUserId);
     return sendJson(200, { ok: true, kicked });
   }
 
   // POST /internal/docs/:docId/close-room (used when document is moved to trash/deleted)
   const closeMatch = url.pathname.match(/^\/internal\/docs\/([^/]+)\/close-room$/);
   if (req.method === 'POST' && closeMatch) {
-    const docId = closeMatch[1];
-    const activeDoc = hocuspocus.documents.get(docId);
-    if (activeDoc) {
-      activeDoc.getConnections().forEach((conn) => {
-        conn.close({ code: 4410, reason: 'Document deleted' });
-      });
-      hocuspocus.unloadDocument(activeDoc);
-    }
-    walManager.dropRoom(docId);
-    roomEpochs.delete(docId);
+    handleCloseRoom(closeMatch[1]);
     return sendJson(200, { ok: true });
   }
 
@@ -369,6 +479,10 @@ async function bootstrap() {
           const parsed = JSON.parse(message) as StatelessControlMessage;
           if (parsed.type === STATELESS_EVENTS.EPOCH_RESET) {
             void handleEpochReset(parsed);
+          } else if (parsed.type === STATELESS_EVENTS.ROLE_UPDATED && parsed.userId) {
+            handleRevokeUser(parsed.docId, parsed.userId);
+          } else if (parsed.type === STATELESS_EVENTS.CLOSE_ROOM) {
+            handleCloseRoom(parsed.docId);
           }
         } catch (err) {
           console.error('[collab:control] malformed control message:', err);
@@ -393,13 +507,22 @@ bootstrap().catch((err) => {
   process.exit(1);
 });
 
-process.on('SIGTERM', async () => {
-  for (const docId of hocuspocus.documents.keys()) {
-    await walManager.flushAndCompact(docId, 'auto_checkpoint');
+let shuttingDown = false;
+async function gracefulShutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[collab] received ${signal}, flushing active rooms before exit...`);
+  try {
+    await walManager.flushAll();
+    await hocuspocus.destroy();
+    await new Promise<void>((resolve) => internalServer.close(() => resolve()));
+    await valkeySub?.quit();
+    await storage.close();
+  } catch (err) {
+    console.error('[collab] shutdown error:', err);
   }
-  await hocuspocus.destroy();
-  internalServer.close();
-  await valkeySub?.quit();
-  await storage.close();
   process.exit(0);
-});
+}
+
+process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => void gracefulShutdown('SIGINT'));

@@ -43,6 +43,9 @@ export class CollabStorage {
       max: 20,
       idleTimeoutMillis: 30_000,
     });
+    this.pool.on('error', (err) => {
+      console.error('[collab:pg] idle client error:', err.message);
+    });
     this.s3 = new S3Client({
       endpoint: config.s3.endpoint,
       region: config.s3.region,
@@ -173,7 +176,6 @@ export class CollabStorage {
       }
     }
 
-    // If completely blank, initialize canonical roots
     if (!docRecord.head_snapshot_id && updatesRes.rows.length === 0) {
       initializeUnifiedYDoc(targetDoc, {
         docId: docRecord.id,
@@ -255,6 +257,7 @@ export class CollabStorage {
   /**
    * L2 Persistence: Compacts in-memory Y.Doc into an immutable doc_snapshots record
    * (<= 256KB inline in PG, > 256KB offloaded to SeaweedFS/S3) and marks WAL compacted.
+   * Acquires row lock BEFORE encoding Y.Doc so compacted_up_to_seq never skips concurrent WAL writes.
    */
   async createCompactedSnapshot(params: {
     docId: string;
@@ -265,12 +268,9 @@ export class CollabStorage {
     description?: string;
     createdBy?: string | null;
     authorIds?: string[];
+    forceIfDirty?: boolean;
   }): Promise<{ snapshotId: string; versionNo: number; byteSize: number } | null> {
-    const encoded = encodeYDocSnapshotZstd(params.ydoc);
-    const assetManifest = extractAssetManifest(params.ydoc);
-    const excerpt = extractPlainTextExcerpt(params.ydoc, 500);
     const snapshotId = crypto.randomUUID();
-
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -296,12 +296,13 @@ export class CollabStorage {
         return null;
       }
 
-      // Gather contributors & ops count from uncompacted WAL
       const walStatsRes = await client.query<{
         ops_count: string;
+        max_seq: string | null;
         actors: string[] | null;
       }>(
         `SELECT COUNT(*)::text AS ops_count,
+                MAX(seq)::text AS max_seq,
                 ARRAY(
                   SELECT DISTINCT unnest(actor_ids)
                   FROM doc_yjs_updates
@@ -313,10 +314,21 @@ export class CollabStorage {
       );
 
       const opsCount = Number(walStatsRes.rows[0]?.ops_count ?? 0);
-      if (params.kind === 'auto_checkpoint' && opsCount === 0 && docRow.head_snapshot_id) {
+      if (
+        params.kind === 'auto_checkpoint' &&
+        opsCount === 0 &&
+        !params.forceIfDirty &&
+        docRow.head_snapshot_id
+      ) {
         await client.query('ROLLBACK');
         return null;
       }
+
+      // Encode AFTER acquiring FOR UPDATE lock so no WAL batch can race ahead of this snapshot
+      const encoded = encodeYDocSnapshotZstd(params.ydoc);
+      const assetManifest = extractAssetManifest(params.ydoc);
+      const excerpt = extractPlainTextExcerpt(params.ydoc, 500);
+      const compactedSeq = walStatsRes.rows[0]?.max_seq ?? docRow.latest_update_seq;
 
       const nextVersionNo = docRow.latest_version_no + 1;
       const mergedActors = Array.from(
@@ -367,7 +379,7 @@ export class CollabStorage {
           params.description ?? null,
           docRow.doc_type,
           docRow.schema_version,
-          docRow.latest_update_seq,
+          compactedSeq,
           inlinePayload,
           objectKey,
           encoded.stateVector,
@@ -397,7 +409,7 @@ export class CollabStorage {
             SET compacted_snapshot_id = $3
           WHERE doc_id = $1 AND doc_epoch = $2
             AND seq <= $4 AND compacted_snapshot_id IS NULL`,
-        [params.docId, params.docEpoch, snapshotId, docRow.latest_update_seq],
+        [params.docId, params.docEpoch, snapshotId, compactedSeq],
       );
 
       await client.query('COMMIT');

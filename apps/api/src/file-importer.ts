@@ -1,7 +1,8 @@
-import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
 import * as Y from 'yjs';
 import {
   type DocType,
+  type ImportWarning,
   type SheetCellData,
   UniverYjsModel,
   YDOC_ROOTS,
@@ -19,6 +20,7 @@ export interface ImportedFileStats {
   extension: string;
   byteSize: number;
   summary: string;
+  warnings: ImportWarning[];
 }
 
 const LEGACY_FORMAT_HINTS: Record<string, string> = {
@@ -66,7 +68,7 @@ export function detectDocTypeFromFileName(fileName: string): DocType {
   if (!detected) {
     throw Object.assign(
       new Error(
-        `暂不支持 ${ext || '无扩展名'} 格式，当前支持：Word（.docx/.md/.txt/.html）、Excel（.xlsx/.csv/.tsv）、PPT（.pptx）、PDF（.pdf）`,
+        `暂不支持 ${ext || '无扩展名'} 格式，当前支持：Word（.docx/.md/.txt/.html）、Excel（.xlsx/.xlsm/.csv/.tsv）、PPT（.pptx）、PDF（.pdf）`,
       ),
       { statusCode: 400 },
     );
@@ -88,6 +90,142 @@ function decodeTextBuffer(buf: Buffer): string {
       return bytes.toString('utf8');
     }
   }
+}
+
+/**
+ * Inspects an OOXML archive (.docx / .xlsx / .xlsm / .pptx) for advanced features
+ * that cannot be edited 1:1 in browser CRDT models, so users receive honest format-loss
+ * notices alongside a "Download Original File" action.
+ */
+export async function detectOoxmlImportWarnings(
+  ext: string,
+  buffer: Buffer,
+): Promise<ImportWarning[]> {
+  if (!['.docx', '.xlsx', '.xlsm', '.pptx'].includes(ext)) return [];
+  const warnings: ImportWarning[] = [];
+  try {
+    const zip = await JSZip.loadAsync(buffer);
+    const names = Object.keys(zip.files);
+
+    if (ext === '.docx') {
+      const diagramCount = names.filter((n) => n.startsWith('word/diagrams/') && n.endsWith('.xml')).length;
+      if (diagramCount > 0) {
+        warnings.push({
+          code: 'DOCX_SMARTART',
+          feature: 'SmartArt 图形',
+          count: diagramCount,
+          message: '原文档包含 SmartArt 图形，在线编辑暂不支持直接编辑图形节点（已保留原件可供下载）。',
+        });
+      }
+      const oleCount = names.filter((n) => n.startsWith('word/embeddings/')).length;
+      if (oleCount > 0) {
+        warnings.push({
+          code: 'DOCX_EMBEDDED_OLE',
+          feature: '嵌入式 OLE 对象',
+          count: oleCount,
+          message: `原文档包含 ${oleCount} 个嵌入式对象，已保留原件可供下载。`,
+        });
+      }
+      if (names.some((n) => n.toLowerCase().includes('vbaproject.bin'))) {
+        warnings.push({
+          code: 'DOCX_MACROS',
+          feature: 'VBA 宏脚本',
+          count: 1,
+          message: '出于安全原因，在线模式不会执行 VBA 宏脚本。',
+        });
+      }
+      const docXml = await zip.file('word/document.xml')?.async('string');
+      if (docXml) {
+        const revMatches = docXml.match(/<w:(ins|del)\b/g);
+        if (revMatches && revMatches.length > 0) {
+          warnings.push({
+            code: 'DOCX_TRACK_CHANGES',
+            feature: '修订痕迹',
+            count: revMatches.length,
+            message: `原文档包含 ${revMatches.length} 处修订痕迹，已按最新正文导入，导出 .docx 将不包含历史修订标记。`,
+          });
+        }
+        const mathMatches = docXml.match(/<m:oMath\b/g);
+        if (mathMatches && mathMatches.length > 0) {
+          warnings.push({
+            code: 'DOCX_MATH',
+            feature: 'OMML 数学公式',
+            count: mathMatches.length,
+            message: `原文档包含 ${mathMatches.length} 处 Word 数学公式，已提取文本内容，复杂排版可下载原件核对。`,
+          });
+        }
+      }
+    } else if (ext === '.xlsx' || ext === '.xlsm') {
+      if (names.some((n) => n.toLowerCase().includes('vbaproject.bin'))) {
+        warnings.push({
+          code: 'XLSX_VBA_MACROS',
+          feature: 'VBA 宏脚本',
+          count: 1,
+          message: '原工作簿包含 VBA 宏（.xlsm），在线表格仅编辑数据与公式，不执行宏代码（可随时下载原件）。',
+        });
+      }
+      const pivotCount = names.filter((n) => n.startsWith('xl/pivotTables/') && n.endsWith('.xml')).length;
+      if (pivotCount > 0) {
+        warnings.push({
+          code: 'XLSX_PIVOT_TABLES',
+          feature: '数据透视表',
+          count: pivotCount,
+          message: `原工作簿包含 ${pivotCount} 个数据透视表，已保留缓存单元格值，动态刷新透视结构需在本地 Excel 打开原件。`,
+        });
+      }
+      const chartCount = names.filter((n) => n.startsWith('xl/charts/') && n.endsWith('.xml')).length;
+      if (chartCount > 0) {
+        warnings.push({
+          code: 'XLSX_CHARTS',
+          feature: '嵌入式图表',
+          count: chartCount,
+          message: `原工作簿包含 ${chartCount} 个 Excel 图表，表格数据与公式已完整导入，图表对象可下载原件查看。`,
+        });
+      }
+      const extLinks = names.filter((n) => n.startsWith('xl/externalLinks/') && n.endsWith('.xml')).length;
+      if (extLinks > 0) {
+        warnings.push({
+          code: 'XLSX_EXTERNAL_LINKS',
+          feature: '外部工作簿引用',
+          count: extLinks,
+          message: `原工作簿包含 ${extLinks} 个外部工作簿链接，在线模式使用其上次缓存计算值。`,
+        });
+      }
+    } else if (ext === '.pptx') {
+      const diagramCount = names.filter((n) => n.startsWith('ppt/diagrams/') && n.endsWith('.xml')).length;
+      if (diagramCount > 0) {
+        warnings.push({
+          code: 'PPTX_SMARTART',
+          feature: 'SmartArt 流程图',
+          count: diagramCount,
+          message: '原演示文稿包含 SmartArt 图形，已按可编辑矢量形状/文本导入，复杂SmartArt可下载原件对比。',
+        });
+      }
+      const mediaAv = names.filter((n) =>
+        /^ppt\/media\/.*\.(mp4|mov|avi|wmv|mp3|wav|m4a)$/i.test(n),
+      ).length;
+      if (mediaAv > 0) {
+        warnings.push({
+          code: 'PPTX_MEDIA_AV',
+          feature: '内嵌音视频',
+          count: mediaAv,
+          message: `原演示文稿包含 ${mediaAv} 个内嵌音视频文件，在线协同暂不支持回放，请下载原件演示。`,
+        });
+      }
+      const oleCount = names.filter((n) => n.startsWith('ppt/embeddings/')).length;
+      if (oleCount > 0) {
+        warnings.push({
+          code: 'PPTX_EMBEDDED_OLE',
+          feature: '嵌入对象',
+          count: oleCount,
+          message: `原演示文稿包含 ${oleCount} 个嵌入对象（图表数据已独立解析），其余对象请下载原件查看。`,
+        });
+      }
+    }
+  } catch {
+    // Let the primary parser report corrupt ZIP errors cleanly
+  }
+  return warnings;
 }
 
 // ============================================================================
@@ -387,137 +525,8 @@ function parsePlainTextToXmlElements(text: string): { elements: Y.XmlElement[]; 
 }
 
 // ============================================================================
-// High-Fidelity Excel (.xlsx / .csv / .tsv) -> UniverYjsModel Importer
+// Delimited Text (.csv / .tsv) -> UniverYjsModel Importer
 // ============================================================================
-function colLettersToZeroIndex(letters: string): number {
-  let num = 0;
-  for (let i = 0; i < letters.length; i++) {
-    num = num * 26 + (letters.charCodeAt(i) - 64);
-  }
-  return num - 1;
-}
-
-function parseExcelRangeRef(
-  ref: string,
-): { startRow: number; endRow: number; startCol: number; endCol: number } | null {
-  const m = ref.trim().toUpperCase().match(/^([A-Z]+)(\d+):([A-Z]+)(\d+)$/);
-  if (!m) return null;
-  return {
-    startCol: colLettersToZeroIndex(m[1]),
-    startRow: Number(m[2]) - 1,
-    endCol: colLettersToZeroIndex(m[3]),
-    endRow: Number(m[4]) - 1,
-  };
-}
-
-function formatDateCell(d: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  const datePart = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
-  const h = d.getUTCHours();
-  const min = d.getUTCMinutes();
-  const s = d.getUTCSeconds();
-  if (h === 0 && min === 0 && s === 0) return datePart;
-  return `${datePart} ${pad(h)}:${pad(min)}:${pad(s)}`;
-}
-
-function extractExcelJsCell(cell: ExcelJS.Cell): SheetCellData | null {
-  const val = cell.value;
-  if (val === null || val === undefined) return null;
-
-  if (cell.formula) {
-    const formula = cell.formula.startsWith('=') ? cell.formula : `=${cell.formula}`;
-    const res = cell.result;
-    if (typeof res === 'number' || typeof res === 'string' || typeof res === 'boolean') {
-      return { f: formula, v: res };
-    }
-    return { f: formula };
-  }
-
-  if (typeof val === 'number' || typeof val === 'boolean') return { v: val };
-  if (typeof val === 'string') return val.length > 0 ? { v: val } : null;
-  if (val instanceof Date) return { v: formatDateCell(val) };
-  if (typeof val === 'object') {
-    if ('richText' in val && Array.isArray(val.richText)) {
-      const joined = val.richText.map((part) => part.text ?? '').join('');
-      return joined ? { v: joined } : null;
-    }
-    if ('text' in val && val.text !== undefined) {
-      const t = val.text as unknown;
-      if (typeof t === 'object' && t !== null && 'richText' in (t as Record<string, unknown>)) {
-        const parts = (t as { richText: Array<{ text?: string }> }).richText;
-        const joined = parts.map((p) => p.text ?? '').join('');
-        return joined ? { v: joined } : null;
-      }
-      return { v: String(t) };
-    }
-    if ('error' in val && val.error) return { v: String(val.error) };
-  }
-  return { v: String(val) };
-}
-
-function excelArgbToHex(argb: string | undefined): string | undefined {
-  if (!argb) return undefined;
-  const clean = argb.trim().replace(/^#/, '');
-  if (clean.length === 8) return `#${clean.slice(2).toUpperCase()}`;
-  if (clean.length === 6) return `#${clean.toUpperCase()}`;
-  return undefined;
-}
-
-function buildUniverCellStyle(cell: ExcelJS.Cell): Record<string, unknown> | null {
-  const out: Record<string, unknown> = {};
-  const fill = cell.fill as
-    | { type?: string; pattern?: string; fgColor?: { argb?: string } }
-    | undefined;
-  if (fill && fill.type === 'pattern' && fill.pattern && fill.pattern !== 'none') {
-    const rgb = excelArgbToHex(fill.fgColor?.argb);
-    if (rgb && rgb !== '#000000') out.bg = { rgb };
-  }
-  const font = cell.font;
-  if (font) {
-    if (font.bold) out.bl = 1;
-    if (font.italic) out.it = 1;
-    if (font.underline) out.ul = { s: 1 };
-    if (font.strike) out.st = { s: 1 };
-    if (font.size && Number.isFinite(font.size)) out.fs = Math.round(font.size);
-    if (font.name) out.ff = font.name;
-    const cl = excelArgbToHex(font.color?.argb);
-    if (cl) out.cl = { rgb: cl };
-  }
-  const align = cell.alignment;
-  if (align) {
-    if (align.horizontal === 'left') out.ht = 1;
-    else if (align.horizontal === 'center') out.ht = 2;
-    else if (align.horizontal === 'right') out.ht = 3;
-    if (align.vertical === 'top') out.vt = 1;
-    else if (align.vertical === 'middle') out.vt = 2;
-    else if (align.vertical === 'bottom') out.vt = 3;
-    if (align.wrapText) out.tb = 3;
-  }
-  const b = cell.border;
-  if (b) {
-    const bd: Record<string, unknown> = {};
-    const mapSide = (side: Partial<ExcelJS.Border> | undefined) => {
-      if (!side || !side.style) return undefined;
-      const cl = excelArgbToHex(side.color?.argb) ?? '#CBD5E1';
-      const s = side.style === 'thick' || side.style === 'medium' ? 2 : 1;
-      return { s, cl: { rgb: cl } };
-    };
-    const t = mapSide(b.top);
-    const bt = mapSide(b.bottom);
-    const l = mapSide(b.left);
-    const r = mapSide(b.right);
-    if (t) bd.t = t;
-    if (bt) bd.b = bt;
-    if (l) bd.l = l;
-    if (r) bd.r = r;
-    if (Object.keys(bd).length > 0) out.bd = bd;
-  }
-  if (cell.numFmt && cell.numFmt !== 'General' && cell.numFmt !== '@') {
-    out.n = { pattern: cell.numFmt };
-  }
-  return Object.keys(out).length > 0 ? out : null;
-}
-
 function parseDelimitedText(text: string, delimiter: string): string[][] {
   const rows: string[][] = [];
   let row: string[] = [];
@@ -579,176 +588,60 @@ function parseRawStringToSheetCell(raw: string): SheetCellData | null {
   return { v: raw };
 }
 
-async function populateSheetYDocFromFile(
+function populateSheetYDocFromDelimited(
   ydoc: Y.Doc,
   docId: string,
   title: string,
   ext: string,
   buffer: Buffer,
-): Promise<string> {
+): string {
   const workbook = ydoc.getMap<unknown>(YDOC_ROOTS.WORKBOOK);
   workbook.set('id', docId);
   workbook.set('name', title);
   workbook.set('locale', 'zhCN');
-  const stylesDict: Record<string, Record<string, unknown>> = {};
-  const styleSigToId = new Map<string, string>();
-  const registerStyle = (st: Record<string, unknown>): string => {
-    const sig = JSON.stringify(st);
-    const hit = styleSigToId.get(sig);
-    if (hit) return hit;
-    const id = `xs_${styleSigToId.size + 1}`;
-    styleSigToId.set(sig, id);
-    stylesDict[id] = st;
-    return id;
-  };
+
   const sheetOrder = new Y.Array<string>();
   const sheetsMap = new Y.Map<Y.Map<unknown>>();
   workbook.set('sheetOrder', sheetOrder);
   workbook.set('sheets', sheetsMap);
 
-  const model = new UniverYjsModel(ydoc);
-  let totalSheets = 0;
-  let totalCells = 0;
+  const sheetId = 'sheet_01';
+  const sheet = new Y.Map<unknown>();
+  const meta = new Y.Map<unknown>();
+  meta.set('name', '工作表1');
+  meta.set('defaultRowHeight', 26);
+  meta.set('defaultColumnWidth', 130);
+  sheet.set('meta', meta);
+  sheet.set('rowOrder', new Y.Array<string>());
+  sheet.set('colOrder', new Y.Array<string>());
+  sheet.set('rowMeta', new Y.Map());
+  sheet.set('colMeta', new Y.Map());
+  sheet.set('cells', new Y.Map());
+  sheet.set('mergeData', new Y.Map());
+  sheetsMap.set(sheetId, sheet);
+  sheetOrder.push([sheetId]);
 
-  const createSheetContainer = (sheetId: string, sheetName: string) => {
-    const sheet = new Y.Map<unknown>();
-    const meta = new Y.Map<unknown>();
-    meta.set('name', sheetName);
-    meta.set('defaultRowHeight', 26);
-    meta.set('defaultColumnWidth', 130);
-    sheet.set('meta', meta);
-    sheet.set('rowOrder', new Y.Array<string>());
-    sheet.set('colOrder', new Y.Array<string>());
-    sheet.set('rowMeta', new Y.Map());
-    sheet.set('colMeta', new Y.Map());
-    sheet.set('cells', new Y.Map());
-    sheet.set('mergeData', new Y.Map());
-    sheetsMap.set(sheetId, sheet);
-    sheetOrder.push([sheetId]);
-    return sheet;
-  };
-
-  if (ext === '.csv' || ext === '.tsv') {
-    const text = decodeTextBuffer(buffer);
-    const firstLine = text.split(/\r?\n/, 1)[0] ?? '';
-    const delimiter =
-      ext === '.tsv'
-        ? '\t'
-        : !firstLine.includes(',') && firstLine.includes(';')
-          ? ';'
-          : ',';
-    const rows = parseDelimitedText(text, delimiter);
-    const sheetId = 'sheet_01';
-    createSheetContainer(sheetId, '工作表1');
-
-    const updates: Array<{ row: number; col: number; cell: SheetCellData }> = [];
-    for (let r = 0; r < rows.length; r++) {
-      for (let c = 0; c < rows[r].length; c++) {
-        const cell = parseRawStringToSheetCell(rows[r][c]);
-        if (cell) updates.push({ row: r, col: c, cell });
-      }
-    }
-    if (updates.length > 0) model.setRangeCells(sheetId, updates, 'system-import');
-    totalSheets = 1;
-    totalCells = updates.length;
-  } else {
-    const excelWb = new ExcelJS.Workbook();
-    try {
-      await excelWb.xlsx.load(buffer as unknown as ArrayBuffer);
-    } catch {
-      throw Object.assign(new Error('无法解析 .xlsx 表格，请确认文件未损坏且未设置打开密码'), {
-        statusCode: 400,
-      });
-    }
-
-    const worksheets = excelWb.worksheets;
-    if (worksheets.length === 0) {
-      createSheetContainer('sheet_01', '工作表1');
-      totalSheets = 1;
-    } else {
-      worksheets.forEach((ws, idx) => {
-        const sheetId = `sheet_${String(idx + 1).padStart(2, '0')}`;
-        const sheetMap = createSheetContainer(sheetId, ws.name || `工作表${idx + 1}`);
-        const meta = sheetMap.get('meta') as Y.Map<unknown>;
-        const updates: Array<{ row: number; col: number; cell: SheetCellData }> = [];
-        const rowData: Record<number, { h: number }> = {};
-        const columnData: Record<number, { w: number }> = {};
-
-        ws.columns?.forEach((col, cIdx) => {
-          if (col?.width && Number.isFinite(col.width)) {
-            columnData[cIdx] = { w: Math.max(42, Math.min(480, Math.round(col.width * 7.8))) };
-          }
-        });
-        if (Object.keys(columnData).length > 0) meta.set('columnData', columnData);
-
-        const view0 = ws.views?.[0] as { state?: string; xSplit?: number; ySplit?: number } | undefined;
-        if (view0 && view0.state === 'frozen' && ((view0.xSplit ?? 0) > 0 || (view0.ySplit ?? 0) > 0)) {
-          meta.set('freeze', {
-            xSplit: view0.xSplit ?? 0,
-            ySplit: view0.ySplit ?? 0,
-            startRow: view0.ySplit ?? 0,
-            startColumn: view0.xSplit ?? 0,
-          });
-        }
-
-        ws.eachRow({ includeEmpty: false }, (row, rowNumber) => {
-          if (row.height && Number.isFinite(row.height)) {
-            rowData[rowNumber - 1] = {
-              h: Math.max(18, Math.min(260, Math.round(row.height * 1.333))),
-            };
-          }
-          row.eachCell({ includeEmpty: false }, (cell, colNumber) => {
-            if (cell.isMerged && cell.master && cell.master !== cell) return;
-            const parsed = extractExcelJsCell(cell);
-            const cellStyle = buildUniverCellStyle(cell);
-            if (parsed || cellStyle) {
-              const finalCell: SheetCellData = parsed ? { ...parsed } : {};
-              if (cellStyle) finalCell.s = registerStyle(cellStyle);
-              updates.push({ row: rowNumber - 1, col: colNumber - 1, cell: finalCell });
-            }
-          });
-        });
-
-        if (Object.keys(rowData).length > 0) meta.set('rowData', rowData);
-        if (updates.length > 0) {
-          model.setRangeCells(sheetId, updates, 'system-import');
-          totalCells += updates.length;
-        }
-
-        const rawMerges = (ws.model as { merges?: string[] } | undefined)?.merges ?? [];
-        if (rawMerges.length > 0) {
-          const rowOrder = sheetMap.get('rowOrder') as Y.Array<string>;
-          const colOrder = sheetMap.get('colOrder') as Y.Array<string>;
-          const mergeMap = sheetMap.get('mergeData') as Y.Map<Record<string, string>>;
-          rawMerges.forEach((ref, mIdx) => {
-            const parsed = parseExcelRangeRef(ref);
-            if (!parsed) return;
-            if (parsed.endRow >= rowOrder.length || parsed.endCol >= colOrder.length) {
-              model.setRangeCells(
-                sheetId,
-                [{ row: parsed.endRow, col: parsed.endCol, cell: null }],
-                'system-import',
-              );
-            }
-            const startRowId = rowOrder.get(parsed.startRow);
-            const endRowId = rowOrder.get(parsed.endRow);
-            const startColId = colOrder.get(parsed.startCol);
-            const endColId = colOrder.get(parsed.endCol);
-            if (startRowId && endRowId && startColId && endColId) {
-              mergeMap.set(`m_${idx}_${mIdx}`, { startRowId, endRowId, startColId, endColId });
-            }
-          });
-        }
-        totalSheets++;
-      });
+  const text = decodeTextBuffer(buffer);
+  const firstLine = text.split(/\r?\n/, 1)[0] ?? '';
+  const delimiter =
+    ext === '.tsv'
+      ? '\t'
+      : !firstLine.includes(',') && firstLine.includes(';')
+        ? ';'
+        : ',';
+  const rows = parseDelimitedText(text, delimiter);
+  const updates: Array<{ row: number; col: number; cell: SheetCellData }> = [];
+  for (let r = 0; r < rows.length; r++) {
+    for (let c = 0; c < rows[r].length; c++) {
+      const cell = parseRawStringToSheetCell(rows[r][c]);
+      if (cell) updates.push({ row: r, col: c, cell });
     }
   }
-
-  if (Object.keys(stylesDict).length > 0) {
-    workbook.set('styles', stylesDict);
+  if (updates.length > 0) {
+    new UniverYjsModel(ydoc).setRangeCells(sheetId, updates, 'system-import');
   }
 
-  return `${totalSheets} 个工作表，高保真导入 ${totalCells} 个单元格与 ${Object.keys(stylesDict).length} 套样式`;
+  return `1 个工作表，导入 ${updates.length} 个单元格`;
 }
 
 // ============================================================================
@@ -780,13 +673,19 @@ export async function populateYDocFromUploadedFile(params: {
       baseAssetId: params.baseAssetId,
       baseAssetSha256: params.baseAssetSha256,
     });
+    params.ydoc.transact(() => {
+      params.ydoc.getMap<unknown>(YDOC_ROOTS.META).set('sourceFileName', params.fileName);
+    }, 'system-import');
     return {
       fileName: params.fileName,
       extension: ext || '.pdf',
       byteSize: params.fileBuffer.byteLength,
       summary: `PDF 原文件（${(params.fileBuffer.byteLength / 1024).toFixed(1)} KB）`,
+      warnings: [],
     };
   }
+
+  const warnings = await detectOoxmlImportWarnings(ext, params.fileBuffer);
 
   params.ydoc.transact(() => {
     const meta = params.ydoc.getMap<unknown>(YDOC_ROOTS.META);
@@ -795,6 +694,10 @@ export async function populateYDocFromUploadedFile(params: {
     meta.set('docType', params.docType);
     meta.set('title', params.title);
     meta.set('docEpoch', 1);
+    meta.set('sourceFileName', params.fileName);
+    if (warnings.length > 0) {
+      meta.set('importWarnings', warnings);
+    }
     params.ydoc.getMap(YDOC_ROOTS.COMMENTS);
     params.ydoc.getMap(YDOC_ROOTS.ASSETS);
   }, 'system-import');
@@ -827,6 +730,7 @@ export async function populateYDocFromUploadedFile(params: {
       extension: ext || '.docx',
       byteSize: params.fileBuffer.byteLength,
       summary: `高保真导入 ${parsed.blockCount} 个文档区块${extra.length ? `（含 ${extra.join('、')}）` : ''}`,
+      warnings,
     };
   }
 
@@ -834,7 +738,7 @@ export async function populateYDocFromUploadedFile(params: {
     const sheetExt = ext || '.xlsx';
     const summary =
       sheetExt === '.csv' || sheetExt === '.tsv'
-        ? await populateSheetYDocFromFile(
+        ? populateSheetYDocFromDelimited(
             params.ydoc,
             params.docId,
             params.title,
@@ -853,6 +757,7 @@ export async function populateYDocFromUploadedFile(params: {
       extension: sheetExt,
       byteSize: params.fileBuffer.byteLength,
       summary,
+      warnings,
     };
   }
 
@@ -866,5 +771,6 @@ export async function populateYDocFromUploadedFile(params: {
     extension: ext || '.pptx',
     byteSize: params.fileBuffer.byteLength,
     summary,
+    warnings,
   };
 }

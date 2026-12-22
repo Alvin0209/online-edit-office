@@ -76,23 +76,40 @@ export interface WorkbookSnapshotView {
 }
 
 let idCounter = 0;
-function makeStableId(prefix: 'r' | 'c' | 'm'): string {
+function makeStableId(prefix: 'r' | 'c' | 'm' | 'sh'): string {
   idCounter = (idCounter + 1) % 1_000_000;
   const ts = Date.now().toString(36);
   const rand = Math.random().toString(36).slice(2, 7);
   return `${prefix}_${ts}_${rand}_${idCounter.toString(36)}`;
 }
 
+function isEmptyCell(cell: SheetCellData | null | undefined): boolean {
+  if (!cell) return true;
+  return (
+    (cell.v === undefined || cell.v === null) &&
+    cell.f === undefined &&
+    cell.si === undefined &&
+    cell.s === undefined &&
+    cell.p === undefined &&
+    cell.custom === undefined
+  );
+}
+
 /**
  * Pure CRDT model for Univer spreadsheets using stable logical row/column IDs.
  * Concurrent row/column insertions shift visual indices without ever corrupting
- * cell keys ("rowId:colId"), solving index-drift conflicts cleanly.
+ * cell keys ("rowId:colId"), row/column dimensions, or merge anchors.
  */
 export class UniverYjsModel {
   constructor(private readonly doc: Y.Doc) {}
 
   private getWorkbookMap(): Y.Map<unknown> {
     return this.doc.getMap<unknown>(YDOC_ROOTS.WORKBOOK);
+  }
+
+  hasSheet(sheetId: string): boolean {
+    const sheets = this.getWorkbookMap().get('sheets') as Y.Map<Y.Map<unknown>> | undefined;
+    return Boolean(sheets?.has(sheetId));
   }
 
   getSheetMap(sheetId: string): Y.Map<unknown> {
@@ -132,6 +149,57 @@ export class UniverYjsModel {
     };
   }
 
+  private ensureLogicalMetaMap(
+    sheet: Y.Map<unknown>,
+    field: 'rowMeta' | 'colMeta',
+  ): Y.Map<Record<string, unknown>> {
+    let map = sheet.get(field) as Y.Map<Record<string, unknown>> | undefined;
+    if (!(map instanceof Y.Map)) {
+      map = new Y.Map<Record<string, unknown>>();
+      sheet.set(field, map);
+    }
+    return map;
+  }
+
+  /**
+   * Upserts style definitions into the shared workbook styles dictionary.
+   */
+  upsertStyles(
+    stylesPatch: Record<string, Record<string, unknown>>,
+    origin = 'local-univer',
+  ): void {
+    const entries = Object.entries(stylesPatch);
+    if (entries.length === 0) return;
+    this.doc.transact(() => {
+      const wb = this.getWorkbookMap();
+      const raw = wb.get('styles');
+      const existing: Record<string, Record<string, unknown>> =
+        raw instanceof Y.Map
+          ? (raw.toJSON() as Record<string, Record<string, unknown>>)
+          : raw && typeof raw === 'object'
+            ? { ...(raw as Record<string, Record<string, unknown>>) }
+            : {};
+      let changed = false;
+      for (const [id, style] of entries) {
+        const prevStr = existing[id] ? JSON.stringify(existing[id]) : null;
+        const nextStr = JSON.stringify(style);
+        if (prevStr !== nextStr) {
+          existing[id] = style;
+          changed = true;
+        }
+      }
+      if (changed) {
+        wb.set('styles', existing);
+      }
+    }, origin);
+  }
+
+  setResources(resources: WorkbookResourceEntry[], origin = 'local-univer'): void {
+    this.doc.transact(() => {
+      this.getWorkbookMap().set('resources', resources);
+    }, origin);
+  }
+
   setCell(
     sheetId: string,
     rowIdx: number,
@@ -144,10 +212,10 @@ export class UniverYjsModel {
       const { rowId, colId } = this.ensureExtent(sheet, rowIdx, colIdx);
       const cells = sheet.get('cells') as Y.Map<SheetCellData>;
       const key = `${rowId}:${colId}`;
-      if (cell === null || (cell.v === undefined && cell.f === undefined && cell.s === undefined && cell.p === undefined)) {
+      if (isEmptyCell(cell)) {
         cells.delete(key);
       } else {
-        cells.set(key, cell);
+        cells.set(key, cell!);
       }
     }, origin);
   }
@@ -166,10 +234,10 @@ export class UniverYjsModel {
       for (const item of updates) {
         const { rowId, colId } = this.ensureExtent(sheet, item.row, item.col);
         const key = `${rowId}:${colId}`;
-        if (item.cell === null) {
+        if (isEmptyCell(item.cell)) {
           cells.delete(key);
         } else {
-          cells.set(key, item.cell);
+          cells.set(key, item.cell!);
         }
       }
     }, origin);
@@ -203,13 +271,17 @@ export class UniverYjsModel {
       }
       rowOrder.delete(index, actualCount);
 
-      // Clean sparse cells belonging to removed rows
       const cells = sheet.get('cells') as Y.Map<SheetCellData>;
       for (const key of Array.from(cells.keys()) as string[]) {
         const rowId = key.split(':')[0];
         if (removedIds.has(rowId)) {
           cells.delete(key);
         }
+      }
+
+      const rowMeta = sheet.get('rowMeta') as Y.Map<unknown> | undefined;
+      if (rowMeta instanceof Y.Map) {
+        for (const rid of removedIds) rowMeta.delete(rid);
       }
 
       const merges = sheet.get('mergeData') as Y.Map<Record<string, string>> | undefined;
@@ -255,12 +327,227 @@ export class UniverYjsModel {
         if (removedIds.has(colId)) cells.delete(key);
       }
 
+      const colMeta = sheet.get('colMeta') as Y.Map<unknown> | undefined;
+      if (colMeta instanceof Y.Map) {
+        for (const cid of removedIds) colMeta.delete(cid);
+      }
+
       const merges = sheet.get('mergeData') as Y.Map<Record<string, string>> | undefined;
       merges?.forEach((merge, key) => {
         if (removedIds.has(merge.startColId) || removedIds.has(merge.endColId)) {
           merges.delete(key);
         }
       });
+    }, origin);
+  }
+
+  addMerges(sheetId: string, ranges: MergeRegion[], origin = 'local-univer'): void {
+    if (ranges.length === 0) return;
+    this.doc.transact(() => {
+      const sheet = this.getSheetMap(sheetId);
+      let merges = sheet.get('mergeData') as Y.Map<Record<string, string>> | undefined;
+      if (!(merges instanceof Y.Map)) {
+        merges = new Y.Map<Record<string, string>>();
+        sheet.set('mergeData', merges);
+      }
+      for (const r of ranges) {
+        const sr = Math.min(r.startRow, r.endRow);
+        const er = Math.max(r.startRow, r.endRow);
+        const sc = Math.min(r.startColumn, r.endColumn);
+        const ec = Math.max(r.startColumn, r.endColumn);
+        const start = this.ensureExtent(sheet, sr, sc);
+        const end = this.ensureExtent(sheet, er, ec);
+        // Remove any duplicate with identical anchors
+        merges.forEach((existing, key) => {
+          if (
+            existing.startRowId === start.rowId &&
+            existing.endRowId === end.rowId &&
+            existing.startColId === start.colId &&
+            existing.endColId === end.colId
+          ) {
+            merges!.delete(key);
+          }
+        });
+        merges.set(makeStableId('m'), {
+          startRowId: start.rowId,
+          endRowId: end.rowId,
+          startColId: start.colId,
+          endColId: end.colId,
+        });
+      }
+    }, origin);
+  }
+
+  removeMerges(sheetId: string, ranges: MergeRegion[], origin = 'local-univer'): void {
+    if (ranges.length === 0) return;
+    this.doc.transact(() => {
+      const sheet = this.getSheetMap(sheetId);
+      const merges = sheet.get('mergeData') as Y.Map<Record<string, string>> | undefined;
+      if (!(merges instanceof Y.Map)) return;
+      const rowOrder = (sheet.get('rowOrder') as Y.Array<string>).toArray();
+      const colOrder = (sheet.get('colOrder') as Y.Array<string>).toArray();
+      const rowIdxMap = new Map(rowOrder.map((id, idx) => [id, idx]));
+      const colIdxMap = new Map(colOrder.map((id, idx) => [id, idx]));
+
+      merges.forEach((m, key) => {
+        const sr = rowIdxMap.get(m.startRowId);
+        const er = rowIdxMap.get(m.endRowId);
+        const sc = colIdxMap.get(m.startColId);
+        const ec = colIdxMap.get(m.endColId);
+        if (sr === undefined || er === undefined || sc === undefined || ec === undefined) return;
+        const mSr = Math.min(sr, er);
+        const mEr = Math.max(sr, er);
+        const mSc = Math.min(sc, ec);
+        const mEc = Math.max(sc, ec);
+        const overlaps = ranges.some((r) => {
+          const rSr = Math.min(r.startRow, r.endRow);
+          const rEr = Math.max(r.startRow, r.endRow);
+          const rSc = Math.min(r.startColumn, r.endColumn);
+          const rEc = Math.max(r.startColumn, r.endColumn);
+          return mSr <= rEr && mEr >= rSr && mSc <= rEc && mEc >= rSc;
+        });
+        if (overlaps) {
+          merges.delete(key);
+        }
+      });
+    }, origin);
+  }
+
+  setColumnData(
+    sheetId: string,
+    updates: Array<{ col: number; data: SheetColumnData }>,
+    origin = 'local-univer',
+  ): void {
+    if (updates.length === 0) return;
+    this.doc.transact(() => {
+      const sheet = this.getSheetMap(sheetId);
+      const colMeta = this.ensureLogicalMetaMap(sheet, 'colMeta');
+      for (const { col, data } of updates) {
+        if (col < 0) continue;
+        const { colId } = this.ensureExtent(sheet, 0, col);
+        const prev = (colMeta.get(colId) as SheetColumnData | undefined) ?? {};
+        colMeta.set(colId, { ...prev, ...data });
+      }
+    }, origin);
+  }
+
+  setRowData(
+    sheetId: string,
+    updates: Array<{ row: number; data: SheetRowData }>,
+    origin = 'local-univer',
+  ): void {
+    if (updates.length === 0) return;
+    this.doc.transact(() => {
+      const sheet = this.getSheetMap(sheetId);
+      const rowMeta = this.ensureLogicalMetaMap(sheet, 'rowMeta');
+      for (const { row, data } of updates) {
+        if (row < 0) continue;
+        const { rowId } = this.ensureExtent(sheet, row, 0);
+        const prev = (rowMeta.get(rowId) as SheetRowData | undefined) ?? {};
+        rowMeta.set(rowId, { ...prev, ...data });
+      }
+    }, origin);
+  }
+
+  setFreeze(sheetId: string, freeze: SheetFreezeConfig | null, origin = 'local-univer'): void {
+    this.doc.transact(() => {
+      const sheet = this.getSheetMap(sheetId);
+      const meta = sheet.get('meta') as Y.Map<unknown>;
+      if (freeze) meta.set('freeze', freeze);
+      else meta.delete('freeze');
+    }, origin);
+  }
+
+  updateSheetMeta(
+    sheetId: string,
+    patch: Record<string, unknown>,
+    origin = 'local-univer',
+  ): void {
+    this.doc.transact(() => {
+      const sheet = this.getSheetMap(sheetId);
+      const meta = sheet.get('meta') as Y.Map<unknown>;
+      for (const [key, val] of Object.entries(patch)) {
+        if (val === undefined || val === null) meta.delete(key);
+        else meta.set(key, val);
+      }
+    }, origin);
+  }
+
+  insertSheet(
+    params: { id?: string; name: string; index?: number },
+    origin = 'local-univer',
+  ): string {
+    const sheetId = params.id || makeStableId('sh');
+    this.doc.transact(() => {
+      const wb = this.getWorkbookMap();
+      let sheets = wb.get('sheets') as Y.Map<Y.Map<unknown>> | undefined;
+      if (!(sheets instanceof Y.Map)) {
+        sheets = new Y.Map<Y.Map<unknown>>();
+        wb.set('sheets', sheets);
+      }
+      let sheetOrder = wb.get('sheetOrder') as Y.Array<string> | undefined;
+      if (!(sheetOrder instanceof Y.Array)) {
+        sheetOrder = new Y.Array<string>();
+        wb.set('sheetOrder', sheetOrder);
+      }
+      if (!sheets.has(sheetId)) {
+        const sheet = new Y.Map<unknown>();
+        const meta = new Y.Map<unknown>();
+        meta.set('name', params.name || sheetId);
+        meta.set('defaultRowHeight', 26);
+        meta.set('defaultColumnWidth', 120);
+        sheet.set('meta', meta);
+        sheet.set('rowOrder', new Y.Array<string>());
+        sheet.set('colOrder', new Y.Array<string>());
+        sheet.set('rowMeta', new Y.Map());
+        sheet.set('colMeta', new Y.Map());
+        sheet.set('cells', new Y.Map());
+        sheet.set('mergeData', new Y.Map());
+        sheets.set(sheetId, sheet);
+      }
+      const existingOrder = sheetOrder.toArray();
+      if (!existingOrder.includes(sheetId)) {
+        const idx =
+          params.index !== undefined
+            ? Math.max(0, Math.min(sheetOrder.length, params.index))
+            : sheetOrder.length;
+        sheetOrder.insert(idx, [sheetId]);
+      }
+    }, origin);
+    return sheetId;
+  }
+
+  removeSheet(sheetId: string, origin = 'local-univer'): void {
+    this.doc.transact(() => {
+      const wb = this.getWorkbookMap();
+      const sheetOrder = wb.get('sheetOrder') as Y.Array<string> | undefined;
+      const sheets = wb.get('sheets') as Y.Map<Y.Map<unknown>> | undefined;
+      if (sheetOrder instanceof Y.Array) {
+        const arr = sheetOrder.toArray();
+        if (arr.length <= 1) return; // Always keep at least one sheet
+        const idx = arr.indexOf(sheetId);
+        if (idx >= 0) sheetOrder.delete(idx, 1);
+      }
+      sheets?.delete(sheetId);
+    }, origin);
+  }
+
+  renameSheet(sheetId: string, name: string, origin = 'local-univer'): void {
+    this.updateSheetMeta(sheetId, { name }, origin);
+  }
+
+  reorderSheet(sheetId: string, toIndex: number, origin = 'local-univer'): void {
+    this.doc.transact(() => {
+      const wb = this.getWorkbookMap();
+      const sheetOrder = wb.get('sheetOrder') as Y.Array<string> | undefined;
+      if (!(sheetOrder instanceof Y.Array)) return;
+      const arr = sheetOrder.toArray();
+      const fromIndex = arr.indexOf(sheetId);
+      if (fromIndex < 0) return;
+      const clampedTo = Math.max(0, Math.min(arr.length - 1, toIndex));
+      if (fromIndex === clampedTo) return;
+      sheetOrder.delete(fromIndex, 1);
+      sheetOrder.insert(clampedTo, [sheetId]);
     }, origin);
   }
 
@@ -314,8 +601,34 @@ export class UniverYjsModel {
 
       const unwrap = <T,>(v: unknown): T | undefined =>
         v instanceof Y.AbstractType ? (v.toJSON() as T) : (v as T | undefined);
-      const columnData = unwrap<Record<number, SheetColumnData>>(meta?.get('columnData'));
-      const rowData = unwrap<Record<number, SheetRowData>>(meta?.get('rowData'));
+      const legacyColData = unwrap<Record<number, SheetColumnData>>(meta?.get('columnData'));
+      const legacyRowData = unwrap<Record<number, SheetRowData>>(meta?.get('rowData'));
+
+      // Overlay logical-ID colMeta/rowMeta onto legacy index-based meta for drift-free edits
+      const colMeta = sheet.get('colMeta') as Y.Map<SheetColumnData> | undefined;
+      const mergedColData: Record<number, SheetColumnData> = legacyColData ? { ...legacyColData } : {};
+      if (colMeta instanceof Y.Map) {
+        colMeta.forEach((val, colId) => {
+          const idx = colIdxMap.get(colId);
+          if (idx !== undefined && val && typeof val === 'object') {
+            mergedColData[idx] = { ...(mergedColData[idx] ?? {}), ...val };
+          }
+        });
+      }
+      const columnData = Object.keys(mergedColData).length > 0 ? mergedColData : undefined;
+
+      const rowMeta = sheet.get('rowMeta') as Y.Map<SheetRowData> | undefined;
+      const mergedRowData: Record<number, SheetRowData> = legacyRowData ? { ...legacyRowData } : {};
+      if (rowMeta instanceof Y.Map) {
+        rowMeta.forEach((val, rowId) => {
+          const idx = rowIdxMap.get(rowId);
+          if (idx !== undefined && val && typeof val === 'object') {
+            mergedRowData[idx] = { ...(mergedRowData[idx] ?? {}), ...val };
+          }
+        });
+      }
+      const rowData = Object.keys(mergedRowData).length > 0 ? mergedRowData : undefined;
+
       const freeze = unwrap<SheetFreezeConfig>(meta?.get('freeze'));
       const defaultColumnWidth = unwrap<number>(meta?.get('defaultColumnWidth'));
       const defaultRowHeight = unwrap<number>(meta?.get('defaultRowHeight'));

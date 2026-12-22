@@ -17,6 +17,7 @@ import {
 } from '@online-office/shared-schema';
 import { encodeYDocSnapshotZstd } from '@online-office/shared-schema/node';
 import { config } from './config.js';
+import { registerAiRoutes } from './ai-routes.js';
 import { registerHttpCompression } from './http-compression.js';
 import { registerPreviewRoutes } from './preview-routes.js';
 import {
@@ -35,10 +36,12 @@ import {
   reconstructLatestYDoc,
   replaceDocDocumentFromFile,
   replacePptDocumentFromFile,
+  replaceSheetDocumentFromFile,
   restoreSnapshotWithNewEpoch,
   storeAssetBlob,
   uploadS3,
 } from './db.js';
+import type pg from 'pg';
 
 const app = Fastify({
   logger: true,
@@ -140,8 +143,10 @@ interface RawOrgNodeRow {
   updated_at: string;
 }
 
-async function fetchWorkspaceOrgNodes(): Promise<RawOrgNodeRow[]> {
-  const res = await pool.query<RawOrgNodeRow>(
+async function fetchWorkspaceOrgNodes(
+  queryable: pg.Pool | pg.PoolClient = pool,
+): Promise<RawOrgNodeRow[]> {
+  const res = await queryable.query<RawOrgNodeRow>(
     `SELECT id, parent_id, name, node_type, sort_order, created_at, updated_at
        FROM org_nodes
       WHERE workspace_id = $1
@@ -149,6 +154,29 @@ async function fetchWorkspaceOrgNodes(): Promise<RawOrgNodeRow[]> {
     [DEFAULT_WORKSPACE_ID],
   );
   return res.rows;
+}
+
+async function publishCollabControl(msg: Record<string, unknown>): Promise<void> {
+  try {
+    if (valkeyPub.status === 'wait') await valkeyPub.connect();
+    await valkeyPub.publish('online-office:control', JSON.stringify(msg));
+  } catch {
+    // Direct HTTP fallback handles single-node local setups
+  }
+}
+
+async function requireWorkspaceOrgWritePermission(userId: string): Promise<void> {
+  const res = await pool.query<{ has_write: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM doc_acl WHERE user_id = $1 AND role IN ('owner', 'editor')
+     ) AS has_write`,
+    [userId],
+  );
+  if (!res.rows[0]?.has_write) {
+    throw Object.assign(new Error('当前角色为只读/仅批注权限，无权修改企业组织架构'), {
+      statusCode: 403,
+    });
+  }
 }
 
 function buildOrgPathMap(nodes: RawOrgNodeRow[]): Map<string, string[]> {
@@ -222,6 +250,9 @@ async function requireDocRole(
 
 // Standalone stateless URL Preview module (/api/preview/*)
 registerPreviewRoutes(app);
+
+// Opt-in BYOK / Local Ollama AI Proposal routes (/api/ai/*)
+registerAiRoutes(app, { resolveCurrentUser, requireDocRole });
 
 app.get('/health', async () => {
   await pool.query('SELECT 1');
@@ -311,6 +342,7 @@ app.post<{
   };
 }>('/api/org-nodes', async (req, reply) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  await requireWorkspaceOrgWritePermission(user.id);
   const name = (req.body?.name ?? '').trim();
   if (!name) {
     throw Object.assign(new Error('组织/目录名称不能为空'), { statusCode: 400 });
@@ -381,6 +413,7 @@ app.patch<{
   };
 }>('/api/org-nodes/:nodeId', async (req) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  await requireWorkspaceOrgWritePermission(user.id);
   const { nodeId } = req.params;
   if (!UUID_RE.test(nodeId)) {
     throw Object.assign(new Error('组织节点 ID 无效'), { statusCode: 400 });
@@ -468,6 +501,7 @@ app.patch<{
 
 app.delete<{ Params: { nodeId: string } }>('/api/org-nodes/:nodeId', async (req) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  await requireWorkspaceOrgWritePermission(user.id);
   const { nodeId } = req.params;
   if (!UUID_RE.test(nodeId)) {
     throw Object.assign(new Error('组织节点 ID 无效'), { statusCode: 400 });
@@ -807,7 +841,7 @@ app.post<{
         return (row.parent_folder_id ?? null) !== (expectedMap[row.id] ?? null);
       });
       if (mismatched.length > 0) {
-        const allNodes = await fetchWorkspaceOrgNodes();
+        const allNodes = await fetchWorkspaceOrgNodes(client);
         const pathMap = buildOrgPathMap(allNodes);
         const conflicts = mismatched.map((m) => {
           const path = m.parent_folder_id ? (pathMap.get(m.parent_folder_id) ?? []) : [];
@@ -1053,7 +1087,7 @@ app.patch<{
     if (hasMove && hasExpectedFolder && !forceMove) {
       const expected = req.body?.expectedParentFolderId ?? null;
       if ((cur.parent_folder_id ?? null) !== expected) {
-        const allNodes = await fetchWorkspaceOrgNodes();
+        const allNodes = await fetchWorkspaceOrgNodes(client);
         const pathMap = buildOrgPathMap(allNodes);
         const currentOrgPath = cur.parent_folder_id ? (pathMap.get(cur.parent_folder_id) ?? []) : [];
         const pathLabel = currentOrgPath.length > 0 ? currentOrgPath.join(' / ') : '未归类文档';
@@ -1142,6 +1176,11 @@ app.delete<{ Params: { docId: string } }>('/api/docs/:docId', async (req) => {
   }
 
   await callCollabInternal(`/internal/docs/${docId}/close-room`, {});
+  await publishCollabControl({
+    type: STATELESS_EVENTS.CLOSE_ROOM,
+    docId,
+    timestamp: Date.now(),
+  });
   broadcastWorkspaceEvent({
     type: 'doc.deleted',
     docId,
@@ -1226,6 +1265,9 @@ app.post<{
     throw Object.assign(new Error('缺少版式文档内容'), { statusCode: 400 });
   }
   const pdfBuf = Buffer.from(req.body.pdfBase64, 'base64');
+  if (!pdfBuf.subarray(0, 1024).toString('latin1').includes('%PDF-')) {
+    throw Object.assign(new Error('上传的文件不是有效的 PDF 文档'), { statusCode: 400 });
+  }
   const stored = await storeAssetBlob({
     buffer: pdfBuf,
     mimeType: 'application/pdf',
@@ -1266,6 +1308,14 @@ app.post<{
     fileBuffer: Buffer.from(req.body.fileBase64, 'base64'),
     title: req.body.title,
   });
+  await publishCollabControl({
+    type: STATELESS_EVENTS.EPOCH_RESET,
+    docId,
+    newEpoch: result.newEpoch,
+    versionNo: result.versionNo,
+    restoredBy: user.name,
+    timestamp: Date.now(),
+  });
   return { ok: true, ...result };
 });
 
@@ -1292,7 +1342,114 @@ app.post<{
     fileBuffer: Buffer.from(req.body.fileBase64, 'base64'),
     title: req.body.title,
   });
+  await publishCollabControl({
+    type: STATELESS_EVENTS.EPOCH_RESET,
+    docId,
+    newEpoch: result.newEpoch,
+    versionNo: result.versionNo,
+    restoredBy: user.name,
+    timestamp: Date.now(),
+  });
   return { ok: true, ...result };
+});
+
+// Re-import / replace an Excel spreadsheet with a local .xlsx/.xlsm/.csv/.tsv file (epoch-safe)
+app.post<{
+  Params: { docId: string };
+  Body: { fileName: string; fileBase64: string; title?: string };
+}>('/api/docs/:docId/replace-sheet', async (req) => {
+  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  const { docId } = req.params;
+  await requireDocRole(docId, user.id, ['owner', 'editor']);
+  if (!req.body?.fileBase64 || !req.body?.fileName) {
+    throw Object.assign(new Error('缺少 Excel 表格内容'), { statusCode: 400 });
+  }
+  const detected = detectDocTypeFromFileName(req.body.fileName);
+  if (detected !== 'sheet') {
+    throw Object.assign(new Error('仅支持上传 .xlsx / .xlsm / .csv / .tsv 格式文件'), { statusCode: 400 });
+  }
+  const result = await replaceSheetDocumentFromFile({
+    docId,
+    actorId: user.id,
+    actorName: user.name,
+    fileName: req.body.fileName,
+    fileBuffer: Buffer.from(req.body.fileBase64, 'base64'),
+    title: req.body.title,
+  });
+  await publishCollabControl({
+    type: STATELESS_EVENTS.EPOCH_RESET,
+    docId,
+    newEpoch: result.newEpoch,
+    versionNo: result.versionNo,
+    restoredBy: user.name,
+    timestamp: Date.now(),
+  });
+  return { ok: true, ...result };
+});
+
+// Refresh short-lived collaboration JWT for long-running sessions (>15 min)
+app.post<{ Params: { docId: string } }>('/api/docs/:docId/collab-token', async (req) => {
+  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  const { docId } = req.params;
+  const role = await requireDocRole(docId, user.id, ['owner', 'editor', 'commenter', 'viewer']);
+  const docRes = await pool.query<{ id: string; doc_type: DocType; doc_epoch: number }>(
+    `SELECT id, doc_type, doc_epoch FROM documents WHERE id = $1 AND deleted_at IS NULL`,
+    [docId],
+  );
+  const doc = docRes.rows[0];
+  if (!doc) {
+    throw Object.assign(new Error('文档不存在或已被删除'), { statusCode: 404 });
+  }
+  const jwtPayload: CollabJwtPayload = {
+    sub: user.id,
+    name: user.name,
+    avatarColor: user.avatar_color,
+    docId: doc.id,
+    docType: doc.doc_type,
+    role,
+    docEpoch: doc.doc_epoch,
+  };
+  const collabToken = jwt.sign(jwtPayload, config.jwtSecret, { expiresIn: '15m' });
+  return { collabToken, docEpoch: doc.doc_epoch, role };
+});
+
+// Download original imported binary file (stored in base_asset_id) when available
+app.get<{ Params: { docId: string } }>('/api/docs/:docId/source-file', async (req, reply) => {
+  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  const { docId } = req.params;
+  await requireDocRole(docId, user.id, ['owner', 'editor', 'commenter', 'viewer']);
+  const res = await pool.query<{
+    title: string;
+    doc_type: DocType;
+    object_key: string;
+    mime_type: string;
+    meta_json: { fileName?: string } | null;
+  }>(
+    `SELECT d.title, d.doc_type, a.object_key, a.mime_type, a.meta_json
+       FROM documents d
+       JOIN document_assets a ON a.id = d.base_asset_id
+      WHERE d.id = $1 AND d.deleted_at IS NULL`,
+    [docId],
+  );
+  const row = res.rows[0];
+  if (!row) {
+    throw Object.assign(new Error('该文档无保留的导入原件'), { statusCode: 404 });
+  }
+  const extByType: Record<DocType, string> = {
+    doc: '.docx',
+    sheet: '.xlsx',
+    slide: '.pptx',
+    pdf: '.pdf',
+  };
+  const downloadName =
+    row.meta_json?.fileName || `${row.title}${extByType[row.doc_type]}`;
+  const buffer = await downloadS3(row.object_key);
+  reply
+    .header('Content-Type', row.mime_type || 'application/octet-stream')
+    .header('X-Content-Type-Options', 'nosniff')
+    .header('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(downloadName)}`)
+    .header('Content-Length', buffer.byteLength);
+  return reply.send(buffer);
 });
 
 // Upload image/media asset to SeaweedFS S3 (used by Word paste/upload & PPT insert image)
@@ -1340,6 +1497,9 @@ app.post<{
 // Serve content-addressed binary assets (supports HTTP Range for PDF.js progressive streaming)
 app.get<{ Params: { assetId: string } }>('/api/assets/:assetId', async (req, reply) => {
   const { assetId } = req.params;
+  if (!UUID_RE.test(assetId)) {
+    return reply.code(400).send({ error: '无效的资源编号' });
+  }
   const res = await pool.query<{
     object_key: string;
     mime_type: string;
@@ -1356,15 +1516,35 @@ app.get<{ Params: { assetId: string } }>('/api/assets/:assetId', async (req, rep
   const buffer = await downloadS3(asset.object_key);
   const total = buffer.byteLength;
   const rangeHeader = req.headers.range;
+  const isActiveContent =
+    asset.mime_type.includes('svg') || asset.mime_type.includes('html');
 
   reply.header('Accept-Ranges', 'bytes');
   reply.header('Content-Type', asset.mime_type);
+  reply.header('X-Content-Type-Options', 'nosniff');
+  if (isActiveContent) {
+    reply.header('Content-Security-Policy', "default-src 'none'; sandbox");
+  }
   reply.header('Cache-Control', 'public, max-age=31536000, immutable');
 
   if (rangeHeader && rangeHeader.startsWith('bytes=')) {
-    const [startStr, endStr] = rangeHeader.replace('bytes=', '').split('-');
-    const start = Math.max(0, Number(startStr) || 0);
-    const end = Math.min(total - 1, endStr ? Number(endStr) : total - 1);
+    const m = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
+    if (!m || (!m[1] && !m[2])) {
+      return reply.code(416).header('Content-Range', `bytes */${total}`).send('');
+    }
+    let start: number;
+    let end: number;
+    if (!m[1]) {
+      const suffix = Number(m[2]);
+      start = Math.max(0, total - suffix);
+      end = total - 1;
+    } else {
+      start = Number(m[1]);
+      end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || start > end) {
+      return reply.code(416).header('Content-Range', `bytes */${total}`).send('');
+    }
     const slice = buffer.subarray(start, end + 1);
     reply.code(206);
     reply.header('Content-Range', `bytes ${start}-${end}/${total}`);
@@ -1410,8 +1590,45 @@ app.put<{
     [docId, userId, role, user.id],
   );
   await callCollabInternal(`/internal/docs/${docId}/revoke-user`, { userId });
+  await publishCollabControl({
+    type: STATELESS_EVENTS.ROLE_UPDATED,
+    docId,
+    userId,
+    role,
+    timestamp: Date.now(),
+  });
   return { ok: true };
 });
+
+app.delete<{ Params: { docId: string; targetUserId: string } }>(
+  '/api/docs/:docId/acl/:targetUserId',
+  async (req) => {
+    const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+    const { docId, targetUserId } = req.params;
+    await requireDocRole(docId, user.id, ['owner']);
+    if (!UUID_RE.test(targetUserId)) {
+      throw Object.assign(new Error('无效的用户编号'), { statusCode: 400 });
+    }
+    if (targetUserId === user.id) {
+      throw Object.assign(new Error('不能撤销当前所有者自身的访问权限'), { statusCode: 400 });
+    }
+    const del = await pool.query(
+      `DELETE FROM doc_acl WHERE doc_id = $1 AND user_id = $2`,
+      [docId, targetUserId],
+    );
+    if (del.rowCount === 0) {
+      throw Object.assign(new Error('该成员不在文档权限列表中'), { statusCode: 404 });
+    }
+    await callCollabInternal(`/internal/docs/${docId}/revoke-user`, { userId: targetUserId });
+    await publishCollabControl({
+      type: STATELESS_EVENTS.ROLE_UPDATED,
+      docId,
+      userId: targetUserId,
+      timestamp: Date.now(),
+    });
+    return { ok: true };
+  },
+);
 
 app.get<{ Params: { docId: string } }>('/api/docs/:docId/snapshots', async (req) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
@@ -1472,7 +1689,15 @@ app.post<{
       [docId],
     );
     const docRow = docRes.rows[0];
+    if (!docRow) {
+      throw Object.assign(new Error('文档不存在或已被删除'), { statusCode: 404 });
+    }
+    if (docRow.doc_epoch !== reconstructed.docEpoch) {
+      throw Object.assign(new Error('文档在保存快照期间已发生版本回滚，请重试'), { statusCode: 409 });
+    }
     const nextVersionNo = docRow.latest_version_no + 1;
+    // Stamp ONLY the exact WAL seq actually replayed into reconstructed.ydoc — never skip newer WAL!
+    const exactCompactedSeq = reconstructed.replayedMaxSeq;
 
     let inlinePayload: Buffer | null = null;
     let objectKey: string | null = null;
@@ -1506,7 +1731,7 @@ app.post<{
         label,
         req.body?.description ?? null,
         reconstructed.docType,
-        docRow.latest_update_seq,
+        exactCompactedSeq,
         inlinePayload,
         objectKey,
         encoded.stateVector,
@@ -1529,7 +1754,7 @@ app.post<{
       `UPDATE doc_yjs_updates
           SET compacted_snapshot_id = $3
         WHERE doc_id = $1 AND doc_epoch = $2 AND seq <= $4 AND compacted_snapshot_id IS NULL`,
-      [docId, docRow.doc_epoch, snapshotId, docRow.latest_update_seq],
+      [docId, docRow.doc_epoch, snapshotId, exactCompactedSeq],
     );
     await client.query('COMMIT');
     return reply.code(201).send({
@@ -1644,3 +1869,29 @@ start().catch((err) => {
   app.log.error(err);
   process.exit(1);
 });
+
+let shuttingDown = false;
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[api] received ${signal}, shutting down cleanly...`);
+  for (const res of sseClients) {
+    try {
+      res.end();
+    } catch {
+      // ignore
+    }
+  }
+  sseClients.clear();
+  try {
+    await app.close();
+    await valkeyPub.quit().catch(() => {});
+    await pool.end();
+  } catch (err) {
+    console.error('[api] shutdown error:', err);
+  }
+  process.exit(0);
+}
+
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('SIGINT', () => void shutdown('SIGINT'));

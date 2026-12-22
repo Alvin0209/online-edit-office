@@ -10,7 +10,8 @@ export const config = {
   collabWsUrl: process.env.COLLAB_WS_URL ?? 'ws://127.0.0.1:4101',
   collabInternalUrl:
     process.env.COLLAB_INTERNAL_URL ?? 'http://127.0.0.1:4102',
-  corsOrigin: process.env.CORS_ORIGIN ?? 'http://localhost:5173',
+  collabInternalSecret: process.env.COLLAB_INTERNAL_SECRET ?? '',
+  corsOrigin: process.env.CORS_ORIGIN ?? 'http://localhost:4120',
   databaseUrl:
     process.env.DATABASE_URL ??
     'postgres://office:office_dev_pass@127.0.0.1:5432/online_office',

@@ -2,12 +2,13 @@ services:
   postgres:
     image: postgres:16-alpine
     container_name: online-office-postgres
+    restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-office}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-office_dev_pass}
       POSTGRES_DB: ${POSTGRES_DB:-online_office}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "${BIND_HOST:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - ${DATA_DIR:-./.data}/postgres:/var/lib/postgresql/data
     healthcheck:
@@ -19,9 +20,10 @@ services:
   valkey:
     image: valkey/valkey:8-alpine
     container_name: online-office-valkey
+    restart: unless-stopped
     command: ["valkey-server", "--appendonly", "yes", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru"]
     ports:
-      - "${VALKEY_PORT:-6379}:6379"
+      - "${BIND_HOST:-127.0.0.1}:${VALKEY_PORT:-6379}:6379"
     volumes:
       - ${DATA_DIR:-./.data}/valkey:/data
     healthcheck:
@@ -31,12 +33,13 @@ services:
       retries: 10
 
   seaweedfs:
-    image: chrislusf/seaweedfs:latest
+    image: chrislusf/seaweedfs:3.85
     container_name: online-office-seaweedfs
+    restart: unless-stopped
     command: "server -dir=/data -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -volume.max=100"
     ports:
-      - "${S3_PORT:-8333}:8333"
-      - "9333:9333"
+      - "${BIND_HOST:-127.0.0.1}:${S3_PORT:-8333}:8333"
+      - "${BIND_HOST:-127.0.0.1}:9333:9333"
     volumes:
       - ${DATA_DIR:-./.data}/seaweedfs:/data
       - ./seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro

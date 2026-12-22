@@ -19,6 +19,47 @@ function isCompressibleContentType(contentType: unknown): boolean {
   );
 }
 
+function negotiateEncoding(acceptEncodingHeader: string | string[] | undefined): 'br' | 'gzip' | null {
+  const raw = Array.isArray(acceptEncodingHeader)
+    ? acceptEncodingHeader.join(',')
+    : String(acceptEncodingHeader ?? '');
+  if (!raw.trim()) return null;
+
+  let brQ: number | null = null;
+  let gzipQ: number | null = null;
+  let starQ: number | null = null;
+
+  for (const part of raw.split(',')) {
+    const segments = part
+      .trim()
+      .toLowerCase()
+      .split(';')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const token = segments[0];
+    if (!token) continue;
+
+    let q = 1;
+    for (let i = 1; i < segments.length; i++) {
+      const m = segments[i].match(/^q\s*=\s*([0-9.]+)$/);
+      if (m) {
+        const parsed = Number(m[1]);
+        q = Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : 0;
+      }
+    }
+
+    if (token === 'br') brQ = q;
+    else if (token === 'gzip' || token === 'x-gzip') gzipQ = q;
+    else if (token === '*') starQ = q;
+  }
+
+  const effBr = brQ !== null ? brQ : (starQ ?? 0);
+  const effGzip = gzipQ !== null ? gzipQ : (starQ ?? 0);
+  if (effBr <= 0 && effGzip <= 0) return null;
+  if (effBr >= effGzip) return effBr > 0 ? 'br' : null;
+  return 'gzip';
+}
+
 /**
  * Zero-dependency native Node zlib (Brotli / Gzip) response compression hook
  * for Fastify API & standalone preview JSON payloads (>= 2KB).
@@ -26,13 +67,21 @@ function isCompressibleContentType(contentType: unknown): boolean {
 export function registerHttpCompression(app: FastifyInstance): void {
   app.addHook('onSend', async (req, reply, payload) => {
     if (payload === null || payload === undefined) return payload;
+    // Never compress HTTP 206 Partial Content (Range slices) or empty/not-modified responses
+    if (
+      reply.statusCode === 206 ||
+      reply.statusCode === 204 ||
+      reply.statusCode === 304 ||
+      reply.getHeader('content-range')
+    ) {
+      return payload;
+    }
     if (reply.getHeader('content-encoding')) return payload;
     if (!isCompressibleContentType(reply.getHeader('content-type'))) return payload;
 
-    const acceptEncoding = String(req.headers['accept-encoding'] ?? '').toLowerCase();
-    const useBrotli = acceptEncoding.includes('br');
-    const useGzip = !useBrotli && acceptEncoding.includes('gzip');
-    if (!useBrotli && !useGzip) return payload;
+    const chosenEncoding = negotiateEncoding(req.headers['accept-encoding']);
+    if (!chosenEncoding) return payload;
+    const useBrotli = chosenEncoding === 'br';
 
     let rawBuffer: Buffer | null = null;
     if (typeof payload === 'string') {

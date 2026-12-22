@@ -297,18 +297,21 @@ export function extractPlainTextExcerpt(doc: Y.Doc, maxLength = 500): string {
       });
     }
   } else if (docType === 'slide') {
-    const slidesRoot = doc.getMap<unknown>(YDOC_ROOTS.SLIDES);
-    const pages = slidesRoot.get('pages');
-    if (pages instanceof Y.Map) {
-      pages.forEach((page: unknown) => {
-        const p = page as SlidePageData;
-        if (p?.title) parts.push(p.title);
-        if (Array.isArray(p?.elements)) {
-          for (const el of p.elements) {
-            if (el?.content) parts.push(el.content);
+    const slideModel = new SlidesYjsModel(doc);
+    for (const p of slideModel.listSlides()) {
+      if (p.title) parts.push(p.title);
+      for (const el of p.elements) {
+        if (el.content) parts.push(el.content);
+        if (Array.isArray(el.paragraphs)) {
+          for (const para of el.paragraphs) {
+            for (const run of para.runs ?? []) {
+              if (run.text && !el.content.includes(run.text)) {
+                parts.push(run.text);
+              }
+            }
           }
         }
-      });
+      }
     }
   } else if (docType === 'pdf') {
     const pdfLayers = doc.getMap<unknown>(YDOC_ROOTS.PDF_LAYERS);

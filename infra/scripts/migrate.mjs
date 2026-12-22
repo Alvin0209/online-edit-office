@@ -1,10 +1,14 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
 import pg from 'pg';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+
 const migrationsDir = path.resolve(__dirname, '../migrations');
+const MIGRATION_LOCK_KEY = 84291033;
 
 const databaseUrl =
   process.env.DATABASE_URL ??
@@ -13,7 +17,11 @@ const databaseUrl =
 async function main() {
   const client = new pg.Client({ connectionString: databaseUrl });
   await client.connect();
+  let lockAcquired = false;
   try {
+    await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_LOCK_KEY]);
+    lockAcquired = true;
+
     await client.query(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         version VARCHAR(64) PRIMARY KEY,
@@ -45,12 +53,15 @@ async function main() {
         await client.query('COMMIT');
         console.log(`[migrate] applied ${file}`);
       } catch (err) {
-        await client.query('ROLLBACK');
+        await client.query('ROLLBACK').catch(() => {});
         throw err;
       }
     }
     console.log('[migrate] all migrations up to date.');
   } finally {
+    if (lockAcquired) {
+      await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]).catch(() => {});
+    }
     await client.end();
   }
 }

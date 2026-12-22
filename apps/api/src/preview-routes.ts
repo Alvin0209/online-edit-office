@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import JSZip from 'jszip';
 import * as Y from 'yjs';
-import type { DocType } from '@online-office/shared-schema';
+import type { DocType, ImportWarning } from '@online-office/shared-schema';
 import {
   detectDocTypeFromFileName,
   getFileExtension,
@@ -26,6 +26,7 @@ interface PreviewCacheEntry {
   mimeType: string;
   byteSize: number;
   summary: string;
+  warnings?: ImportWarning[];
   rawBuffer: Buffer;
   yjsUpdateV2Base64?: string;
   mediaAssets: Map<string, CachedMediaAsset>;
@@ -251,10 +252,17 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
   const tickets = new Map<string, PreviewTicket>();
   const streamKey = crypto.randomBytes(24).toString('hex');
 
+const MAX_TICKETS = 2048;
+
   const pruneTickets = () => {
     const now = Date.now();
     for (const [k, t] of tickets.entries()) {
       if (t.expiresAt <= now) tickets.delete(k);
+    }
+    while (tickets.size > MAX_TICKETS) {
+      const oldestKey = tickets.keys().next().value;
+      if (!oldestKey) break;
+      tickets.delete(oldestKey);
     }
   };
 
@@ -266,17 +274,22 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
     return `${dl}.${exp}.${sig}`;
   };
 
-  const verifyStreamDownloadAllowed = (cacheId: string, st?: string): boolean => {
-    if (!st) return false;
+  const verifyStreamToken = (
+    cacheId: string,
+    st?: string,
+  ): { valid: boolean; allowDownload: boolean } => {
+    if (!st) return { valid: false, allowDownload: false };
     const parts = st.split('.');
-    if (parts.length !== 3) return false;
+    if (parts.length !== 3) return { valid: false, allowDownload: false };
     const [dl, expStr, sig] = parts;
     const exp = Number(expStr);
-    if (!Number.isFinite(exp) || Date.now() / 1000 > exp) return false;
+    if (!Number.isFinite(exp) || Date.now() / 1000 > exp) {
+      return { valid: false, allowDownload: false };
+    }
     const key = readPreviewConfig().signSecret || streamKey;
     const expected = signHmacHex(key, `stream|${cacheId}|${dl}|${expStr}`).slice(0, 32);
-    if (!safeEqualHex(sig, expected)) return false;
-    return dl === '1';
+    if (!safeEqualHex(sig, expected)) return { valid: false, allowDownload: false };
+    return { valid: true, allowDownload: dl === '1' };
   };
 
   const totalCacheBytes = () => {
@@ -362,9 +375,15 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
       });
     }
 
+    const headersSig = params.customHeaders
+      ? Object.entries(params.customHeaders)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([k, v]) => `${k.toLowerCase()}:${v}`)
+          .join('\n')
+      : '';
     const cacheId = crypto
       .createHash('sha256')
-      .update(`${trimmedUrl}|${params.fileNameHint ?? ''}`)
+      .update(`${trimmedUrl}|${params.fileNameHint ?? ''}|${headersSig}`)
       .digest('hex')
       .slice(0, 32);
 
@@ -383,79 +402,92 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
         const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);
 
         let res: Response;
+        let rawBuffer: Buffer;
         try {
-          const reqHeaders: Record<string, string> = {
-            'User-Agent': 'OnlineEditOffice-Preview/0.2',
-            ...(params.customHeaders ?? {}),
-          };
-          res = await fetch(parsedUrl.toString(), {
-            method: 'GET',
-            headers: reqHeaders,
-            redirect: 'follow',
-            signal: controller.signal,
-          });
-        } catch (err: any) {
-          if (err?.name === 'AbortError') {
+          try {
+            const reqHeaders: Record<string, string> = {
+              'User-Agent': 'OnlineEditOffice-Preview/0.3',
+              ...(params.customHeaders ?? {}),
+            };
+            res = await fetch(parsedUrl.toString(), {
+              method: 'GET',
+              headers: reqHeaders,
+              redirect: 'follow',
+              signal: controller.signal,
+            });
+          } catch (err: any) {
+            if (err?.name === 'AbortError') {
+              throw Object.assign(
+                new Error(`拉取远程文件超时（>${Math.round(cfg.timeoutMs / 1000)}秒），请检查内网连通性`),
+                { statusCode: 504 },
+              );
+            }
             throw Object.assign(
-              new Error(`拉取远程文件超时（>${Math.round(cfg.timeoutMs / 1000)}秒），请检查内网连通性`),
-              { statusCode: 504 },
+              new Error(`无法访问目标文件地址：${err?.message || '网络连接失败'}`),
+              { statusCode: 502 },
             );
           }
-          throw Object.assign(
-            new Error(`无法访问目标文件地址：${err?.message || '网络连接失败'}`),
-            { statusCode: 502 },
-          );
-        } finally {
-          clearTimeout(timer);
-        }
 
-        if (!res.ok) {
-          throw Object.assign(
-            new Error(`远程文件服务器返回异常状态码 HTTP ${res.status}`),
-            { statusCode: res.status === 404 ? 404 : 502 },
-          );
-        }
-
-        const contentLengthHeader = Number(res.headers.get('content-length') ?? '0');
-        if (Number.isFinite(contentLengthHeader) && contentLengthHeader > cfg.maxFileBytes) {
-          throw Object.assign(
-            new Error(`文件体积超过预览上限（最大支持 ${Math.round(cfg.maxFileBytes / 1024 / 1024)} MB）`),
-            { statusCode: 413 },
-          );
-        }
-
-        // Stream read with hard byte cap (guards against missing Content-Length)
-        const chunks: Uint8Array[] = [];
-        let receivedBytes = 0;
-        const reader = res.body?.getReader();
-        if (reader) {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) {
-              receivedBytes += value.byteLength;
-              if (receivedBytes > cfg.maxFileBytes) {
-                await reader.cancel().catch(() => {});
-                throw Object.assign(
-                  new Error(`文件体积超过预览上限（最大支持 ${Math.round(cfg.maxFileBytes / 1024 / 1024)} MB）`),
-                  { statusCode: 413 },
-                );
-              }
-              chunks.push(value);
-            }
+          if (!res.ok) {
+            throw Object.assign(
+              new Error(`远程文件服务器返回异常状态码 HTTP ${res.status}`),
+              { statusCode: res.status === 404 ? 404 : 502 },
+            );
           }
-        } else {
-          const ab = await res.arrayBuffer();
-          if (ab.byteLength > cfg.maxFileBytes) {
+
+          const contentLengthHeader = Number(res.headers.get('content-length') ?? '0');
+          if (Number.isFinite(contentLengthHeader) && contentLengthHeader > cfg.maxFileBytes) {
             throw Object.assign(
               new Error(`文件体积超过预览上限（最大支持 ${Math.round(cfg.maxFileBytes / 1024 / 1024)} MB）`),
               { statusCode: 413 },
             );
           }
-          chunks.push(new Uint8Array(ab));
-        }
 
-        const rawBuffer = Buffer.concat(chunks);
+          // Stream read with hard byte cap AND active timeout across full transfer
+          const chunks: Uint8Array[] = [];
+          let receivedBytes = 0;
+          const reader = res.body?.getReader();
+          if (reader) {
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) {
+                  receivedBytes += value.byteLength;
+                  if (receivedBytes > cfg.maxFileBytes) {
+                    await reader.cancel().catch(() => {});
+                    throw Object.assign(
+                      new Error(`文件体积超过预览上限（最大支持 ${Math.round(cfg.maxFileBytes / 1024 / 1024)} MB）`),
+                      { statusCode: 413 },
+                    );
+                  }
+                  chunks.push(value);
+                }
+              }
+            } catch (err: any) {
+              if (err?.name === 'AbortError') {
+                throw Object.assign(
+                  new Error(`拉取远程文件流超时（>${Math.round(cfg.timeoutMs / 1000)}秒）`),
+                  { statusCode: 504 },
+                );
+              }
+              throw err;
+            }
+          } else {
+            const ab = await res.arrayBuffer();
+            if (ab.byteLength > cfg.maxFileBytes) {
+              throw Object.assign(
+                new Error(`文件体积超过预览上限（最大支持 ${Math.round(cfg.maxFileBytes / 1024 / 1024)} MB）`),
+                { statusCode: 413 },
+              );
+            }
+            chunks.push(new Uint8Array(ab));
+          }
+
+          rawBuffer = Buffer.concat(chunks);
+        } finally {
+          clearTimeout(timer);
+        }
         if (rawBuffer.byteLength === 0) {
           throw Object.assign(new Error('远程文件为空（0 字节），无法预览'), { statusCode: 400 });
         }
@@ -468,7 +500,7 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
         let ext = getFileExtension(fileName);
 
         const rawMime = (res.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
-        if (!ext || (!IMAGE_EXT_MIME[ext] && !TEXT_FALLBACK_EXTS.has(ext) && !['.docx', '.xlsx', '.pptx', '.pdf', '.csv', '.tsv', '.md', '.markdown', '.txt', '.html', '.htm'].includes(ext))) {
+        if (!ext || (!IMAGE_EXT_MIME[ext] && !TEXT_FALLBACK_EXTS.has(ext) && !['.docx', '.xlsx', '.xlsm', '.pptx', '.pdf', '.csv', '.tsv', '.md', '.markdown', '.txt', '.html', '.htm'].includes(ext))) {
           const sniffed = await sniffExtensionFromBuffer(rawBuffer);
           if (sniffed) {
             ext = sniffed;
@@ -570,6 +602,7 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
           mimeType: rawMime || 'application/octet-stream',
           byteSize: rawBuffer.byteLength,
           summary: stats.summary,
+          warnings: stats.warnings,
           rawBuffer,
           yjsUpdateV2Base64: Buffer.from(yjsV2).toString('base64'),
           mediaAssets,
@@ -625,6 +658,7 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
       mimeType: entry.mimeType,
       byteSize: entry.byteSize,
       summary: entry.summary,
+      ...(entry.warnings && entry.warnings.length > 0 ? { warnings: entry.warnings } : {}),
       cached,
       elapsedMs,
       fileStreamUrl: `/api/preview/file/${entry.cacheId}?st=${encodeURIComponent(st)}`,
@@ -651,6 +685,7 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
         '.txt',
         '.html',
         '.xlsx',
+        '.xlsm',
         '.csv',
         '.tsv',
         '.pptx',
@@ -659,6 +694,7 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
         '.jpg',
         '.webp',
         '.gif',
+        '.bmp',
         '.svg',
       ],
     };
@@ -832,36 +868,62 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
     });
   });
 
-  // Stream cached original file (supports HTTP 206 Range for PDF.js + optional download=1)
+  // Stream cached original file (supports HTTP 206 Range for PDF.js + download lock enforcement)
   app.get<{
     Params: { cacheId: string };
     Querystring: { download?: string; st?: string };
   }>('/api/preview/file/:cacheId', async (req, reply) => {
     const cfg = readPreviewConfig();
     const wantsDownload = req.query.download === '1' || req.query.download === 'true';
-    if (wantsDownload) {
-      if (req.query.st !== undefined) {
-        if (!verifyStreamDownloadAllowed(req.params.cacheId, req.query.st)) {
-          throw Object.assign(new Error('当前预览链接禁止下载原文件'), { statusCode: 403 });
-        }
-      } else if (cfg.signSecret) {
-        throw Object.assign(new Error('缺少有效的下载凭证'), { statusCode: 403 });
-      }
+    const tokenInfo = verifyStreamToken(req.params.cacheId, req.query.st);
+
+    if (cfg.signSecret && !tokenInfo.valid) {
+      throw Object.assign(new Error('缺少或无效的文件流凭证'), { statusCode: 403 });
     }
+    if (req.query.st !== undefined && !tokenInfo.valid) {
+      throw Object.assign(new Error('预览流凭证无效或已过期'), { statusCode: 403 });
+    }
+    if (wantsDownload && req.query.st !== undefined && !tokenInfo.allowDownload) {
+      throw Object.assign(new Error('当前预览链接禁止下载原文件'), { statusCode: 403 });
+    }
+
     const entry = cache.get(req.params.cacheId);
     if (!entry || entry.expiresAt <= Date.now()) {
       throw Object.assign(new Error('预览缓存已过期，请刷新页面重新加载'), { statusCode: 404 });
     }
+
+    // Prevent download-lock bypass by omitting ?download=1 on Office docs (which render via Y.Doc, not raw stream)
+    if (
+      tokenInfo.valid &&
+      !tokenInfo.allowDownload &&
+      entry.previewType !== 'pdf' &&
+      entry.previewType !== 'image'
+    ) {
+      throw Object.assign(new Error('当前预览链接禁止直接拉取原始 Office 文件'), { statusCode: 403 });
+    }
+
     entry.lastAccessAt = Date.now();
     const buf = entry.rawBuffer;
     const total = buf.byteLength;
 
-    reply.header('Content-Type', entry.mimeType || 'application/octet-stream');
+    const effectiveMime = entry.mimeType || 'application/octet-stream';
+    const isActiveContent =
+      effectiveMime.includes('svg') ||
+      effectiveMime.includes('html') ||
+      entry.extension === '.svg' ||
+      entry.extension === '.html' ||
+      entry.extension === '.htm';
+
+    reply.header('Content-Type', effectiveMime);
+    reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('Accept-Ranges', 'bytes');
     reply.header('Cache-Control', 'private, max-age=1800');
-    reply.header('Content-Security-Policy', 'frame-ancestors *');
+    reply.header(
+      'Content-Security-Policy',
+      isActiveContent ? "default-src 'none'; sandbox; frame-ancestors *" : 'frame-ancestors *',
+    );
 
-    if (req.query.download === '1' || req.query.download === 'true') {
+    if (wantsDownload) {
       reply.header(
         'Content-Disposition',
         `attachment; filename*=UTF-8''${encodeURIComponent(entry.fileName)}`,
@@ -875,19 +937,31 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
 
     const range = req.headers.range;
     if (range) {
-      const m = range.match(/bytes=(\d+)-(\d*)/);
-      if (m) {
-        const start = Number(m[1]);
-        const end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
-        if (start >= 0 && start < total && start <= end) {
-          const chunk = buf.subarray(start, end + 1);
-          reply
-            .code(206)
-            .header('Content-Range', `bytes ${start}-${end}/${total}`)
-            .header('Content-Length', chunk.byteLength);
-          return reply.send(chunk);
-        }
+      const m = range.match(/^bytes=(\d*)-(\d*)$/);
+      if (!m || (!m[1] && !m[2])) {
+        reply.code(416).header('Content-Range', `bytes */${total}`);
+        return reply.send('');
       }
+      let start: number;
+      let end: number;
+      if (!m[1]) {
+        const suffix = Number(m[2]);
+        start = Math.max(0, total - suffix);
+        end = total - 1;
+      } else {
+        start = Number(m[1]);
+        end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || start > end) {
+        reply.code(416).header('Content-Range', `bytes */${total}`);
+        return reply.send('');
+      }
+      const chunk = buf.subarray(start, end + 1);
+      reply
+        .code(206)
+        .header('Content-Range', `bytes ${start}-${end}/${total}`)
+        .header('Content-Length', chunk.byteLength);
+      return reply.send(chunk);
     }
 
     reply.header('Content-Length', total);
@@ -909,6 +983,11 @@ export function registerPreviewRoutes(app: FastifyInstance): void {
     }
     reply
       .header('Content-Type', asset.mimeType)
+      .header('X-Content-Type-Options', 'nosniff')
+      .header(
+        'Content-Security-Policy',
+        asset.mimeType.includes('svg') ? "default-src 'none'; sandbox" : "default-src 'none'",
+      )
       .header('Cache-Control', 'public, max-age=3600, immutable')
       .header('Content-Length', asset.buffer.byteLength);
     return reply.send(asset.buffer);
