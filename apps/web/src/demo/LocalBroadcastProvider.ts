@@ -200,17 +200,35 @@ export class LocalBroadcastProvider {
       this.saveTimer = null;
       if (this.destroyed) return;
       try {
-        await this.persistState(Y.encodeStateAsUpdate(this.document));
+        const snapshot = Y.encodeStateAsUpdate(this.document);
+        const sv = Y.decodeStateVector(Y.encodeStateVector(this.document));
+        const persistedClocks: Record<string, number> = {};
+        sv.forEach((clock, cid) => {
+          persistedClocks[String(cid)] = clock;
+        });
+        await this.persistState(snapshot);
         if (!this.destroyed && this.connected) {
           this.emit('stateless', {
             payload: JSON.stringify({
               type: STATELESS_EVENTS.WAL_SAVED,
+              docId: this.docId,
+              persistedClocks,
               timestamp: Date.now(),
             }),
           });
         }
       } catch (err) {
         console.warn('[demo-provider] persist warning:', err);
+        if (!this.destroyed) {
+          this.emit('stateless', {
+            payload: JSON.stringify({
+              type: STATELESS_EVENTS.WAL_SAVE_FAILED,
+              docId: this.docId,
+              error: (err as Error).message || 'IndexedDB persist failed',
+              timestamp: Date.now(),
+            }),
+          });
+        }
       }
     }, 280);
   }

@@ -2,8 +2,10 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import type { HocuspocusProvider } from '@hocuspocus/provider';
 import { Awareness } from 'y-protocols/awareness';
 import * as Y from 'yjs';
+import type { ImportWarning } from '@online-office/shared-schema';
 import {
   AlertCircle,
+  AlertTriangle,
   Check,
   Code2,
   Copy,
@@ -20,6 +22,7 @@ import {
   RefreshCw,
   RotateCw,
   ShieldCheck,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -59,6 +62,7 @@ interface PreviewResolveResult {
   allowPrint?: boolean;
   showToolbar?: boolean;
   theme?: 'light' | 'dark';
+  warnings?: ImportWarning[];
   yjsUpdateV2Base64?: string;
 }
 
@@ -271,6 +275,21 @@ function WatermarkOverlay({
 function ImagePreviewPane({ src, fileName }: { src: string; fileName: string }) {
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? 0.15 : -0.15;
+        setZoom((z) => Math.max(0.25, Math.min(4, Number((z + delta).toFixed(2)))));
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
 
   return (
     <div className="engine-pane preview-image-pane">
@@ -312,18 +331,9 @@ function ImagePreviewPane({ src, fileName }: { src: string; fileName: string }) 
             <RotateCw size={15} />
           </button>
         </div>
-        <span className="muted-text">支持滚轮缩放与 90° 旋转</span>
+        <span className="muted-text">支持 Ctrl+滚轮缩放与 90° 旋转</span>
       </div>
-      <div
-        className="preview-image-stage"
-        onWheel={(e) => {
-          if (e.ctrlKey || e.metaKey) {
-            e.preventDefault();
-            const delta = e.deltaY < 0 ? 0.15 : -0.15;
-            setZoom((z) => Math.max(0.25, Math.min(4, Number((z + delta).toFixed(2)))));
-          }
-        }}
-      >
+      <div className="preview-image-stage" ref={stageRef}>
         <img
           src={src}
           alt={fileName}
@@ -375,8 +385,11 @@ export function StandalonePreviewPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [resolved, setResolved] = useState<PreviewResolveResult | null>(null);
+  const [warningsDismissed, setWarningsDismissed] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const reqOptsRef = useRef({ watermark, allowDownload, allowPrint });
+  reqOptsRef.current = { watermark, allowDownload, allowPrint };
 
   // Playground input states when opened without ?url=
   const [draftUrl, setDraftUrl] = useState('');
@@ -426,11 +439,17 @@ export function StandalonePreviewPage() {
           if (targetUrlB64.trim()) qs.set('urlB64', targetUrlB64.trim());
           else qs.set('url', targetUrl.trim());
           if (fileNameHint.trim()) qs.set('name', fileNameHint.trim());
-          const reqWatermark = signParam ? (initialParams.get('watermark') ?? '') : watermark;
-          const reqDownload = signParam ? (initialParams.get('download') ?? '1') : (allowDownload ? '1' : '0');
+          const reqWatermark = signParam
+            ? (initialParams.get('watermark') ?? '')
+            : reqOptsRef.current.watermark;
+          const reqDownload = signParam
+            ? (initialParams.get('download') ?? '1')
+            : reqOptsRef.current.allowDownload
+              ? '1'
+              : '0';
           if (reqWatermark) qs.set('watermark', reqWatermark);
           qs.set('download', reqDownload);
-          qs.set('print', allowPrint ? '1' : '0');
+          qs.set('print', reqOptsRef.current.allowPrint ? '1' : '0');
           if (signParam) qs.set('sign', signParam);
           if (expParam) qs.set('exp', expParam);
         }
@@ -448,6 +467,7 @@ export function StandalonePreviewPage() {
           throw new Error(data?.message || text || `预览解析失败（HTTP ${res.status}）`);
         }
         const parsed = data as PreviewResolveResult;
+        setWarningsDismissed(false);
         setResolved(parsed);
         // Always honor server-authoritative watermark & permission flags
         if (typeof parsed.watermark === 'string') setWatermark(parsed.watermark);
@@ -486,11 +506,16 @@ export function StandalonePreviewPage() {
   const officeModel = useMemo(() => {
     if (!resolved || resolved.previewType === 'image') return null;
     const ydoc = new Y.Doc({ gc: false });
+    let decodeError: string | null = null;
     if (resolved.yjsUpdateV2Base64) {
-      Y.applyUpdateV2(ydoc, base64ToUint8Array(resolved.yjsUpdateV2Base64));
+      try {
+        Y.applyUpdateV2(ydoc, base64ToUint8Array(resolved.yjsUpdateV2Base64));
+      } catch (err) {
+        decodeError = `预览文档数据解码失败：${(err as Error).message || '无效的二进制载荷'}`;
+      }
     }
     const stubProvider = createReadOnlyStubProvider(ydoc);
-    return { ydoc, stubProvider };
+    return { ydoc, stubProvider, decodeError };
   }, [resolved]);
 
   useEffect(() => {
@@ -578,7 +603,7 @@ export function StandalonePreviewPage() {
                   目标文件 URL（必填）
                 </label>
                 <div className="preview-format-chips" aria-label="支持格式">
-                  {['.docx', '.xlsx', '.csv', '.pptx', '.pdf', '.md', '.png / .jpg / .svg'].map((ext) => (
+                  {['.docx', '.xlsx', '.xlsm', '.csv', '.pptx', '.pdf', '.md', '.png / .jpg / .bmp / .svg'].map((ext) => (
                     <span key={ext} className="preview-format-chip">
                       {ext}
                     </span>
@@ -768,8 +793,31 @@ export function StandalonePreviewPage() {
 
         {!loading && !error && resolved && (
           <>
+            {!warningsDismissed && resolved.warnings && resolved.warnings.length > 0 && (
+              <div className="import-warning-banner" role="status">
+                <AlertTriangle size={15} />
+                <div className="import-warning-text">
+                  <strong>兼容性提示：</strong>
+                  <span>{resolved.warnings.map((w) => w.message).join('；')}</span>
+                </div>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="关闭兼容性提示"
+                  onClick={() => setWarningsDismissed(true)}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            )}
             {resolved.previewType === 'image' ? (
               <ImagePreviewPane src={resolved.fileStreamUrl} fileName={resolved.fileName} />
+            ) : officeModel?.decodeError ? (
+              <div className="preview-center-state preview-error-state">
+                <AlertCircle size={34} style={{ color: '#DC2626' }} />
+                <strong>预览内容解析异常</strong>
+                <p>{officeModel.decodeError}</p>
+              </div>
             ) : (
               officeModel && (
                 <Suspense

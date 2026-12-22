@@ -7,17 +7,21 @@ import {
   saveDemoDocYjsState,
 } from '../demo/localDemoBackend';
 import {
+  type ImportWarning,
   STATELESS_EVENTS,
   type StatelessControlMessage,
   WS_CLOSE_CODES,
+  YDOC_ROOTS,
 } from '@online-office/shared-schema';
 import { IndexeddbPersistence } from 'y-indexeddb';
 import * as Y from 'yjs';
 import {
+  AlertTriangle,
   Building2,
   CheckCircle2,
   CloudOff,
   Copy,
+  Download,
   History,
   Keyboard,
   Link2,
@@ -27,10 +31,12 @@ import {
   PanelLeft,
   Save,
   Shield,
+  Sparkles,
   Star,
   Trash2,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
 import {
   type OpenDocResponse,
@@ -63,6 +69,9 @@ const ShortcutsModal = lazy(() =>
 );
 const SnapshotPreviewModal = lazy(() =>
   import('./SnapshotPreviewModal').then((m) => ({ default: m.SnapshotPreviewModal })),
+);
+const SmartTransformDrawer = lazy(() =>
+  import('./SmartTransformDrawer').then((m) => ({ default: m.SmartTransformDrawer })),
 );
 
 const DocTipTapPane = lazy(() =>
@@ -99,6 +108,14 @@ interface CollaborativeWorkspaceProps {
   onRequestMoveDoc?: (doc: { id: string; title: string; parentFolderId: string | null }) => void;
 }
 
+function readLocalYjsClock(ydoc: Y.Doc): number {
+  try {
+    return Y.decodeStateVector(Y.encodeStateVector(ydoc)).get(ydoc.clientID) ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
 function CollaborativeWorkspaceImpl({
   session,
   workspaceUsers = [],
@@ -119,7 +136,8 @@ function CollaborativeWorkspaceImpl({
 
   const [status, setStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
   const [synced, setSynced] = useState(false);
-  const [saveState, setSaveState] = useState<'loading' | 'saving' | 'saved' | 'offline_saved'>('loading');
+  const [saveState, setSaveState] = useState<'loading' | 'saving' | 'saved' | 'offline_saved' | 'error'>('loading');
+  const [saveErrorDetail, setSaveErrorDetail] = useState<string | null>(null);
   const [lastSavedAt, setLastSavedAt] = useState<number>(() =>
     docMeta.updatedAt ? new Date(docMeta.updatedAt).getTime() : Date.now(),
   );
@@ -127,7 +145,7 @@ function CollaborativeWorkspaceImpl({
   const [peers, setPeers] = useState<OnlinePeer[]>([]);
   const [titleDraft, setTitleDraft] = useState(docMeta.title);
   const [isStarred, setIsStarred] = useState(docMeta.isStarred);
-  const [activeDrawer, setActiveDrawer] = useState<'history' | 'comments' | null>(null);
+  const [activeDrawer, setActiveDrawer] = useState<'history' | 'comments' | 'smart' | null>(null);
   const [snapshots, setSnapshots] = useState<SnapshotListItem[]>([]);
   const [milestoneLabel, setMilestoneLabel] = useState('');
   const [savingMilestone, setSavingMilestone] = useState(false);
@@ -142,6 +160,9 @@ function CollaborativeWorkspaceImpl({
   const [notice, setNotice] = useState<string | null>(null);
   const [openCommentCount, setOpenCommentCount] = useState(0);
   const [pendingAnchorText, setPendingAnchorText] = useState<string | null>(null);
+  const [importWarnings, setImportWarnings] = useState<ImportWarning[]>([]);
+  const [warningsDismissed, setWarningsDismissed] = useState(false);
+  const [sourceFileName, setSourceFileName] = useState<string | null>(null);
 
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -151,7 +172,8 @@ function CollaborativeWorkspaceImpl({
   const persistenceRef = useRef<IndexeddbPersistence | null>(null);
   const statusRef = useRef<'connecting' | 'connected' | 'disconnected'>('connecting');
   const simulatedOfflineRef = useRef(false);
-  const saveFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastLocalEditClockRef = useRef(0);
+  const lastPersistedClockRef = useRef(0);
   statusRef.current = status;
   simulatedOfflineRef.current = simulatedOffline;
 
@@ -200,15 +222,33 @@ function CollaborativeWorkspaceImpl({
       return { ydoc: doc, provider: lp, idbKey: key };
     }
     const wsUrl = `${collabWsUrl}?epoch=${docMeta.docEpoch}`;
+    let usedInitialToken = false;
     const hp = new HocuspocusProvider({
       url: wsUrl,
       name: docMeta.id,
       document: doc,
-      token: collabToken,
-      broadcast: true,
+      token: async () => {
+        if (!usedInitialToken) {
+          usedInitialToken = true;
+          return collabToken;
+        }
+        try {
+          const fresh = await api.refreshCollabToken(user.id, docMeta.id);
+          if (fresh.docEpoch !== docMeta.docEpoch || fresh.role !== role) {
+            onEpochReloadRef.current('文档版本或权限已变更，正在重新连接最新会话...');
+          }
+          return fresh.collabToken;
+        } catch {
+          return collabToken;
+        }
+      },
+      // Disable cross-tab BroadcastChannel syncing so revoked/epoch-mismatched tabs
+      // never leak stale updates across tabs, and offline simulation truly isolates this tab.
+      broadcast: false,
+      preserveConnection: false,
     });
     return { ydoc: doc, provider: hp, idbKey: key };
-  }, [user.id, docMeta.id, docMeta.docEpoch, collabToken, collabWsUrl]);
+  }, [user.id, docMeta.id, docMeta.docEpoch, role, collabToken, collabWsUrl]);
 
   useEffect(() => {
     setTitleDraft(docMeta.title);
@@ -261,10 +301,32 @@ function CollaborativeWorkspaceImpl({
     };
   }, [ydoc]);
 
-  // Warn user if closing tab during active cloud save window
+  // Observe importWarnings & sourceFileName from Y.Doc meta so users see honest OOXML compatibility notices
+  useEffect(() => {
+    const metaMap = ydoc.getMap<unknown>(YDOC_ROOTS.META);
+    const readMeta = () => {
+      const rawWarnings = metaMap.get('importWarnings');
+      if (Array.isArray(rawWarnings)) {
+        const valid = rawWarnings.filter(
+          (w): w is ImportWarning =>
+            Boolean(w && typeof w === 'object' && typeof (w as ImportWarning).message === 'string'),
+        );
+        setImportWarnings(valid);
+      } else {
+        setImportWarnings([]);
+      }
+      const rawName = metaMap.get('sourceFileName');
+      setSourceFileName(typeof rawName === 'string' && rawName.trim() ? rawName.trim() : null);
+    };
+    readMeta();
+    metaMap.observe(readMeta);
+    return () => metaMap.unobserve(readMeta);
+  }, [ydoc]);
+
+  // Warn user if closing tab during active cloud save or save error window
   useEffect(() => {
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (saveState === 'saving') {
+      if (saveState === 'saving' || saveState === 'error') {
         window.dispatchEvent(new CustomEvent('office:flush-pending'));
         e.preventDefault();
         e.returnValue = '';
@@ -276,23 +338,35 @@ function CollaborativeWorkspaceImpl({
 
   useEffect(() => {
     epochReloadingRef.current = false;
+    lastLocalEditClockRef.current = 0;
+    lastPersistedClockRef.current = 0;
 
     provider.awareness?.setLocalStateField('user', {
       name: user.name,
       color: user.avatarColor,
     });
 
+    const clearLocalCache = async () => {
+      try {
+        await persistenceRef.current?.clearData();
+      } catch {
+        // ignore clearData errors
+      }
+      try {
+        indexedDB.deleteDatabase(idbKey);
+      } catch {
+        // ignore deleteDatabase errors
+      }
+    };
+
     const handleOnline = () => {
       if (!simulatedOfflineRef.current) {
         setSaveState('saving');
+        setSaveErrorDetail(null);
         provider.connect();
       }
     };
     const handleOffline = () => {
-      if (saveFallbackTimerRef.current) {
-        clearTimeout(saveFallbackTimerRef.current);
-        saveFallbackTimerRef.current = null;
-      }
       statusRef.current = 'disconnected';
       setStatus('disconnected');
       setSaveState('offline_saved');
@@ -306,19 +380,27 @@ function CollaborativeWorkspaceImpl({
         setStatus(s);
         statusRef.current = s;
         if (s === 'disconnected') {
-          setSaveState('offline_saved');
+          setSaveState((prev) => (prev === 'error' ? 'error' : 'offline_saved'));
         }
       }
     };
     const handleSynced = ({ state }: { state: boolean }) => {
       setSynced(state);
       if (state && !simulatedOfflineRef.current) {
-        setSaveState((prev) => (prev === 'loading' || prev === 'offline_saved' || prev === 'saving' ? 'saved' : prev));
-        setLastSavedAt(Date.now());
+        // Honest durability: only flip to 'saved' if no un-acknowledged local edits are in flight.
+        const hasPendingLocal = lastLocalEditClockRef.current > lastPersistedClockRef.current;
+        if (!hasPendingLocal) {
+          setSaveState((prev) =>
+            prev === 'loading' || prev === 'offline_saved' ? 'saved' : prev,
+          );
+          setSaveErrorDetail(null);
+        } else {
+          setSaveState('saving');
+        }
       }
     };
 
-    // Detect any local user edit immediately -> show "正在保存至云端..." until server WAL_SAVED ack arrives
+    // Track per-client Yjs clock strictly; NEVER fake 'saved' with a blind timer!
     const handleYDocUpdate = (_update: Uint8Array, origin: unknown) => {
       if (
         origin === provider ||
@@ -328,26 +410,17 @@ function CollaborativeWorkspaceImpl({
       ) {
         return;
       }
+      const clock = readLocalYjsClock(ydoc);
+      if (clock > lastLocalEditClockRef.current) {
+        lastLocalEditClockRef.current = clock;
+      }
       if (simulatedOfflineRef.current || statusRef.current === 'disconnected' || !navigator.onLine) {
-        if (saveFallbackTimerRef.current) {
-          clearTimeout(saveFallbackTimerRef.current);
-          saveFallbackTimerRef.current = null;
-        }
         setSaveState('offline_saved');
         setLastSavedAt(Date.now());
         return;
       }
+      setSaveErrorDetail(null);
       setSaveState('saving');
-      if (saveFallbackTimerRef.current) clearTimeout(saveFallbackTimerRef.current);
-      // Fallback confirmation if update was already merged/no-op on server
-      saveFallbackTimerRef.current = setTimeout(() => {
-        if (simulatedOfflineRef.current || statusRef.current === 'disconnected') {
-          setSaveState('offline_saved');
-          return;
-        }
-        setSaveState((curr) => (curr === 'saving' ? 'saved' : curr));
-        setLastSavedAt(Date.now());
-      }, 2500);
     };
     ydoc.on('update', handleYDocUpdate);
 
@@ -373,20 +446,34 @@ function CollaborativeWorkspaceImpl({
       if (epochReloadingRef.current) return;
       epochReloadingRef.current = true;
       provider.disconnect();
-      indexedDB.deleteDatabase(idbKey);
-      onEpochReloadRef.current(msg);
+      void clearLocalCache().finally(() => {
+        onEpochReloadRef.current(msg);
+      });
     };
 
     const handleStateless = ({ payload }: { payload: string }) => {
       try {
         const ctrl = JSON.parse(payload) as StatelessControlMessage;
         if (ctrl.type === STATELESS_EVENTS.WAL_SAVED) {
-          if (saveFallbackTimerRef.current) {
-            clearTimeout(saveFallbackTimerRef.current);
-            saveFallbackTimerRef.current = null;
+          const clientKey = String(ydoc.clientID);
+          const ackedClock = ctrl.persistedClocks?.[clientKey];
+          if (typeof ackedClock === 'number' && ackedClock > lastPersistedClockRef.current) {
+            lastPersistedClockRef.current = ackedClock;
           }
-          setSaveState('saved');
-          setLastSavedAt(ctrl.timestamp || Date.now());
+          // Only mark saved once the server has durably committed up to our latest local edit clock
+          if (
+            lastLocalEditClockRef.current === 0 ||
+            lastPersistedClockRef.current >= lastLocalEditClockRef.current
+          ) {
+            setSaveErrorDetail(null);
+            setSaveState('saved');
+            setLastSavedAt(ctrl.timestamp || Date.now());
+          }
+        } else if (ctrl.type === STATELESS_EVENTS.WAL_SAVE_FAILED) {
+          const errText = ctrl.error || '服务端持久化暂遇异常，正在自动重试';
+          setSaveErrorDetail(errText);
+          setSaveState('error');
+          showToastRef.current(`云端落盘失败，请勿关闭页面：${errText}`, 6500);
         } else if (ctrl.type === STATELESS_EVENTS.EPOCH_RESET) {
           triggerEpochReset(
             `文档已由 ${ctrl.restoredBy ?? '协作者'} 回滚至第 ${ctrl.versionNo ?? '新'} 版（第 ${ctrl.newEpoch ?? '新'} 纪元），已清理旧缓存并同步最新状态。`,
@@ -399,15 +486,19 @@ function CollaborativeWorkspaceImpl({
 
     const handleClose = ({ event }: { event: { code: number; reason: string } }) => {
       if (event.code === 4410) {
+        void clearLocalCache();
         onDocDeletedRef.current(docMeta.id);
       } else if (event.code === WS_CLOSE_CODES.EPOCH_MISMATCH) {
         triggerEpochReset(
           '检测到文档已发生历史版本回滚，已拦截本地旧纪元离线缓存以避免脏数据复活，正在拉取最新状态。',
         );
       } else if (event.code === WS_CLOSE_CODES.ROLE_REVOKED) {
-        onEpochReloadRef.current('你的文档权限已更新，正在重新校验权限并连接...');
+        triggerEpochReset('你的文档权限已更新，正在清理本地缓存并重新校验权限...');
       } else if (event.code === WS_CLOSE_CODES.FORBIDDEN_WRITE) {
-        showToastRef.current(`写入已被服务端拦截：${translateServerReason(event.reason)}`, 6000);
+        // Clear unauthorized local edits from IndexedDB so reconnect never loops with 4403
+        triggerEpochReset(
+          `写入已被服务端拦截（${translateServerReason(event.reason)}），已重置未授权的本地改动并重新同步。`,
+        );
       }
     };
 
@@ -417,7 +508,7 @@ function CollaborativeWorkspaceImpl({
           '检测到文档已发生历史版本回滚，已拦截本地旧纪元离线缓存以避免脏数据复活，正在拉取最新状态。',
         );
       } else {
-        onEpochReloadRef.current(`权限校验已更新（${translateServerReason(reason)}），正在重新连接...`);
+        triggerEpochReset(`权限校验已更新（${translateServerReason(reason)}），正在重新连接...`);
       }
     };
 
@@ -434,7 +525,6 @@ function CollaborativeWorkspaceImpl({
 
     return () => {
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
-      if (saveFallbackTimerRef.current) clearTimeout(saveFallbackTimerRef.current);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       ydoc.off('update', handleYDocUpdate);
@@ -491,15 +581,22 @@ function CollaborativeWorkspaceImpl({
         docMeta.id,
         `快捷保存（${new Date().toLocaleTimeString('zh-CN')}）`,
       );
+      lastPersistedClockRef.current = Math.max(
+        lastPersistedClockRef.current,
+        lastLocalEditClockRef.current,
+      );
+      setSaveErrorDetail(null);
       setSaveState('saved');
       setLastSavedAt(Date.now());
       showToast(`已保存（第 ${res.versionNo} 版 · ${formatByteSize(res.yjsByteSize)}）`);
       void refreshSnapshots();
       onDocMetaChanged();
-    } catch {
-      setSaveState('saved');
-      setLastSavedAt(Date.now());
-      showToast('实时协同已保存至增量日志。');
+    } catch (err) {
+      lastQuickSaveAtRef.current = 0;
+      const msg = (err as Error).message || '快照保存失败';
+      setSaveErrorDetail(msg);
+      setSaveState('error');
+      showToast(`保存快照失败：${msg}`, 6000);
     }
   }, [canEditBody, simulatedOffline, status, user.id, docMeta.id, refreshSnapshots, onDocMetaChanged, showToast]);
 
@@ -562,15 +659,12 @@ function CollaborativeWorkspaceImpl({
       simulatedOfflineRef.current = false;
       setSimulatedOffline(false);
       setSaveState('saving');
+      setSaveErrorDetail(null);
       provider.connect();
       showToast('网络已恢复，正在增量合并本地离线修改...');
     } else {
       simulatedOfflineRef.current = true;
       statusRef.current = 'disconnected';
-      if (saveFallbackTimerRef.current) {
-        clearTimeout(saveFallbackTimerRef.current);
-        saveFallbackTimerRef.current = null;
-      }
       setSimulatedOffline(true);
       setStatus('disconnected');
       setSaveState('offline_saved');
@@ -583,22 +677,48 @@ function CollaborativeWorkspaceImpl({
   const handleRenameBlur = async () => {
     const trimmed = titleDraft.trim();
     if (!canEditBody || !trimmed || trimmed === docMeta.title) return;
-    await api.updateDoc(user.id, docMeta.id, { title: trimmed });
-    onDocMetaChanged();
+    try {
+      await api.updateDoc(user.id, docMeta.id, { title: trimmed });
+      onDocMetaChanged();
+    } catch (err) {
+      setTitleDraft(docMeta.title);
+      showToast(`重命名失败：${(err as Error).message}`);
+    }
   };
 
   const handleToggleStar = async () => {
     if (!canEditBody) return;
-    const next = !isStarred;
+    const prev = isStarred;
+    const next = !prev;
     setIsStarred(next);
-    await api.updateDoc(user.id, docMeta.id, { isStarred: next });
-    onDocMetaChanged();
+    try {
+      await api.updateDoc(user.id, docMeta.id, { isStarred: next });
+      onDocMetaChanged();
+    } catch (err) {
+      setIsStarred(prev);
+      showToast(`更新收藏状态失败：${(err as Error).message}`);
+    }
   };
 
   const handleDuplicate = async () => {
-    const copy = await api.duplicateDoc(user.id, docMeta.id);
-    showToast(`已创建副本「${copy.title}」`);
-    onDocDuplicated(copy.id);
+    try {
+      const copy = await api.duplicateDoc(user.id, docMeta.id);
+      showToast(`已创建副本「${copy.title}」`);
+      onDocDuplicated(copy.id);
+    } catch (err) {
+      showToast(`复制文档失败：${(err as Error).message}`);
+    }
+  };
+
+  const handleDownloadSource = async () => {
+    try {
+      const extMap = { doc: '.docx', sheet: '.xlsx', slide: '.pptx', pdf: '.pdf' } as const;
+      const fallback = sourceFileName || `${titleDraft || docMeta.title}${extMap[docMeta.docType]}`;
+      await api.downloadSourceFile(user.id, docMeta.id, fallback);
+      showToast(`已开始下载导入原件「${fallback}」`);
+    } catch (err) {
+      showToast(`下载原件失败：${(err as Error).message}`);
+    }
   };
 
   const handleConfirmDelete = async () => {
@@ -619,24 +739,37 @@ function CollaborativeWorkspaceImpl({
     window.dispatchEvent(new CustomEvent('office:flush-pending'));
     setSavingMilestone(true);
     try {
-      await new Promise((r) => setTimeout(r, 50));
+      await new Promise((r) => setTimeout(r, 60));
       const res = await api.createNamedSnapshot(
         user.id,
         docMeta.id,
         milestoneLabel || `里程碑版本 ${new Date().toLocaleTimeString('zh-CN')}`,
       );
+      lastPersistedClockRef.current = Math.max(
+        lastPersistedClockRef.current,
+        lastLocalEditClockRef.current,
+      );
+      setSaveErrorDetail(null);
+      setSaveState('saved');
+      setLastSavedAt(Date.now());
       setMilestoneLabel('');
       showToast(`已保存命名版本（第 ${res.versionNo} 版，压缩后 ${formatByteSize(res.yjsByteSize)}）`);
       await refreshSnapshots();
       onDocMetaChanged();
+    } catch (err) {
+      showToast(`保存里程碑失败：${(err as Error).message}`);
     } finally {
       setSavingMilestone(false);
     }
   };
 
   const handlePreviewSnapshot = async (snapshotId: string) => {
-    const payload = await api.getSnapshotPayload(user.id, docMeta.id, snapshotId);
-    setPreviewData(payload);
+    try {
+      const payload = await api.getSnapshotPayload(user.id, docMeta.id, snapshotId);
+      setPreviewData(payload);
+    } catch (err) {
+      showToast(`加载历史快照预览失败：${(err as Error).message}`);
+    }
   };
 
   const executeRestoreSnapshot = async (snapshotId: string) => {
@@ -756,18 +889,27 @@ function CollaborativeWorkspaceImpl({
           <button
             type="button"
             className={`save-status-pill save-${saveState}`}
-            disabled={!canEditBody}
+            disabled={!canEditBody && saveState !== 'error'}
             onClick={() => {
-              if (canEditBody) void handleQuickSave();
+              if (saveState === 'error') {
+                setSaveState('saving');
+                setSaveErrorDetail(null);
+                if (!simulatedOfflineRef.current) provider.connect();
+                if (canEditBody) void handleQuickSave();
+              } else if (canEditBody) {
+                void handleQuickSave();
+              }
             }}
             title={
               saveState === 'saved'
                 ? `已持久保存至云端（${new Date(lastSavedAt).toLocaleTimeString('zh-CN')} · 第 ${docMeta.docEpoch} 纪元 · ${ROLE_LABELS[role]}），点击或按 Ctrl+S 创建命名快照`
                 : saveState === 'saving'
-                  ? '正在同步并落盘至云端数据库…'
-                  : saveState === 'offline_saved'
-                    ? '当前离线，修改已保存在浏览器本地缓存中，恢复联网后将自动合并同步'
-                    : '正在连接协同服务并加载最新内容…'
+                  ? '正在等待云端数据库落盘确认（WAL 确认后将自动变为已保存）…'
+                  : saveState === 'error'
+                    ? `云端保存异常：${saveErrorDetail || '正在自动重试'}（点击立即重试保存）`
+                    : saveState === 'offline_saved'
+                      ? '当前离线，修改已保存在浏览器本地缓存中，恢复联网后将自动合并同步'
+                      : '正在连接协同服务并加载最新内容…'
             }
           >
             {saveState === 'saved' && (
@@ -780,6 +922,12 @@ function CollaborativeWorkspaceImpl({
               <>
                 <Loader2 size={13} className="spin-icon" />
                 <span>保存中…</span>
+              </>
+            )}
+            {saveState === 'error' && (
+              <>
+                <AlertTriangle size={13} />
+                <span>保存失败 · 点击重试</span>
               </>
             )}
             {saveState === 'offline_saved' && (
@@ -836,6 +984,15 @@ function CollaborativeWorkspaceImpl({
               <Link2 size={14} /> 分享
             </button>
           )}
+
+          <button
+            type="button"
+            className={`btn btn-sm ${activeDrawer === 'smart' ? 'btn-active' : 'btn-ghost'}`}
+            onClick={() => setActiveDrawer(activeDrawer === 'smart' ? null : 'smart')}
+            title="智能助手（离线确定性变换与可选私有化 AI 建议）"
+          >
+            <Sparkles size={14} /> 智能
+          </button>
 
           <button
             type="button"
@@ -917,6 +1074,32 @@ function CollaborativeWorkspaceImpl({
                   <Copy size={14} />
                   <span>复制文档副本</span>
                 </button>
+                {docMeta.baseAssetId && (
+                  <button
+                    type="button"
+                    className="topbar-more-item"
+                    role="menuitem"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void handleDownloadSource();
+                    }}
+                  >
+                    <Download size={14} />
+                    <span>下载导入原件</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="topbar-more-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    setActiveDrawer((prev) => (prev === 'smart' ? null : 'smart'));
+                  }}
+                >
+                  <Sparkles size={14} />
+                  <span>智能助手与排版变换</span>
+                </button>
                 <button
                   type="button"
                   className="topbar-more-item"
@@ -966,6 +1149,33 @@ function CollaborativeWorkspaceImpl({
         </div>
       </header>
 
+      {!warningsDismissed && importWarnings.length > 0 && (
+        <div className="import-warning-banner" role="status">
+          <AlertTriangle size={15} />
+          <div className="import-warning-text">
+            <strong>导入兼容性提示：</strong>
+            <span>{importWarnings.map((w) => w.message).join('；')}</span>
+          </div>
+          {docMeta.baseAssetId && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => void handleDownloadSource()}
+            >
+              <Download size={13} /> 下载导入原件
+            </button>
+          )}
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="关闭导入兼容性提示"
+            onClick={() => setWarningsDismissed(true)}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {notice && (
         <div className="toast-banner">
           <span>{notice}</span>
@@ -1004,6 +1214,7 @@ function CollaborativeWorkspaceImpl({
               userName={user.name}
               userColor={user.avatarColor}
               onDocReplaced={(msg) => onEpochReloadRequired(msg)}
+              onOpenSmartTransform={() => setActiveDrawer((prev) => (prev === 'smart' ? null : 'smart'))}
               onNotify={onNotify}
             />
           )}
@@ -1012,13 +1223,18 @@ function CollaborativeWorkspaceImpl({
             <UniverSheetPane
               ydoc={ydoc}
               provider={provider}
+              docId={docMeta.id}
               docTitle={docMeta.title}
               role={role}
               canEdit={canEditBody}
+              userId={user.id}
               userName={user.name}
               userColor={user.avatarColor}
               dataReady={synced}
               onOpenTemplates={onOpenExcelTemplates}
+              onSheetReplaced={(msg) => onEpochReloadRequired(msg)}
+              onOpenSmartTransform={() => setActiveDrawer((prev) => (prev === 'smart' ? null : 'smart'))}
+              onNotify={onNotify}
             />
           )}
 
@@ -1034,6 +1250,7 @@ function CollaborativeWorkspaceImpl({
               userName={user.name}
               userColor={user.avatarColor}
               onPptReplaced={(msg) => onEpochReloadRequired(msg)}
+              onOpenSmartTransform={() => setActiveDrawer((prev) => (prev === 'smart' ? null : 'smart'))}
               onNotify={onNotify}
             />
           )}
@@ -1051,11 +1268,30 @@ function CollaborativeWorkspaceImpl({
               userName={user.name}
               userColor={user.avatarColor}
               onPdfReplaced={handlePdfReplaced}
+              onNotify={onNotify}
             />
           )}
         </Suspense>
 
-        {activeDrawer && (
+        {activeDrawer === 'smart' && (
+          <Suspense fallback={<aside className="right-drawer"><div className="drawer-empty muted-text">正在加载智能助手...</div></aside>}>
+            <SmartTransformDrawer
+              ydoc={ydoc}
+              docId={docMeta.id}
+              docType={docMeta.docType}
+              docEpoch={docMeta.docEpoch}
+              role={role}
+              userId={user.id}
+              onClose={() => setActiveDrawer(null)}
+              onNotify={(msg, tone) => {
+                if (onNotify) onNotify(msg, tone);
+                else showToast(msg);
+              }}
+            />
+          </Suspense>
+        )}
+
+        {(activeDrawer === 'history' || activeDrawer === 'comments') && (
           <aside className="right-drawer">
             <div className="drawer-tabs">
               <button

@@ -125,6 +125,8 @@ export function App() {
     const saved = Number(localStorage.getItem('office_sidebar_width'));
     return Number.isFinite(saved) && saved >= 240 && saved <= 440 ? saved : 276;
   });
+  const sidebarWidthRef = useRef(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const [sortBy, setSortBy] = useState<SortKey>('updated');
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
@@ -173,16 +175,17 @@ export function App() {
     localStorage.setItem('office_sidebar_collapsed', sidebarCollapsed ? '1' : '0');
   }, [sidebarCollapsed]);
 
-  // Smooth sidebar drag-resize listener
+  // Smooth sidebar drag-resize listener (uses ref so handlers stay attached across frames)
   useEffect(() => {
     if (!resizingSidebar) return;
     const onMove = (e: MouseEvent) => {
       const clamped = Math.max(240, Math.min(440, e.clientX));
+      sidebarWidthRef.current = clamped;
       setSidebarWidth(clamped);
     };
     const onUp = () => {
       setResizingSidebar(false);
-      localStorage.setItem('office_sidebar_width', String(sidebarWidth));
+      localStorage.setItem('office_sidebar_width', String(sidebarWidthRef.current));
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
@@ -190,7 +193,7 @@ export function App() {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, [resizingSidebar, sidebarWidth]);
+  }, [resizingSidebar]);
 
   const sortedDocs = useMemo(() => {
     if (scope === 'trash' || sortBy === 'updated') return docs;
@@ -332,6 +335,10 @@ export function App() {
   const openSeqRef = useRef(0);
   const openDocument = useCallback(
     async (uid: string, docId: string, opts?: { skipHistory?: boolean }) => {
+      // Flush any debounced local edits in the currently mounted editor before switching docs
+      if (selectedDocRef.current && selectedDocRef.current !== docId) {
+        window.dispatchEvent(new CustomEvent('office:flush-pending'));
+      }
       const seq = ++openSeqRef.current;
       setLoading(true);
       try {
@@ -478,6 +485,12 @@ export function App() {
 
   useEffect(() => {
     localStorage.setItem('office_demo_user', currentUserId);
+    // If user identity switched while viewing Trash, never leave previous user's session mounted
+    if (scope === 'trash' && activeSessionRef.current && activeSessionRef.current.user.id !== currentUserId) {
+      const openId = activeSessionRef.current.document.id;
+      setActiveSession(null);
+      void openDocument(currentUserId, openId, { skipHistory: true });
+    }
     let cancelled = false;
     const timer = setTimeout(() => {
       loadDocs(currentUserId, { scope, filter: filterTab, q: searchQuery, org: selectedOrg })
@@ -491,8 +504,8 @@ export function App() {
             if (curSession?.user.id !== currentUserId || curSession?.document.id !== desiredDocId) {
               void openDocument(currentUserId, desiredDocId, { skipHistory: true });
             }
-          } else if (desiredDocId && !curSession) {
-            // Preserve explicit URL deep-link (?doc=...) even if outside current filter
+          } else if (desiredDocId && (!curSession || curSession.user.id !== currentUserId)) {
+            // Preserve explicit URL deep-link (?doc=...) and re-auth when switching user
             void openDocument(currentUserId, desiredDocId, { skipHistory: true });
           } else if (list.length > 0 && !curSession) {
             void openDocument(currentUserId, list[0].id, { skipHistory: true });
@@ -759,29 +772,45 @@ export function App() {
     const trimmed = renameDraft.trim();
     setRenamingId(null);
     if (!trimmed) return;
-    await api.updateDoc(currentUserId, docId, { title: trimmed });
-    await loadDocs(currentUserId);
-    if (selectedDocId === docId) {
-      await openDocument(currentUserId, docId);
+    try {
+      await api.updateDoc(currentUserId, docId, { title: trimmed });
+      await loadDocs(currentUserId);
+      if (selectedDocId === docId) {
+        await openDocument(currentUserId, docId);
+      }
+    } catch (err) {
+      setGlobalBanner(`重命名文档失败：${(err as Error).message}`);
     }
   };
 
   const handleSidebarStar = async (doc: DocListItem) => {
-    await api.updateDoc(currentUserId, doc.id, { isStarred: !doc.isStarred });
-    await loadDocs(currentUserId);
+    try {
+      await api.updateDoc(currentUserId, doc.id, { isStarred: !doc.isStarred });
+      await loadDocs(currentUserId);
+    } catch (err) {
+      setGlobalBanner(`更新星标状态失败：${(err as Error).message}`);
+    }
   };
 
   const handleSidebarDuplicate = async (doc: DocListItem) => {
-    const copy = await api.duplicateDoc(currentUserId, doc.id);
-    await refreshSidebarAll(currentUserId);
-    await openDocument(currentUserId, copy.id);
-    setGlobalBanner(`已复制生成「${copy.title}」`);
+    try {
+      const copy = await api.duplicateDoc(currentUserId, doc.id);
+      await refreshSidebarAll(currentUserId);
+      await openDocument(currentUserId, copy.id);
+      setGlobalBanner(`已复制生成「${copy.title}」`);
+    } catch (err) {
+      setGlobalBanner(`复制文档失败：${(err as Error).message}`);
+    }
   };
 
   const handleRecoverDoc = async (doc: DocListItem) => {
-    await api.recoverDoc(currentUserId, doc.id);
-    await refreshSidebarAll(currentUserId, { scope: 'trash' });
-    setGlobalBanner(`已从回收站恢复「${doc.title}」`);
+    try {
+      await api.recoverDoc(currentUserId, doc.id);
+      await refreshSidebarAll(currentUserId, { scope: 'trash' });
+      setGlobalBanner(`已从回收站恢复「${doc.title}」`);
+    } catch (err) {
+      setGlobalBanner(`恢复文档失败：${(err as Error).message}`);
+    }
   };
 
   const handleConfirmAction = async () => {
@@ -914,16 +943,23 @@ export function App() {
                 className="demo-reset-btn"
                 title="清空本地浏览器缓存并还原预置示例文档"
                 onClick={async () => {
-                  await resetDemoWorkspace();
-                  setDemoResetKey((k) => k + 1);
-                  setSelectedOrg('all');
-                  setScope('active');
-                  setActiveSession(null);
-                  setSelectedDocId(null);
-                  writeDocIdToUrl(null, true);
-                  const fresh = await refreshSidebarAll(currentUserId, { scope: 'active', org: 'all' });
-                  if (fresh[0]) await openDocument(currentUserId, fresh[0].id);
-                  pushToast('演示工作区已重置为初始示例数据', 'success');
+                  try {
+                    // Unmount active workspace FIRST so LocalBroadcastProvider.destroy()
+                    // cannot overwrite freshly reset IndexedDB state on teardown!
+                    setActiveSession(null);
+                    setSelectedDocId(null);
+                    writeDocIdToUrl(null, true);
+                    await new Promise((r) => setTimeout(r, 30));
+                    await resetDemoWorkspace();
+                    setDemoResetKey((k) => k + 1);
+                    setSelectedOrg('all');
+                    setScope('active');
+                    const fresh = await refreshSidebarAll(currentUserId, { scope: 'active', org: 'all' });
+                    if (fresh[0]) await openDocument(currentUserId, fresh[0].id);
+                    pushToast('演示工作区已重置为初始示例数据', 'success');
+                  } catch (err) {
+                    pushToast(`重置演示数据失败：${(err as Error).message}`, 'error');
+                  }
                 }}
               >
                 重置数据
@@ -1549,7 +1585,7 @@ export function App() {
           </div>
         ) : activeSession ? (
           <CollaborativeWorkspace
-            key={`${activeSession.document.id}:${activeSession.document.docEpoch}:${activeSession.document.baseAssetId ?? ''}:${activeSession.user.id}:${demoResetKey}`}
+            key={`${activeSession.document.id}:${activeSession.document.docEpoch}:${activeSession.document.baseAssetId ?? ''}:${activeSession.user.id}:${activeSession.role}:${demoResetKey}`}
             session={activeSession}
             workspaceUsers={users}
             sidebarCollapsed={sidebarCollapsed}
@@ -1616,6 +1652,7 @@ export function App() {
       {commandPaletteOpen && (
         <CommandPaletteModal
           docs={docs}
+          currentUserId={currentUserId}
           orgNodes={orgNodes}
           theme={theme}
           sidebarCollapsed={sidebarCollapsed}

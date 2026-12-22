@@ -12,7 +12,12 @@ import {
 } from '@online-office/shared-schema';
 import type {
   AclEntry,
+  AiProposeRequest,
+  AiProposeResponse,
+  AiStatusResponse,
+  CollabTokenResponse,
   DocListItem,
+  ImportWarning,
   OpenDocResponse,
   SnapshotListItem,
   SnapshotPayloadResponse,
@@ -110,10 +115,12 @@ interface DemoPersistedState {
 // Lightweight IndexedDB binary store (with memory fallback) for Yjs & PDFs
 // ============================================================================
 const memBlobs = new Map<string, Uint8Array>();
+let blobDbPromise: Promise<IDBDatabase | null> | null = null;
 
 function openBlobDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
+  if (blobDbPromise) return blobDbPromise;
+  blobDbPromise = new Promise((resolve) => {
     try {
       const req = indexedDB.open(IDB_NAME, 1);
       req.onupgradeneeded = () => {
@@ -122,12 +129,27 @@ function openBlobDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(IDB_STORE);
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => {
+          blobDbPromise = null;
+        };
+        db.onversionchange = () => {
+          db.close();
+          blobDbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        blobDbPromise = null;
+        resolve(null);
+      };
     } catch {
+      blobDbPromise = null;
       resolve(null);
     }
   });
+  return blobDbPromise;
 }
 
 async function putBlob(key: string, bytes: Uint8Array): Promise<void> {
@@ -468,14 +490,15 @@ function buildSeedWordArchYDoc(docId: string, title: string): Y.Doc {
       p('本在线演示版所有修改均自动保存在当前浏览器的 IndexedDB / LocalStorage 中，刷新页面不会丢失；可随时点击侧栏右上角按钮重置演示数据。'),
     ]);
 
-    // Seed one anchored threaded comment with @mention
+    // Seed one anchored threaded comment matching CommentEntry / CommentReply schema
     const comments = ydoc.getMap(YDOC_ROOTS.COMMENTS);
     const now = Date.now();
     comments.set('demo-c1', {
       id: 'demo-c1',
       authorId: DEMO_USERS[1].id,
-      authorColor: DEMO_USERS[1].avatar_color,
-      content: '@张明（所有者） 这份架构矩阵非常清晰，建议同步到 Wiki 和团队评审会！',
+      authorName: DEMO_USERS[1].name,
+      avatarColor: DEMO_USERS[1].avatar_color,
+      body: '@张明（所有者） 这份架构矩阵非常清晰，建议同步到 Wiki 和团队评审会！',
       anchorText: 'Online Edit Office 全栈严格采用 MIT / Apache-2.0 / BSD / ISC 协议组件',
       status: 'open',
       createdAt: now - 300_000,
@@ -483,8 +506,9 @@ function buildSeedWordArchYDoc(docId: string, title: string): Y.Doc {
         {
           id: 'demo-r1',
           authorId: DEMO_USERS[0].id,
-          authorColor: DEMO_USERS[0].avatar_color,
-          content: '收到！已经同步更新至 v0.2.1 正式版并发布在线演示。',
+          authorName: DEMO_USERS[0].name,
+          avatarColor: DEMO_USERS[0].avatar_color,
+          body: '收到！已经同步更新至最新正式版并发布在线演示。',
           createdAt: now - 120_000,
         },
       ],
@@ -987,11 +1011,17 @@ function getSubtreeIds(nodes: StoredOrgNode[], rootId: string): Set<string> {
 }
 
 function requireRole(doc: StoredDoc, userId: string, allowed: DocRole[]): DocRole {
-  const role = doc.acl[userId] ?? 'viewer';
-  if (!allowed.includes(role)) {
+  const role = doc.acl[userId];
+  if (!role || !allowed.includes(role)) {
     throw new ApiError('无权执行此操作', 403);
   }
   return role;
+}
+
+function requireWorkspaceOrgEditor(userId: string): void {
+  if (userId !== DEMO_USERS[0].id && userId !== DEMO_USERS[1].id) {
+    throw new ApiError('仅工作区管理员或编辑者可维护组织架构节点', 403);
+  }
 }
 
 // ============================================================================
@@ -1041,6 +1071,7 @@ export const demoApi = {
   ): Promise<{ node: OrgNodeDto }> => {
     const state = await ensureSeeded();
     const user = resolveUser(userId);
+    requireWorkspaceOrgEditor(user.id);
     const name = body.name.trim();
     if (!name) throw new ApiError('组织/目录名称不能为空', 400);
     const parentId = body.parentId || null;
@@ -1078,6 +1109,7 @@ export const demoApi = {
   ): Promise<{ ok: boolean; node: OrgNodeDto }> => {
     const state = await ensureSeeded();
     const user = resolveUser(userId);
+    requireWorkspaceOrgEditor(user.id);
     const target = state.orgNodes.find((n) => n.id === nodeId);
     if (!target) throw new ApiError('组织节点不存在', 404);
     if (typeof patch.name === 'string') {
@@ -1108,6 +1140,7 @@ export const demoApi = {
   ): Promise<{ ok: boolean; movedDocCount: number; fallbackParentId: string | null }> => {
     const state = await ensureSeeded();
     const user = resolveUser(userId);
+    requireWorkspaceOrgEditor(user.id);
     const target = state.orgNodes.find((n) => n.id === nodeId);
     if (!target) throw new ApiError('组织节点不存在', 404);
     const subtreeIds = getSubtreeIds(state.orgNodes, nodeId);
@@ -1160,6 +1193,7 @@ export const demoApi = {
         : null;
 
     const list = state.docs
+      .filter((d) => Boolean(d.acl[user.id]))
       .filter((d) => (scope === 'trash' ? Boolean(d.deletedAt) : !d.deletedAt))
       .filter((d) => (!opts?.docType || opts.docType === 'all' ? true : d.docType === opts.docType))
       .filter((d) => (opts?.starred ? d.isStarred : true))
@@ -1301,6 +1335,7 @@ export const demoApi = {
       versionNo: 1,
       parentFolderId,
       importSummary,
+      importWarnings: undefined as ImportWarning[] | undefined,
     };
   },
 
@@ -1315,15 +1350,19 @@ export const demoApi = {
     },
   ) => {
     const ext = body.fileName.split('.').pop()?.toLowerCase() ?? '';
+    if (['docx', 'doc', 'xlsx', 'xlsm', 'xls', 'pptx', 'ppt'].includes(ext)) {
+      throw new ApiError(
+        `纯静态演示环境暂不支持在浏览器解析 .${ext} 二进制办公文件；请本地部署后端体验 1:1 OOXML 导入，或在演示版中上传 .pdf / .txt / .md 文件`,
+        400,
+      );
+    }
     const docType: DocType =
       body.docType ??
       (ext === 'pdf'
         ? 'pdf'
-        : ext === 'xlsx' || ext === 'xls' || ext === 'csv'
+        : ext === 'csv' || ext === 'tsv'
           ? 'sheet'
-          : ext === 'pptx' || ext === 'ppt'
-            ? 'slide'
-            : 'doc');
+          : 'doc');
     const title = body.title?.trim() || body.fileName.replace(/\.[^.]+$/, '') || '导入文档';
     return demoApi.createDoc(userId, {
       title,
@@ -1340,7 +1379,7 @@ export const demoApi = {
     const user = resolveUser(userId);
     const doc = state.docs.find((d) => d.id === docId && !d.deletedAt);
     if (!doc) throw new ApiError('文档不存在或已被移入回收站', 404);
-    const role = doc.acl[user.id] ?? 'viewer';
+    const role = requireRole(doc, user.id, ['owner', 'editor', 'commenter', 'viewer']);
     return {
       document: {
         id: doc.id,
@@ -1661,8 +1700,58 @@ export const demoApi = {
     _userId: string,
     _docId: string,
     _body: { fileName: string; fileBase64: string; title?: string },
-  ) => {
+  ): Promise<{
+    ok: boolean;
+    newEpoch: number;
+    versionNo: number;
+    importSummary: string;
+    importWarnings?: ImportWarning[];
+  }> => {
     throw new ApiError('纯前端演示版暂不支持服务端 .docx 二进制重解析，请本地部署后端体验 1:1 导入', 400);
+  },
+
+  replaceSheetFile: async (
+    _userId: string,
+    _docId: string,
+    _body: { fileName: string; fileBase64: string; title?: string },
+  ): Promise<{
+    ok: boolean;
+    newEpoch: number;
+    versionNo: number;
+    importSummary: string;
+    importWarnings?: ImportWarning[];
+  }> => {
+    throw new ApiError('纯前端演示版暂不支持服务端 .xlsx 二进制重解析，请本地部署后端体验 1:1 导入', 400);
+  },
+
+  refreshCollabToken: async (userId: string, docId: string): Promise<CollabTokenResponse> => {
+    const state = await ensureSeeded();
+    const user = resolveUser(userId);
+    const doc = state.docs.find((d) => d.id === docId && !d.deletedAt);
+    if (!doc) throw new ApiError('文档不存在或已被移入回收站', 404);
+    const role = requireRole(doc, user.id, ['owner', 'editor', 'commenter', 'viewer']);
+    return { collabToken: 'demo-local-token', docEpoch: doc.docEpoch, role };
+  },
+
+  downloadSourceFile: async (userId: string, docId: string, fallbackName: string): Promise<void> => {
+    const state = await ensureSeeded();
+    const user = resolveUser(userId);
+    const doc = state.docs.find((d) => d.id === docId && !d.deletedAt);
+    if (!doc) throw new ApiError('文档不存在', 404);
+    requireRole(doc, user.id, ['owner', 'editor', 'commenter', 'viewer']);
+    if (!doc.baseAssetId) throw new ApiError('该文档无保留的导入原件', 404);
+    const bytes = await loadDemoAssetBytes(doc.baseAssetId);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const blob = new Blob([copy], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fallbackName || `${doc.title}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
   },
 
   uploadImageAsset: async (
@@ -1682,9 +1771,9 @@ export const demoApi = {
     const state = await ensureSeeded();
     const doc = state.docs.find((d) => d.id === docId);
     if (!doc) throw new ApiError('文档不存在', 404);
-    const entries: AclEntry[] = DEMO_USERS.map((u) => ({
+    const entries: AclEntry[] = DEMO_USERS.filter((u) => Boolean(doc.acl[u.id])).map((u) => ({
       userId: u.id,
-      role: doc.acl[u.id] ?? 'viewer',
+      role: doc.acl[u.id],
       name: u.name,
       email: u.email,
       avatarColor: u.avatar_color,
@@ -1700,6 +1789,36 @@ export const demoApi = {
     doc.acl[targetUserId] = role;
     writeRawState(state);
     return { ok: true };
+  },
+
+  revokeAcl: async (userId: string, docId: string, targetUserId: string) => {
+    const state = await ensureSeeded();
+    const doc = state.docs.find((d) => d.id === docId);
+    if (!doc) throw new ApiError('文档不存在', 404);
+    requireRole(doc, userId, ['owner']);
+    if (targetUserId === userId) {
+      throw new ApiError('不能撤销当前所有者自身的访问权限', 400);
+    }
+    delete doc.acl[targetUserId];
+    writeRawState(state);
+    return { ok: true };
+  },
+
+  getAiStatus: async (): Promise<AiStatusResponse> => ({
+    enabled: false,
+    localOnly: true,
+    providerHost: 'demo-offline',
+    model: '',
+  }),
+
+  proposeAiTransform: async (
+    _userId: string,
+    _body: AiProposeRequest,
+  ): Promise<AiProposeResponse> => {
+    throw new ApiError(
+      '纯静态演示环境默认仅开启离线确定性智能变换；如需接入本地 Ollama 或企业大模型，请本地部署后端并在 .env 中开启 AI_ENABLED=true',
+      503,
+    );
   },
 
   listSnapshots: async (_userId: string, docId: string): Promise<{ snapshots: SnapshotListItem[] }> => {
@@ -1736,7 +1855,7 @@ export const demoApi = {
       docId: doc.id,
       docEpoch: doc.docEpoch,
       versionNo: doc.latestVersionNo,
-      snapshotKind: 'manual',
+      snapshotKind: 'named_version',
       label: label.trim() || `第 ${doc.latestVersionNo} 版`,
       description: description ?? null,
       plainTextExcerpt: extractPlainTextExcerpt(ydoc).slice(0, 180),
@@ -1809,7 +1928,7 @@ export const demoApi = {
       docId: doc.id,
       docEpoch: doc.docEpoch,
       versionNo: doc.latestVersionNo,
-      snapshotKind: 'pre_rollback_safety',
+      snapshotKind: 'pre_restore_backup',
       label: `回滚前自动保护点（第 ${doc.latestVersionNo} 版）`,
       description: null,
       plainTextExcerpt: extractPlainTextExcerpt(curYdoc).slice(0, 180),

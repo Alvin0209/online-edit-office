@@ -16,12 +16,13 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react';
-import type { DocListItem } from '../api';
+import { type DocListItem, api } from '../api';
 import { DOC_TYPE_SHORT_LABELS } from '../i18n';
 import { buildOrgPathOptions } from './OrgTreePanel';
 
 interface CommandPaletteModalProps {
   docs: DocListItem[];
+  currentUserId?: string;
   orgNodes: OrgNodeDto[];
   theme: 'light' | 'dark';
   sidebarCollapsed: boolean;
@@ -48,6 +49,7 @@ interface PaletteItem {
 
 export function CommandPaletteModal({
   docs,
+  currentUserId,
   orgNodes,
   theme,
   sidebarCollapsed,
@@ -62,9 +64,28 @@ export function CommandPaletteModal({
 }: CommandPaletteModalProps) {
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
+  const [globalDocs, setGlobalDocs] = useState<DocListItem[] | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
+  // Fetch ALL active docs (unfiltered by sidebar org/type filters) so Ctrl+K truly searches the whole workspace
+  useEffect(() => {
+    if (!currentUserId) return;
+    let cancelled = false;
+    void api
+      .listDocs(currentUserId, { scope: 'active' })
+      .then((res) => {
+        if (!cancelled) setGlobalDocs(res.documents);
+      })
+      .catch(() => {
+        // Fallback smoothly to sidebar docs prop
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUserId]);
+
+  const effectiveDocs = globalDocs ?? docs;
   const orgOptions = useMemo(() => buildOrgPathOptions(orgNodes), [orgNodes]);
 
   const allItems = useMemo<PaletteItem[]>(() => {
@@ -154,7 +175,7 @@ export function CommandPaletteModal({
       action: () => onSelectOrg(opt.id),
     }));
 
-    const docItems: PaletteItem[] = docs.map((d) => ({
+    const docItems: PaletteItem[] = effectiveDocs.map((d) => ({
       id: `doc-${d.id}`,
       group: '文档直达',
       title: d.title,
@@ -179,7 +200,7 @@ export function CommandPaletteModal({
 
     return [...docItems, ...orgItems, ...actions];
   }, [
-    docs,
+    effectiveDocs,
     orgOptions,
     theme,
     sidebarCollapsed,
@@ -222,6 +243,7 @@ export function CommandPaletteModal({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -237,8 +259,8 @@ export function CommandPaletteModal({
         onClose();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', onKeyDown, { capture: true });
   }, [filtered, activeIdx, onClose]);
 
   useEffect(() => {
@@ -247,8 +269,14 @@ export function CommandPaletteModal({
   }, [activeIdx]);
 
   return (
-    <div className="modal-backdrop palette-backdrop" onClick={onClose}>
-      <div className="command-palette-card" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-backdrop palette-backdrop" role="presentation" onClick={onClose}>
+      <div
+        className="command-palette-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="全局命令面板"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="command-palette-input-row">
           <Search size={17} className="palette-search-icon" />
           <input

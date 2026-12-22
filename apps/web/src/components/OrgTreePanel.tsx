@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { OrgNodeDto, OrgNodeType } from '@online-office/shared-schema';
 import {
   Building2,
@@ -109,11 +109,13 @@ function OrgTreePanelImpl({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const lastHandledRenameSeqRef = useRef<number>(0);
 
   useEffect(() => {
-    if (!renameRequest) return;
+    if (!renameRequest || renameRequest.seq === lastHandledRenameSeqRef.current) return;
     const target = nodes.find((n) => n.id === renameRequest.nodeId);
     if (!target) return;
+    lastHandledRenameSeqRef.current = renameRequest.seq;
     setCollapsedPanel(false);
     setRenamingId(target.id);
     setRenameDraft(target.name);

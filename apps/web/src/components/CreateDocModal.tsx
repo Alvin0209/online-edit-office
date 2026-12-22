@@ -12,6 +12,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { ModalShell } from './ModalShell';
 import { buildOrgPathOptions } from './OrgTreePanel';
 import {
   MAX_UPLOAD_BYTES,
@@ -140,34 +141,31 @@ export function CreateDocModal({
       setReadingFile(false);
     }
 
-    await onCreate({
-      title: title.trim() || fallbackTitle,
-      docType: selectedType,
-      fileName,
-      fileBase64,
-      templateId: chosenTpl?.id,
-      parentFolderId: targetOrgNodeId || null,
-    });
+    try {
+      await onCreate({
+        title: title.trim() || fallbackTitle,
+        docType: selectedType,
+        fileName,
+        fileBase64,
+        templateId: chosenTpl?.id,
+        parentFolderId: targetOrgNodeId || null,
+      });
+    } catch (err) {
+      setFileError((err as Error).message || '创建文档失败，请稍后重试');
+    }
   };
 
   const busy = creating || readingFile;
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-panel modal-md" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <div>
-            <h3>新建办公全家桶文档</h3>
-            <p className="muted-text">
-              支持新建空白协同文件或直接上传本地 Word / Excel / PPT / PDF 文件导入
-            </p>
-          </div>
-          <button className="btn btn-ghost" title="关闭" onClick={onClose}>
-            <X size={16} />
-          </button>
-        </div>
-
-        <form className="modal-body create-modal-body" onSubmit={handleSubmit}>
+    <ModalShell
+      title="新建办公全家桶文档"
+      subtitle="支持新建空白协同文件或直接上传本地 Word / Excel / PPT / PDF 文件导入"
+      className="modal-md"
+      busy={busy}
+      onClose={onClose}
+    >
+        <form className="create-modal-body" onSubmit={handleSubmit}>
           <div className="suite-grid">
             {SUITE_ITEMS.map((item) => {
               const active = selectedType === item.type;
@@ -336,7 +334,7 @@ export function CreateDocModal({
           </div>
 
           <div className="modal-footer">
-            <button type="button" className="btn btn-ghost" onClick={onClose}>
+            <button type="button" className="btn btn-ghost" disabled={busy} onClick={onClose}>
               取消
             </button>
             <button type="submit" className="btn btn-primary" disabled={busy}>
@@ -350,7 +348,6 @@ export function CreateDocModal({
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

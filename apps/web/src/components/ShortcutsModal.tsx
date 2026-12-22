@@ -1,6 +1,7 @@
 import type { DocType } from '@online-office/shared-schema';
-import { Keyboard, X } from 'lucide-react';
+import { Keyboard } from 'lucide-react';
 import { DOC_TYPE_LABELS } from '../i18n';
+import { ModalShell } from './ModalShell';
 
 interface ShortcutsModalProps {
   activeDocType?: DocType;
@@ -19,6 +20,8 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
     id: 'global',
     title: '全局通用（全家桶生效）',
     items: [
+      { keys: ['Ctrl', 'K'], desc: '打开全局命令面板（快速检索全部文档、部门与快捷命令）' },
+      { keys: ['Ctrl', '\\'], desc: '展开 / 收起左侧导航栏，切换沉浸专注模式' },
       { keys: ['Ctrl', 'S'], desc: '立即保存当前版本快照（拦截浏览器默认保存）' },
       { keys: ['Ctrl', '/'], desc: '打开 / 关闭快捷键速查表（或按 F1）' },
       { keys: ['Ctrl', 'Shift', 'F'], desc: '聚焦左侧文档搜索框' },
@@ -52,6 +55,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
     title: 'Excel 表格快捷键',
     docType: 'sheet',
     items: [
+      { keys: ['Ctrl', 'Z / Y'], desc: '个人独立撤销 / 重做（基于 CRDT，不误撤他人编辑）' },
       { keys: ['Ctrl', 'S'], desc: '立即落盘所有单元格改动并保存快照' },
       { keys: ['Ctrl', 'C / X / V'], desc: '复制 / 剪切 / 粘贴单元格与公式区域' },
       { keys: ['F2'], desc: '进入当前单元格编辑态' },
@@ -107,47 +111,35 @@ export function ShortcutsModal({ activeDocType, onClose }: ShortcutsModalProps) 
   });
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <div>
-            <h3>
-              <Keyboard size={17} style={{ verticalAlign: 'middle', marginRight: 7 }} />
-              办公全家桶快捷键速查表
-              {activeDocType ? ` · 当前：${DOC_TYPE_LABELS[activeDocType]}` : ''}
-            </h3>
-            <p className="muted-text">
-              兼容原版桌面办公软件肌肉记忆（苹果电脑请将 Ctrl 替换为 Command）
-            </p>
-          </div>
-          <button className="btn btn-ghost" title="关闭（Esc）" onClick={onClose}>
-            <X size={16} />
-          </button>
-        </div>
-
-        <div className="modal-body shortcuts-grid">
-          {orderedGroups.map((group) => (
-            <div
-              key={group.id}
-              className={`shortcut-group-card ${group.docType && group.docType === activeDocType ? 'highlighted' : ''}`}
-            >
-              <h4>{group.title}</h4>
-              <div className="shortcut-rows">
-                {group.items.map((item, idx) => (
-                  <div key={idx} className="shortcut-row">
-                    <span className="shortcut-desc">{item.desc}</span>
-                    <span className="shortcut-keys">
-                      {item.keys.map((k, i) => (
-                        <kbd key={i}>{k}</kbd>
-                      ))}
-                    </span>
-                  </div>
-                ))}
-              </div>
+    <ModalShell
+      title={`办公全家桶快捷键速查表${activeDocType ? ` · 当前：${DOC_TYPE_LABELS[activeDocType]}` : ''}`}
+      subtitle="兼容原版桌面办公软件肌肉记忆（苹果电脑请将 Ctrl 替换为 Command）"
+      headerIcon={<Keyboard size={17} />}
+      className="modal-wide"
+      onClose={onClose}
+    >
+      <div className="shortcuts-grid">
+        {orderedGroups.map((group) => (
+          <div
+            key={group.id}
+            className={`shortcut-group-card ${group.docType && group.docType === activeDocType ? 'highlighted' : ''}`}
+          >
+            <h4>{group.title}</h4>
+            <div className="shortcut-rows">
+              {group.items.map((item, idx) => (
+                <div key={idx} className="shortcut-row">
+                  <span className="shortcut-desc">{item.desc}</span>
+                  <span className="shortcut-keys">
+                    {item.keys.map((k, i) => (
+                      <kbd key={i}>{k}</kbd>
+                    ))}
+                  </span>
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
+          </div>
+        ))}
       </div>
-    </div>
+    </ModalShell>
   );
 }

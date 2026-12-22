@@ -44,8 +44,9 @@ interface CommentsPanelProps {
   onOpenCountChange?: (count: number) => void;
 }
 
-function renderMentionText(text: string) {
-  const parts = text.split(/(@[\u4e00-\u9fa5A-Za-z0-9_（）()]+)/g);
+function renderMentionText(text: string | undefined | null) {
+  const safe = typeof text === 'string' ? text : String(text ?? '');
+  const parts = safe.split(/(@[\u4e00-\u9fa5A-Za-z0-9_（）()]+)/g);
   return parts.map((part, i) =>
     part.startsWith('@') && part.length > 1 ? (
       <span key={i} className="comment-mention-pill">
@@ -55,6 +56,55 @@ function renderMentionText(text: string) {
       <span key={i}>{part}</span>
     ),
   );
+}
+
+function normalizeCommentEntry(raw: unknown): CommentEntry | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.id !== 'string') return null;
+  const rawReplies = Array.isArray(obj.replies) ? obj.replies : [];
+  const replies: CommentReply[] = rawReplies
+    .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+    .map((r, idx) => ({
+      id: typeof r.id === 'string' ? r.id : `rep_${idx}`,
+      authorId: typeof r.authorId === 'string' ? r.authorId : '',
+      authorName: typeof r.authorName === 'string' ? r.authorName : '协作者',
+      avatarColor:
+        typeof r.avatarColor === 'string'
+          ? r.avatarColor
+          : typeof r.authorColor === 'string'
+            ? r.authorColor
+            : '#2563EB',
+      body:
+        typeof r.body === 'string'
+          ? r.body
+          : typeof r.content === 'string'
+            ? r.content
+            : '',
+      createdAt: typeof r.createdAt === 'number' ? r.createdAt : Date.now(),
+    }));
+
+  return {
+    id: obj.id,
+    authorId: typeof obj.authorId === 'string' ? obj.authorId : '',
+    authorName: typeof obj.authorName === 'string' ? obj.authorName : '协作者',
+    avatarColor:
+      typeof obj.avatarColor === 'string'
+        ? obj.avatarColor
+        : typeof obj.authorColor === 'string'
+          ? obj.authorColor
+          : '#2563EB',
+    body:
+      typeof obj.body === 'string'
+        ? obj.body
+        : typeof obj.content === 'string'
+          ? obj.content
+          : '',
+    anchorText: typeof obj.anchorText === 'string' ? obj.anchorText : undefined,
+    status: obj.status === 'resolved' ? 'resolved' : 'open',
+    replies,
+    createdAt: typeof obj.createdAt === 'number' ? obj.createdAt : Date.now(),
+  };
 }
 
 function CommentsPanelImpl({
@@ -85,9 +135,8 @@ function CommentsPanelImpl({
     const syncList = () => {
       const items: CommentEntry[] = [];
       commentsMap.forEach((val) => {
-        if (val && typeof val === 'object' && 'id' in val) {
-          items.push(val);
-        }
+        const norm = normalizeCommentEntry(val);
+        if (norm) items.push(norm);
       });
       items.sort((a, b) => b.createdAt - a.createdAt);
       setComments(items);
@@ -223,6 +272,7 @@ function CommentsPanelImpl({
             onKeyDown={(e) => {
               if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                 e.preventDefault();
+                e.stopPropagation();
                 handleSubmit(e);
               }
             }}

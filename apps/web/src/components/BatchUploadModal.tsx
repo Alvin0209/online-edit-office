@@ -13,9 +13,9 @@ import {
   RotateCw,
   Trash2,
   UploadCloud,
-  X,
 } from 'lucide-react';
 import { api } from '../api';
+import { ModalShell } from './ModalShell';
 import { buildOrgPathOptions } from './OrgTreePanel';
 import {
   ALL_SUPPORTED_ACCEPT,
@@ -232,21 +232,14 @@ export function BatchUploadModal({
     stats.validTotal > 0 ? Math.round((stats.finished / stats.validTotal) * 100) : 0;
 
   return (
-    <div className="modal-backdrop" onClick={running ? undefined : onClose}>
-      <div className="modal-panel batch-upload-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <div>
-            <h3>批量上传办公全家桶文件</h3>
-            <p className="muted-text">
-              一次选择或拖拽多个 Word / Excel / PPT / PDF 文件，自动识别类型并转换为多人协同文档
-            </p>
-          </div>
-          <button className="btn btn-ghost" title="关闭" disabled={running} onClick={onClose}>
-            <X size={16} />
-          </button>
-        </div>
-
-        <div className="modal-body batch-modal-body">
+    <ModalShell
+      title="批量上传办公全家桶文件"
+      subtitle="一次选择或拖拽多个 Word / Excel / PPT / PDF 文件，自动识别类型并转换为多人协同文档"
+      className="modal-wide batch-upload-modal"
+      busy={running}
+      onClose={onClose}
+    >
+        <div className="batch-modal-body">
           <div className="batch-org-target-row">
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13 }}>
               <Building2 size={14} color="#2563EB" /> 导入归属组织 / 目录：
@@ -495,7 +488,6 @@ export function BatchUploadModal({
             )}
           </div>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

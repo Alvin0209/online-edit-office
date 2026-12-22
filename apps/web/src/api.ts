@@ -1,7 +1,11 @@
-import type { DocRole, DocType, OrgNodeDto, OrgNodeType } from '@online-office/shared-schema';
+import type { DocRole, DocType, ImportWarning, OrgNodeDto, OrgNodeType } from '@online-office/shared-schema';
 import {
   ApiError,
   type AclEntry,
+  type AiProposeRequest,
+  type AiProposeResponse,
+  type AiStatusResponse,
+  type CollabTokenResponse,
   type DocListItem,
   type MoveConflictPayload,
   type OpenDocResponse,
@@ -166,6 +170,7 @@ const liveApi = {
       versionNo: number;
       parentFolderId: string | null;
       importSummary?: string;
+      importWarnings?: ImportWarning[];
     }>('/api/docs', userId, { method: 'POST', body: JSON.stringify(body) }),
 
   importFile: (
@@ -186,6 +191,7 @@ const liveApi = {
       versionNo: number;
       parentFolderId: string | null;
       importSummary?: string;
+      importWarnings?: ImportWarning[];
     }>('/api/docs/import', userId, { method: 'POST', body: JSON.stringify(body) }),
 
   openDoc: (userId: string, docId: string) =>
@@ -282,11 +288,65 @@ const liveApi = {
     docId: string,
     body: { fileName: string; fileBase64: string; title?: string },
   ) =>
-    request<{ ok: boolean; newEpoch: number; versionNo: number; importSummary: string }>(
-      `/api/docs/${docId}/replace-doc`,
-      userId,
-      { method: 'POST', body: JSON.stringify(body) },
-    ),
+    request<{
+      ok: boolean;
+      newEpoch: number;
+      versionNo: number;
+      importSummary: string;
+      importWarnings?: ImportWarning[];
+    }>(`/api/docs/${docId}/replace-doc`, userId, { method: 'POST', body: JSON.stringify(body) }),
+
+  replaceSheetFile: (
+    userId: string,
+    docId: string,
+    body: { fileName: string; fileBase64: string; title?: string },
+  ) =>
+    request<{
+      ok: boolean;
+      newEpoch: number;
+      versionNo: number;
+      importSummary: string;
+      importWarnings?: ImportWarning[];
+    }>(`/api/docs/${docId}/replace-sheet`, userId, { method: 'POST', body: JSON.stringify(body) }),
+
+  refreshCollabToken: (userId: string, docId: string) =>
+    request<CollabTokenResponse>(`/api/docs/${docId}/collab-token`, userId, {
+      method: 'POST',
+      body: '{}',
+    }),
+
+  downloadSourceFile: async (
+    userId: string,
+    docId: string,
+    fallbackName: string,
+  ): Promise<void> => {
+    const res = await fetch(`${API_BASE}/api/docs/${docId}/source-file`, {
+      headers: { 'X-User-Id': userId },
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      let detail = text;
+      try {
+        const parsed = JSON.parse(text) as { message?: string };
+        if (parsed?.message) detail = parsed.message;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(detail || `下载导入原件失败（状态码 ${res.status}）`, res.status);
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get('Content-Disposition') ?? '';
+    const match = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+    const fileName = match ? decodeURIComponent(match[1]) : fallbackName;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  },
 
   uploadImageAsset: (
     userId: string,
@@ -305,6 +365,25 @@ const liveApi = {
     request<{ ok: boolean }>(`/api/docs/${docId}/acl`, userId, {
       method: 'PUT',
       body: JSON.stringify({ userId: targetUserId, role }),
+    }),
+
+  revokeAcl: (userId: string, docId: string, targetUserId: string) =>
+    request<{ ok: boolean }>(`/api/docs/${docId}/acl/${targetUserId}`, userId, {
+      method: 'DELETE',
+    }),
+
+  getAiStatus: async (): Promise<AiStatusResponse> => {
+    const res = await fetch(`${API_BASE}/api/ai/status`);
+    if (!res.ok) {
+      return { enabled: false, localOnly: true, providerHost: '', model: '' };
+    }
+    return (await res.json()) as AiStatusResponse;
+  },
+
+  proposeAiTransform: (userId: string, body: AiProposeRequest) =>
+    request<AiProposeResponse>('/api/ai/propose', userId, {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
 
   listSnapshots: (userId: string, docId: string) =>

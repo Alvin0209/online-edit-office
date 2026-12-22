@@ -1,4 +1,44 @@
-import type { DocRole, DocType } from '@online-office/shared-schema';
+import type { DocRole, DocType, ImportWarning } from '@online-office/shared-schema';
+
+export type { ImportWarning };
+
+export interface AiStatusResponse {
+  enabled: boolean;
+  localOnly: boolean;
+  providerHost: string;
+  model: string;
+}
+
+export interface AiProposeRequest {
+  docId: string;
+  docType: DocType;
+  instruction: string;
+  selectionText?: string;
+  selectedCells?: Array<{
+    row: number;
+    col: number;
+    v?: string | number | boolean | null;
+    f?: string;
+  }>;
+}
+
+export interface AiProposeResponse {
+  mode: 'llm';
+  summary: string;
+  proposedText?: string;
+  proposedCells?: Array<{
+    row: number;
+    col: number;
+    v?: string | number | boolean | null;
+    f?: string;
+  }>;
+}
+
+export interface CollabTokenResponse {
+  collabToken: string;
+  docEpoch: number;
+  role: DocRole;
+}
 
 export interface WorkspaceUser {
   id: string;

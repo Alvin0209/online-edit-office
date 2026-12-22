@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { OrgNodeDto, OrgNodeType } from '@online-office/shared-schema';
-import { AlertTriangle, Building2, Check, Folder, FolderInput, Inbox, Users, X } from 'lucide-react';
+import { AlertTriangle, Building2, Check, Folder, FolderInput, Inbox, Users } from 'lucide-react';
+import { ModalShell } from './ModalShell';
 import { ORG_NODE_TYPE_LABELS, buildOrgPathOptions } from './OrgTreePanel';
 
 export interface MoveConflictState {
@@ -50,21 +51,50 @@ export function MoveDocModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onCancel}>
-      <div className="modal-card move-org-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <div>
-            <h3 style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <FolderInput size={18} style={{ color: '#2563EB' }} />
-              {title}
-            </h3>
-            <p className="modal-sub">{subtitle}</p>
-          </div>
-          <button className="icon-btn" onClick={onCancel} aria-label="关闭">
-            <X size={16} />
-          </button>
-        </div>
-
+    <ModalShell
+      title={title}
+      subtitle={subtitle}
+      headerIcon={<FolderInput size={18} style={{ color: '#2563EB' }} />}
+      className="move-org-modal"
+      busy={busy}
+      onClose={onCancel}
+      footer={
+        conflict ? (
+          <>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={onAdoptLatest ?? onCancel}
+              disabled={busy}
+            >
+              保留他人调整（同步最新）
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy}
+              onClick={() => void onConfirm(selectedId, true)}
+            >
+              {busy ? '正在覆盖移动...' : '仍移至我选的部门（覆盖）'}
+            </button>
+          </>
+        ) : (
+          <>
+            <button type="button" className="btn btn-ghost" onClick={onCancel} disabled={busy}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy}
+              onClick={() => void onConfirm(selectedId, false)}
+            >
+              {busy ? '正在移动...' : '确认移动到此处'}
+            </button>
+          </>
+        )
+      }
+    >
         {conflict && (
           <div className="move-conflict-banner" role="alert">
             <AlertTriangle size={16} className="move-conflict-icon" />
@@ -104,45 +134,7 @@ export function MoveDocModal({
             </button>
           ))}
         </div>
-
-        <div className="modal-footer">
-          {conflict ? (
-            <>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={onAdoptLatest ?? onCancel}
-                disabled={busy}
-              >
-                保留他人调整（同步最新）
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={busy}
-                onClick={() => void onConfirm(selectedId, true)}
-              >
-                {busy ? '正在覆盖移动...' : '仍移至我选的部门（覆盖）'}
-              </button>
-            </>
-          ) : (
-            <>
-              <button type="button" className="btn btn-ghost" onClick={onCancel} disabled={busy}>
-                取消
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={busy}
-                onClick={() => void onConfirm(selectedId, false)}
-              >
-                {busy ? '正在移动...' : '确认移动到此处'}
-              </button>
-            </>
-          )}
-        </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }
 
@@ -178,71 +170,65 @@ export function OrgNodeCreateModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onCancel}>
-      <div className="modal-card org-create-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <div>
-            <h3>{parentNode ? `在「${parentNode.name}」下新建节点` : '新建一级组织部门'}</h3>
-            <p className="modal-sub">
-              {parentNode ? `上级路径：${parentPathLabel}` : '创建顶层部门，可在其下继续细分小组与项目目录'}
-            </p>
+    <ModalShell
+      title={parentNode ? `在「${parentNode.name}」下新建节点` : '新建一级组织部门'}
+      subtitle={
+        parentNode ? `上级路径：${parentPathLabel}` : '创建顶层部门，可在其下继续细分小组与项目目录'
+      }
+      className="org-create-modal"
+      busy={busy}
+      onClose={onCancel}
+    >
+      <form onSubmit={handleSubmit}>
+        <div className="modal-body-stack">
+          <label className="field-label">节点层级类型</label>
+          <div className="org-type-radio-group">
+            {(
+              [
+                ['department', '部门（如：信息部）'],
+                ['team', '小组（如：软件组）'],
+                ['folder', '目录（如：需求文档）'],
+              ] as Array<[OrgNodeType, string]>
+            ).map(([t, label]) => (
+              <button
+                key={t}
+                type="button"
+                className={`org-type-radio ${nodeType === t ? 'active' : ''}`}
+                onClick={() => setNodeType(t)}
+              >
+                {label}
+              </button>
+            ))}
           </div>
-          <button className="icon-btn" onClick={onCancel} aria-label="关闭">
-            <X size={16} />
-          </button>
+
+          <label className="field-label" style={{ marginTop: 12 }}>
+            名称
+          </label>
+          <input
+            className="text-input"
+            autoFocus
+            required
+            placeholder={
+              nodeType === 'department'
+                ? '例如：信息部、制造中心、市场部'
+                : nodeType === 'team'
+                  ? '例如：软件组、前端组、硬件组'
+                  : '例如：2026 项目归档、周报汇总'
+            }
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+          />
         </div>
 
-        <form onSubmit={handleSubmit}>
-          <div className="modal-body-stack">
-            <label className="field-label">节点层级类型</label>
-            <div className="org-type-radio-group">
-              {(
-                [
-                  ['department', '部门（如：信息部）'],
-                  ['team', '小组（如：软件组）'],
-                  ['folder', '目录（如：需求文档）'],
-                ] as Array<[OrgNodeType, string]>
-              ).map(([t, label]) => (
-                <button
-                  key={t}
-                  type="button"
-                  className={`org-type-radio ${nodeType === t ? 'active' : ''}`}
-                  onClick={() => setNodeType(t)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-
-            <label className="field-label" style={{ marginTop: 12 }}>
-              名称
-            </label>
-            <input
-              className="text-input"
-              autoFocus
-              required
-              placeholder={
-                nodeType === 'department'
-                  ? '例如：信息部、制造中心、市场部'
-                  : nodeType === 'team'
-                    ? '例如：软件组、前端组、硬件组'
-                    : '例如：2026 项目归档、周报汇总'
-              }
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-            />
-          </div>
-
-          <div className="modal-footer">
-            <button type="button" className="btn btn-ghost" onClick={onCancel} disabled={busy}>
-              取消
-            </button>
-            <button type="submit" className="btn btn-primary" disabled={busy || !name.trim()}>
-              {busy ? '创建中...' : '立即创建'}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+        <div className="modal-footer">
+          <button type="button" className="btn btn-ghost" onClick={onCancel} disabled={busy}>
+            取消
+          </button>
+          <button type="submit" className="btn btn-primary" disabled={busy || !name.trim()}>
+            {busy ? '创建中...' : '立即创建'}
+          </button>
+        </div>
+      </form>
+    </ModalShell>
   );
 }

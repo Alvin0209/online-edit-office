@@ -13,8 +13,8 @@ import {
   Layers,
   Search,
   Sparkles,
-  X,
 } from 'lucide-react';
+import { ModalShell } from './ModalShell';
 import { buildOrgPathOptions } from './OrgTreePanel';
 
 interface ExcelTemplatesModalProps {
@@ -84,24 +84,15 @@ export function ExcelTemplatesModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-panel excel-templates-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <div>
-            <h3 style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Sparkles size={18} color="#059669" />
-              Excel 开源企业级模板库（{EXCEL_TEMPLATES.length} 套精选）
-            </h3>
-            <p className="muted-text">
-              全部基于纯宽松协议（MIT）内置构建，自带专业配色、冻结表头、多工作表与动态可计算公式，支持多人在线实时协同
-            </p>
-          </div>
-          <button className="btn btn-ghost" title="关闭" onClick={onClose}>
-            <X size={16} />
-          </button>
-        </div>
-
-        <div className="modal-body excel-tpl-body">
+    <ModalShell
+      title={`Excel 开源企业级模板库（${EXCEL_TEMPLATES.length} 套精选）`}
+      subtitle="全部基于纯宽松协议（MIT）内置构建，自带专业配色、冻结表头、多工作表与动态可计算公式，支持多人在线实时协同"
+      headerIcon={<Sparkles size={18} color="#059669" />}
+      className="modal-wide excel-templates-modal"
+      busy={creating}
+      onClose={onClose}
+    >
+        <div className="excel-tpl-body">
           {/* 顶部搜索与分类筛选 */}
           <div className="excel-tpl-filterbar">
             <div className="excel-tpl-search">
@@ -178,7 +169,7 @@ export function ExcelTemplatesModal({
                       <thead>
                         <tr>
                           {tpl.previewHeaders.map((h, i) => (
-                            <th key={i} style={{ backgroundColor: `${tpl.accent}15`, color: '#1e293b' }}>
+                            <th key={i} className="tpl-mini-th" style={{ backgroundColor: `${tpl.accent}22` }}>
                               {h}
                             </th>
                           ))}
@@ -260,7 +251,6 @@ export function ExcelTemplatesModal({
             </div>
           )}
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }
