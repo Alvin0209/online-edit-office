@@ -1,5 +1,6 @@
 import cors from '@fastify/cors';
 import Fastify from 'fastify';
+import { registerHttpCompression } from './http-compression.js';
 import { registerPreviewRoutes } from './preview-routes.js';
 
 /**
@@ -19,6 +20,7 @@ await app.register(cors, {
   origin: true,
   credentials: true,
 });
+registerHttpCompression(app);
 
 registerPreviewRoutes(app);
 
