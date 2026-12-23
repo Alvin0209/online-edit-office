@@ -6,16 +6,18 @@
 
 *Word 协同文档 · Excel 公式表格（独立 Worker + 10 套开源模板）· PPT 矢量演示 · PDF 阅读批注 · 独立 URL 在线预览（iframe 嵌入）*
 
-[简体中文](./README.md) · [English](./README.en.md)
+[简体中文](./README.md) · [English](./README.en.md) · [llms.txt](./llms.txt)
+
+<sub><em>English TL;DR: 100% pure permissive open-source (MIT / Apache-2.0, zero GPL/AGPL) self-hosted collaborative Word, Excel, PowerPoint &amp; PDF suite + zero-DB stateless URL iframe preview (lightweight kkFileView / ONLYOFFICE alternative without LibreOffice) + pure-MIT MCP server.</em></sub>
 
 [![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-16A34A.svg?style=flat-square&logo=githubpages&logoColor=white)](https://alvin0209.github.io/online-edit-office/)
-[![Release](https://img.shields.io/badge/Release-v0.4.0-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.4.1-0EA5E9.svg?style=flat-square)](https://github.com/Alvin0209/online-edit-office/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-纯宽松开源协议矩阵与致谢)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6.svg?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Yjs CRDT](https://img.shields.io/badge/CRDT-Yjs%20%2B%20Hocuspocus-7C3AED.svg?style=flat-square)](https://yjs.dev/)
-[![PRs Welcome](https://img.shields.io/badge/PRs-Welcome-F59E0B.svg?style=flat-square)](#-参与贡献)
+[![PRs Welcome](https://img.shields.io/badge/PRs-Welcome-F59E0B.svg?style=flat-square)](./CONTRIBUTING.md)
 
 <p>
   <a href="https://alvin0209.github.io/online-edit-office/"><strong>🚀 在线免费体验 (Live Demo)</strong></a> •
@@ -25,8 +27,9 @@
   <a href="#-系统架构">系统架构</a> •
   <a href="#-多人并发压测数据">并发压测</a> •
   <a href="#-快速开始">快速开始</a> •
+  <a href="#-常见问题faq">FAQ</a> •
   <a href="./CHANGELOG.md">更新日志</a> •
-  <a href="#-纯宽松开源协议矩阵与致谢">协议与致谢</a>
+  <a href="./llms.txt">llms.txt</a>
 </p>
 
 <br />
@@ -43,13 +46,17 @@
 
 **Online Edit Office（云协办公）** 从底层存储到前端四大引擎，**100% 严选 MIT / Apache-2.0 / BSD-3-Clause / ISC / PostgreSQL License 纯宽松开源组件**，无任何 GPL/AGPL 传染风险或商业插件绑定；以 **「本机桌面办公软件级 1:1 高保真还原 + 60FPS 流畅协同」** 为设计基准，开箱即可用于企业私有化部署与二次集成。
 
-| 对比维度 | Online Edit Office（云协办公） | 常见 AGPL / 商业云文档方案 |
-| :--- | :--- | :--- |
-| **开源协议合规性** | **100% 纯宽松协议（MIT / Apache-2.0 / BSD）**，可自由商用与闭源二次开发 | 常见 AGPLv3 / SSPL 传染限制或商业 License 收费 |
-| **办公全家桶覆盖** | **Word + Excel + PPT + PDF** 单仓库统一 CRDT 协同 | 往往需要多套异构服务拼装 |
-| **前端计算与流畅度** | Excel 独立 **Web Worker 公式线程** + PDF 百页虚拟化 + Word `content-visibility` | 主线程计算易在大表格/长文档下掉帧卡顿 |
-| **安全与版本可靠** | 服务端 **Yjs 二进制字段级 RBAC 防越权** + **Epoch 纪元号防污染回滚** | 依赖前端禁用态，易被篡改或离线覆盖回滚 |
-| **私有化部署成本** | 单条 Docker Compose 命令拉起（PostgreSQL + Valkey + SeaweedFS） | 依赖庞大微服务集群与高内存占用 |
+| 对比维度 | **Online Edit Office（云协办公）** | ONLYOFFICE Docs (CE) | Collabora Online | kkFileView |
+| :--- | :--- | :--- | :--- | :--- |
+| **开源协议** | **MIT（740+ 依赖 100% MIT/Apache-2.0/BSD/ISC，CI 自动门禁）** | AGPLv3（商用闭源二开受限） | MPL-2.0（底层依赖 LibreOffice） | Apache-2.0 |
+| **闭源商业集成安全性** | **无传染风险，可自由嵌入商业 OA / ERP / SaaS** | 需购买商业授权 | 服务端可集成，二开内核受限于 MPL | 仅预览场景可用 |
+| **核心能力范围** | **Word + Excel + PPT + PDF 实时协同编辑 + 独立 URL 预览** | 全功能在线编辑（桌面级排版） | 全功能在线编辑（桌面级排版） | 仅单向文件预览（无协同编辑） |
+| **是否依赖 LibreOffice / JVM** | **否（纯 Node.js + 浏览器原生引擎，轻量秒启）** | 否（C++ 服务端渲染集群） | 是（LibreOffice 内核） | 是（Spring Boot JVM + LibreOffice） |
+| **无数据库 URL `iframe` 预览** | **内置 `/preview` 独立微服务 + HMAC 防篡改水印 + 防下载/打印锁** | 需配合业务回调与 Document Server | 需 WOPI 协议宿主 | 内置 URL 预览（转 PDF/HTML） |
+| **多人协同与安全机制** | **Yjs CRDT + 服务端二进制全帧 RBAC + Epoch 安全回滚** | 服务端会话协同 | 服务端 Tile 渲染协同 | 不支持 |
+| **AI Agent / MCP 生态** | **内置零依赖纯 MIT stdio MCP Server（`apps/mcp`）+ 离线智能变换** | 需外部插件 | 需外部集成 | 无 |
+
+> **选型透明说明**：若你需要 100% 桌面级 Word 复杂宏/VBA 执行或动态透视表刷新且可接受 AGPL/商业授权，ONLYOFFICE / Collabora 仍是成熟选择；若你优先看重 **零 GPL/AGPL 商用安全、免 LibreOffice 轻量部署、一行 `iframe` 接入内网预览、TypeScript 全栈可深度二开或 AI MCP 集成**，Online Edit Office 正是为此打造。
 
 ---
 
@@ -391,6 +398,25 @@ online-edit-office/
 ├── benchmarks/              # 四引擎多人并发压测、OOXML 还原度回归探针与协同收敛测试脚本
 └── docs/                    # 架构审计台账（PROJECT_AUDIT.md）、Apifox OpenAPI 规范与截图资源
 ```
+
+---
+
+## ❓ 常见问题（FAQ）
+
+### 1. Online Edit Office 可以无风险嵌入闭源商业 OA / ERP / SaaS 吗？
+**可以。** 本项目采用 MIT 协议开源，且仓库内置 CI 门禁 `npm run check:licenses` 自动扫描 `package-lock.json` 中全部 740+ 依赖包，确保 **零 GPL、零 AGPL、零 LGPL、零 SSPL**，可自由用于企业内部私有化部署或商业产品闭源二次开发。
+
+### 2. 可以只部署「URL 文件在线预览」模块替代 kkFileView 吗？
+**可以，且无需数据库和 LibreOffice。** 执行 `npm run build -w @online-office/shared-schema && npm run start:preview` 即可独立启动无状态预览微服务（端口 `4050`），业务前端仅需一行 `<iframe src="http://your-host:4120/preview?url=...">`（或使用防篡改不透明票据 `/preview?ticket=...`）即可在线预览 `.docx` / `.xlsx` / `.xlsm` / `.pptx` / `.pdf` / 图片，并支持动态防截屏水印、`download=0` 下载锁、`print=0` 打印锁与 Apifox OpenAPI 规范（`docs/apifox-preview-openapi.json`）。
+
+### 3. 完全断网的内网 / 政企隔离环境可以部署运行吗？
+**可以。** 全部引擎依赖（TipTap、Univer、PDF.js、pdf-lib、Hocuspocus、PostgreSQL、SeaweedFS）均为本地自托管，不依赖任何公网 SaaS 或云端转换接口；内置的 Tier-0 智能变换 100% 离线确定性执行，Tier-1 AI 建议默认关闭（`AI_ENABLED=false`）且支持 `AI_LOCAL_ONLY=true` 仅允许对接内网本地 Ollama。
+
+### 4. 如何将本项目接入 Claude / Cursor / Antigravity 等 AI Agent？
+项目在 `apps/mcp` 中内置了**零第三方依赖的纯 MIT stdio MCP Server**。执行 `npm run build:mcp` 后配置 `node apps/mcp/dist/index.js`，AI Agent 即可安全只读检索组织文档树（`office_list_org_tree`）、全文搜索（`office_search_docs`）、读取文档 Markdown（`office_read_doc`）、查看历史快照（`office_list_snapshots`），或按需开启 `MCP_READ_ONLY=0` 创建新文档与命名版本快照。
+
+### 5. Office 复杂文件导入导出保真度如何？遇到高级特性会怎样？
+本仓库内置自动化 OOXML 回归探针（`npm run test:office:fidelity`）与 Vitest 单测（32/32 通过），支持 Word 嵌套表格/合并单元格/多级列表/OMML 公式/DrawingML 文本框、Excel 60 套内置与自定义 `<dxf>` 表样式/结构化引用公式/条件格式与 `SUBTOTAL` 汇总行无损导出、PPT 9 级母版继承/原生 SVG 图表（含 `multiLvlStrCache` 与图例）/真椭圆与演讲备注、PDF `/Rotate` + `/CropBox` + 双模式导出。对于暂不可在线编辑的高级特性（如 VBA 宏、动态透视表刷新），系统会主动展示兼容性提示并提供一键「下载导入原件」。
 
 ---
 

@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://alvin0209.github.io/online-edit-office/sitemap.xml

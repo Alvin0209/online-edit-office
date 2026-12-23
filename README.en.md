@@ -6,16 +6,16 @@
 
 *Word Editor · Excel Spreadsheets (Web Worker Formulas + 10 MIT Templates) · PPT Vector Decks · PDF Reader & Annotator*
 
-[简体中文](./README.md) · [English](./README.en.md)
+[简体中文](./README.md) · [English](./README.en.md) · [llms.txt](./llms.txt)
 
 [![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-16A34A.svg?style=flat-square&logo=githubpages&logoColor=white)](https://alvin0209.github.io/online-edit-office/)
-[![Release](https://img.shields.io/badge/Release-v0.4.0-0EA5E9.svg?style=flat-square)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.4.1-0EA5E9.svg?style=flat-square)](https://github.com/Alvin0209/online-edit-office/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-permissive-license-matrix--acknowledgments)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6.svg?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Yjs CRDT](https://img.shields.io/badge/CRDT-Yjs%20%2B%20Hocuspocus-7C3AED.svg?style=flat-square)](https://yjs.dev/)
-[![PRs Welcome](https://img.shields.io/badge/PRs-Welcome-F59E0B.svg?style=flat-square)](#-contributing)
+[![PRs Welcome](https://img.shields.io/badge/PRs-Welcome-F59E0B.svg?style=flat-square)](./CONTRIBUTING.md)
 
 <p>
   <a href="https://alvin0209.github.io/online-edit-office/"><strong>🚀 Try Live Demo</strong></a> •
@@ -24,8 +24,9 @@
   <a href="#-architecture">Architecture</a> •
   <a href="#-stress-benchmarks">Benchmarks</a> •
   <a href="#-quick-start">Quick Start</a> •
+  <a href="#-frequently-asked-questions-faq">FAQ</a> •
   <a href="./CHANGELOG.md">Changelog</a> •
-  <a href="#-permissive-license-matrix--acknowledgments">Licenses & Credits</a>
+  <a href="./llms.txt">llms.txt</a>
 </p>
 
 <br />
@@ -42,13 +43,17 @@ Teams self-hosting collaborative document platforms often get trapped between **
 
 **Online Edit Office** is engineered end-to-end exclusively on **pure permissive open-source licenses (MIT / Apache-2.0 / BSD-3-Clause / ISC / PostgreSQL License)** — zero copyleft traps and zero commercial plugins — targeting **1:1 desktop office rendering fidelity and 60FPS multi-user responsiveness** out of the box.
 
-| Dimension | Online Edit Office | Typical AGPL / Commercial Suites |
-| :--- | :--- | :--- |
-| **License Freedom** | **100% Permissive (MIT / Apache-2.0 / BSD)** — safe for closed-source commercial embedding | AGPLv3 / SSPL viral obligations or paid seats |
-| **Suite Coverage** | **Word + Excel + PPT + PDF** unified in one CRDT monorepo | Fragmented multi-service integrations |
-| **UI Responsiveness** | Dedicated **Excel Formula Web Worker**, virtualized 100-page PDF, CSS `content-visibility` Word | Main-thread stalls on heavy sheets or long docs |
-| **Security & Rollback** | **Server-side Yjs binary namespace RBAC** + **Epoch-safe version rollback** | Client-side read-only flags & stale offline overwrites |
-| **Self-Hosting Footprint** | Single `docker compose` stack (PostgreSQL + Valkey + SeaweedFS) | Heavy JVM/C++ cluster overhead |
+| Dimension | **Online Edit Office** | ONLYOFFICE Docs (CE) | Collabora Online | kkFileView |
+| :--- | :--- | :--- | :--- | :--- |
+| **License** | **MIT (740+ deps 100% MIT/Apache-2.0/BSD/ISC, enforced in CI)** | AGPLv3 | MPL-2.0 (LibreOffice core) | Apache-2.0 |
+| **Closed-Source Commercial Embedding** | **Zero copyleft risk — safe to embed in commercial SaaS/OA/ERP** | Commercial license required | MPL copyleft on core modifications | Preview-only |
+| **Suite Capabilities** | **Word + Excel + PPT + PDF Real-Time CRDT + Stateless URL Preview** | Full collaborative office editing | Full collaborative office editing | Read-only file preview only |
+| **LibreOffice / JVM Required** | **No (Pure Node.js + Browser-native engines)** | No (C++ server rendering cluster) | Yes (LibreOffice backend) | Yes (Java Spring Boot + LibreOffice) |
+| **Zero-DB `iframe` URL Preview** | **Built-in `/preview` microservice + HMAC anti-tamper watermark & download/print locks** | Requires Document Server callback | Requires WOPI host integration | Built-in URL preview |
+| **Sync & Security Architecture** | **Yjs CRDT + Server-side binary wire-frame RBAC + Epoch-safe rollback** | Server session sync | Server tile rendering | N/A |
+| **AI Agent / MCP Integration** | **Built-in zero-dependency pure-MIT stdio MCP server (`apps/mcp`)** | External plugins | External integration | None |
+
+> **Honest Positioning**: If you require desktop-parity Word VBA macros or live Excel PivotTable refresh and can adopt AGPL or commercial licensing, ONLYOFFICE or Collabora remains strong. Choose **Online Edit Office** when you need **zero GPL/AGPL legal compliance**, **lightweight Node.js self-hosting without LibreOffice/JVM**, **one-line `iframe` intranet document preview with anti-tamper watermarks**, **full TypeScript customization**, or **built-in MCP AI agent tooling**.
 
 ---
 
@@ -383,6 +388,25 @@ online-edit-office/
 ├── benchmarks/              # Multi-engine load, fidelity probe & complex-data stress scripts
 └── docs/                    # Audit ledger (PROJECT_AUDIT.md), Apifox OpenAPI spec & screenshots
 ```
+
+---
+
+## ❓ Frequently Asked Questions (FAQ)
+
+### 1. Can I embed Online Edit Office in a closed-source commercial product without AGPL obligations?
+**Yes.** The repository is licensed under MIT, and our CI gate (`npm run check:licenses`) automatically audits all 740+ resolved packages in `package-lock.json` to guarantee **zero GPL, AGPL, LGPL, or SSPL** dependencies.
+
+### 2. Can I deploy ONLY the stateless URL preview module as a lightweight alternative to kkFileView?
+**Yes — with zero database and zero LibreOffice/JVM.** Run `npm run build -w @online-office/shared-schema && npm run start:preview` (port `4050`) and embed `<iframe src="http://your-host:4120/preview?url=...">` (or opaque server-issued `/preview?ticket=...` links) to render `.docx`, `.xlsx`, `.xlsm`, `.pptx`, `.pdf`, and images with anti-tamper diagonal watermarks, download/print locks, HTTP 206 Range streaming, and a ready-to-import OpenAPI 3.0.3 spec (`docs/apifox-preview-openapi.json`).
+
+### 3. Does Online Edit Office work in 100% air-gapped / intranet environments?
+**Yes.** All document engines, CRDT sync, PostgreSQL persistence, and SeaweedFS S3 storage run completely on-premise with zero external cloud calls. Tier-0 Smart Transforms are 100% deterministic offline, and Tier-1 AI proposals default to `AI_ENABLED=false` with `AI_LOCAL_ONLY=true` egress protection for local Ollama deployments.
+
+### 4. How do I connect AI coding agents (Claude, Cursor, Antigravity, etc.) via MCP?
+Online Edit Office includes a **zero-dependency pure-MIT stdio MCP server** in `apps/mcp`. Build it with `npm run build:mcp` and point your MCP client to `node apps/mcp/dist/index.js` for safe read-only workspace discovery (`office_list_org_tree`, `office_search_docs`, `office_read_doc`, `office_list_snapshots`, `office_list_excel_templates`) or opt-in write tools (`MCP_READ_ONLY=0`).
+
+### 5. How is OOXML rendering and round-trip fidelity verified?
+We maintain automated Vitest OOXML round-trip tests (32/32 passing) and SHA-256-pinned fixture regression probes (`npm run test:office:fidelity`) covering Word nested tables/OMML math/multi-level lists/DrawingML textboxes/zero mark bleeding, Excel 60 built-in + custom `<dxf>` table styles/structured formulas/`SUBTOTAL` preservation/DataBar export, PowerPoint 9-level master inheritance/native `multiLvlStrCache` charts/true ellipses/stretch backgrounds, and PDF `/Rotate` + `/CropBox` + dual annotation export. Non-editable legacy features (e.g., VBA macros) display honest compatibility notices with one-click original source download.
 
 ---
 

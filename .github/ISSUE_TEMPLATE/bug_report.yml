@@ -1,0 +1,46 @@
+name: Bug Report / 缺陷反馈
+description: Report a rendering fidelity issue, sync bug, export error, or deployment problem
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Affected Module / 涉及模块
+      options:
+        - Word (.docx)
+        - Excel (.xlsx / .xlsm)
+        - PowerPoint (.pptx)
+        - PDF (.pdf)
+        - Stateless URL Preview (/preview)
+        - Real-Time Sync / RBAC (Yjs / Hocuspocus)
+        - MCP Server (apps/mcp)
+        - Deployment / Docker / Infra
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Problem Description / 问题描述
+      placeholder: What happened vs. what you expected?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce / 复现步骤
+      placeholder: |
+        1. Open / import ...
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment & Evidence / 环境信息与截图
+      placeholder: |
+        - OS & Browser:
+        - Node.js version:
+        - Commit / Release tag:
+        - Screenshots or sanitized sample file (if applicable):

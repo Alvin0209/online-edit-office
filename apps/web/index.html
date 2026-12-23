@@ -3,7 +3,80 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>云协办公 · 纯宽松协议多人协同工作台</title>
+    <title>Online Edit Office · 云协办公 — 100% MIT/Apache-2.0 Collaborative Office Suite &amp; URL Preview</title>
+    <meta
+      name="description"
+      content="Online Edit Office (云协办公) is a 100% pure permissive open-source (MIT/Apache-2.0, zero GPL/AGPL) self-hosted collaborative office suite for Word, Excel, PowerPoint, and PDF with Web Worker formulas, Yjs CRDT real-time sync, stateless iframe URL preview, and a built-in MCP server."
+    />
+    <meta
+      name="keywords"
+      content="Online Edit Office,云协办公,collaborative office suite,ONLYOFFICE alternative,kkFileView alternative,MIT license,zero AGPL,Yjs,TipTap,Univer,PDF.js,self-hosted office,iframe file preview,DOCX,XLSX,PPTX,PDF,MCP server"
+    />
+    <meta name="author" content="Alvin0209" />
+    <meta name="robots" content="index, follow" />
+    <link rel="canonical" href="https://alvin0209.github.io/online-edit-office/" />
+    <link rel="alternate" type="text/plain" href="./llms.txt" title="Online Edit Office LLM Summary" />
+
+    <!-- OpenGraph / Social Share Card -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Online Edit Office · 云协办公" />
+    <meta property="og:title" content="Online Edit Office · 100% MIT/Apache-2.0 Collaborative Office Suite (Word/Excel/PPT/PDF)" />
+    <meta
+      property="og:description"
+      content="Self-hosted real-time collaborative Word, Excel, PPT &amp; PDF suite with zero GPL/AGPL risk, stateless iframe URL file preview (no LibreOffice/JVM), and a built-in pure-MIT MCP server."
+    />
+    <meta property="og:url" content="https://alvin0209.github.io/online-edit-office/" />
+    <meta property="og:image" content="https://alvin0209.github.io/online-edit-office/og-preview.png" />
+    <meta property="og:image:alt" content="Online Edit Office collaborative workspace showing Word, Excel, PPT, and PDF engines" />
+    <meta property="og:locale" content="zh_CN" />
+    <meta property="og:locale:alternate" content="en_US" />
+
+    <!-- Twitter / X Card -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Online Edit Office — Zero-AGPL Open-Source Office Suite &amp; URL Preview" />
+    <meta
+      name="twitter:description"
+      content="Pure MIT/Apache-2.0 collaborative Word, Excel, PowerPoint &amp; PDF workspace built with Yjs, TipTap, Univer, and PDF.js. Try live in browser."
+    />
+    <meta name="twitter:image" content="https://alvin0209.github.io/online-edit-office/og-preview.png" />
+
+    <!-- JSON-LD Structured Data for Search Engines & AI Discovery -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Online Edit Office",
+        "alternateName": "云协办公",
+        "applicationCategory": "BusinessApplication",
+        "applicationSubCategory": "Collaborative Office Suite",
+        "operatingSystem": "Web, Linux, Windows, macOS, Docker",
+        "softwareVersion": "0.4.1",
+        "url": "https://alvin0209.github.io/online-edit-office/",
+        "codeRepository": "https://github.com/Alvin0209/online-edit-office",
+        "license": "https://opensource.org/licenses/MIT",
+        "isAccessibleForFree": true,
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "description": "100% pure permissive open-source (MIT/Apache-2.0, zero GPL/AGPL) self-hosted real-time collaborative office suite for Word (.docx), Excel (.xlsx), PowerPoint (.pptx), and PDF with stateless iframe URL preview and a built-in pure-MIT MCP server.",
+        "featureList": [
+          "Real-time collaborative Word (.docx) editor with A4 layout, outline, nested tables, and OOXML import/export",
+          "High-performance Excel (.xlsx) spreadsheet with dedicated Web Worker formula engine and 10 MIT templates",
+          "Vector PowerPoint (.pptx) editor with master inheritance, native SVG charts, and F5 fullscreen presentation",
+          "Virtualized multi-page PDF reader with collaborative highlights, ink, sticky notes, and dual export",
+          "Zero-database stateless URL iframe preview module with anti-tamper dynamic watermarks (kkFileView alternative without LibreOffice)",
+          "Zero-dependency pure-MIT stdio MCP server for AI agents"
+        ],
+        "screenshot": "https://alvin0209.github.io/online-edit-office/og-preview.png",
+        "author": {
+          "@type": "Person",
+          "name": "Alvin0209",
+          "url": "https://github.com/Alvin0209"
+        }
+      }
+    </script>
     <style>
       html, body, #root { margin: 0; padding: 0; height: 100%; font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif; }
       .boot-shell { display: flex; height: 100vh; width: 100vw; overflow: hidden; background: #f1f5f9; }

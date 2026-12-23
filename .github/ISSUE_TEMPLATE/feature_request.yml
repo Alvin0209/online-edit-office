@@ -1,0 +1,19 @@
+name: Feature Request / 功能建议
+description: Propose a new editor capability, OOXML feature, preview option, or MCP tool
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: usecase
+    attributes:
+      label: Use Case / 使用场景
+      placeholder: Describe the problem or enterprise workflow this feature would solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution / 建议方案
+      placeholder: How should it work? Any constraints on pure permissive licenses (MIT / Apache-2.0 / BSD)?
+    validations:
+      required: true

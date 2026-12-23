@@ -4,6 +4,29 @@ All notable changes to **Online Edit Office** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-23
+
+### Fixed — Four-Engine OOXML Rendering & Round-Trip Fidelity Audit
+- **Excel Export Crash & Formula Fidelity (`UniverSheetPane.tsx`, `xlsx-importer.ts`)**:
+  - Fixed P0 runtime crash (`Cannot read properties of undefined (reading 'forEach')`) when exporting workbooks containing DataBar conditional formatting rules by emitting valid `cfvo` bounds & color metadata for ExcelJS `DataBarRuleXform`.
+  - Fixed structured table export (`ws.addTable` with `totalsRow: true`) overwriting and blanking out `SUBTOTAL(109, ...)` totals row formulas, and preserved raw numeric cached formula results instead of formatted display strings (`20/20` formulas on stress matrix + `24/24` on Vertex42 BOM `Example` sheet verified 100% exact).
+  - Fixed OOXML `<dxf><fill><patternFill><bgColor/></patternFill></fill></dxf>` parsing when Excel omits `patternType` on custom table styles and conditional formatting rules.
+- **PowerPoint Chart, Ellipse & Background Fidelity (`pptx-importer.ts`, `SlideSurface.tsx`)**:
+  - Added `<c:multiLvlStrCache>` parsing in `parseChartXml()` so PowerPoint/PptxGenJS multi-level category axes retain real labels (`Word / Excel / PPT / PDF`) instead of degrading to `1, 2, 3, 4` (`100%` text recall across all 5 PPTX audit decks).
+  - Rendered vertical column/line/area SVG chart legends and implemented Microsoft Office's auto-minimum value axis scaling rule when tightly clustered positive series omit `<c:min>`.
+  - Removed hardcoded `borderRadius: 9999` on `ellipse` shapes and prioritized `shapeKind === 'ellipse' ? '50%'` in `SlideSurface`, restoring true mathematical ellipses instead of stadium/pill shapes.
+  - Changed slide & shape background image sizing from CSS `cover` to `100% 100%` matching ECMA-376 `<a:stretch><a:fillRect/>` (lifting full-bleed background slide AA visual match from `76.02%` to `96.19%` and SSIM from `0.7867` to `0.9206`).
+- **Word Mark Bleeding, Nested Tables, OMML, Lists & Print Safety (`docx-importer.ts`, `wordExtensions.ts`, `styles.css`)**:
+  - Fixed Yjs `Y.XmlText` inline mark bleeding (`strike`, `highlight`, `italic`, `color`, `link` leaking across subsequent plain runs) by explicitly inserting `null` format-stop attributes for cleared mark keys.
+  - Added recursive nested table parsing (`w:tbl` inside `w:tc`) with per-side CSS cell borders (`double`, `dashed`, `dotted`, `solid`), inline OMML math (`<m:oMath>`) extraction, DrawingML textbox (`<w:txbxContent>`) extraction (preferring `<mc:Choice>` over `<mc:Fallback>`), multi-level `w:ilvl` list trees with `listStyleType` (`lower-alpha`, `upper-alpha`, `roman`, `bullet`), style-inherited `pageBreakBefore`, paragraph shading/bottom borders, and document header/footer/footnote rendering.
+  - Added `@media print` override forcing `content-visibility: visible !important` on `.ProseMirror > *` so off-screen blocks are never omitted when printing or saving to PDF.
+- **Regression Coverage (`apps/api/src/__tests__/ooxml-roundtrip.test.ts`)**: Added 3 targeted OOXML regression suites covering Word mark non-bleeding/nested tables/OMML/multi-level lists, PPTX `multiLvlStrCache`/ellipses, and XLSX `<dxf>` custom table fills (`32/32` Vitest tests + `7/7` SHA-256 fixtures passing).
+
+### Added — Discoverability, GEO/SEO & Community Standards
+- Added [`llms.txt`](./llms.txt) (mirrored to `apps/web/public/llms.txt`), `robots.txt`, `sitemap.xml`, OpenGraph preview image (`og-preview.png`), and bilingual SEO + `JSON-LD (SoftwareApplication)` structured metadata in `apps/web/index.html`.
+- Expanded `README.md` and `README.en.md` with an objective 4-way comparison matrix (`ONLYOFFICE` / `Collabora` / `kkFileView`) and high-intent FAQs.
+- Added `CONTRIBUTING.md`, `SECURITY.md`, and structured GitHub Issue templates (`.github/ISSUE_TEMPLATE/`).
+
 ## [0.4.0] - 2026-12-22
 
 ### Security & Collaboration Durability (Pillars A & B)

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions / 社区讨论与接入交流
+    url: https://github.com/Alvin0209/online-edit-office/discussions
+    about: Ask deployment, iframe preview integration, or architecture questions
+  - name: Live Browser Demo / 在线免部署体验
+    url: https://alvin0209.github.io/online-edit-office/
+    about: Try Word, Excel, PPT, and PDF directly in your browser
