@@ -1023,7 +1023,7 @@ function PdfAnnotatorPaneImpl({
   useEffect(() => {
     const layers = ydoc.getMap(YDOC_ROOTS.PDF_LAYERS);
     const um = new Y.UndoManager(layers, {
-      trackedOrigins: new Set(['local-pdf']),
+      trackedOrigins: new Set(['local-pdf', 'local-smart-transform']),
     });
     undoManagerRef.current = um;
 

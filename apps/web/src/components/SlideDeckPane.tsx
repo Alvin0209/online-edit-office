@@ -280,7 +280,7 @@ function SlideDeckPaneImpl({
   useEffect(() => {
     const slidesRoot = ydoc.getMap(YDOC_ROOTS.SLIDES);
     const um = new Y.UndoManager(slidesRoot, {
-      trackedOrigins: new Set(['local-slide']),
+      trackedOrigins: new Set(['local-slide', 'local-smart-transform']),
     });
     undoManagerRef.current = um;
 

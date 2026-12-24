@@ -25,6 +25,7 @@ import {
   pool,
   recordMcpAuditLog,
 } from './db.js';
+import { buildAgentSystemPrompt } from './ai-skills.js';
 
 export type McpScope =
   | 'read'
@@ -1323,6 +1324,11 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
 
   const MCP_PROMPTS = [
     {
+      name: 'online_office_master_skill',
+      description: 'Complete domain Skill instructions for operating Online Edit Office (Document Title vs Sheet Tab rules, A1 formulas, Word/PPT/PDF ops, and safe workflows).',
+      arguments: [{ name: 'docType', description: 'Optional focus type: sheet | doc | slide | pdf', required: false }],
+    },
+    {
       name: 'sheet_financial_audit',
       description: 'Audit an Excel spreadsheet for formula errors (#REF!/#DIV/0!), missing totals, and anomalous values.',
       arguments: [{ name: 'docId', description: 'Target Excel document UUID', required: true }],
@@ -1596,6 +1602,24 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
       case 'prompts/get': {
         const name = isPlainObj(rpc.params) && typeof rpc.params.name === 'string' ? rpc.params.name : '';
         const pArgs = isPlainObj(rpc.params) && isPlainObj(rpc.params.arguments) ? rpc.params.arguments : {};
+        if (name === 'online_office_master_skill') {
+          const dt =
+            pArgs.docType === 'doc' || pArgs.docType === 'slide' || pArgs.docType === 'pdf'
+              ? pArgs.docType
+              : 'sheet';
+          return ok({
+            description: 'Online Edit Office Master Domain Skill Prompt',
+            messages: [
+              {
+                role: 'user',
+                content: {
+                  type: 'text',
+                  text: buildAgentSystemPrompt(dt),
+                },
+              },
+            ],
+          });
+        }
         if (name === 'sheet_financial_audit') {
           return ok({
             description: 'Audit an Excel spreadsheet for formula errors and anomalies.',

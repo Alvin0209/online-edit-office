@@ -2,12 +2,18 @@ import { useEffect, useState } from 'react';
 import {
   type DocRole,
   type DocType,
+  type PdfToolOperation,
   type SheetToolOperation,
+  type SlideToolOperation,
   SlidesYjsModel,
   UniverYjsModel,
+  type WordToolOperation,
+  type WorkspaceToolAction,
   YDOC_ROOTS,
+  applyPdfOperations,
   applySheetOperations,
-  extractPlainTextExcerpt,
+  applySlideOperations,
+  applyWordOperations,
 } from '@online-office/shared-schema';
 import * as Y from 'yjs';
 import {
@@ -22,11 +28,13 @@ import {
   Loader2,
   Lock,
   Plug,
+  RotateCcw,
   Settings2,
   Sigma,
   Sparkles,
   Wand2,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   type AiProviderConfig,
@@ -41,10 +49,15 @@ interface SmartTransformDrawerProps {
   ydoc: Y.Doc;
   docId: string;
   docType: DocType;
+  documentTitle: string;
   docEpoch: number;
   role: DocRole;
   userId: string;
+  userName?: string;
   activeSheetSelection?: { sheetId: string; sheetName: string; rangeA1: string } | null;
+  onDocumentTitleChanged?: (newTitle: string) => void;
+  onWorkspaceMutated?: () => void;
+  onOpenNewDoc?: (newDocId: string) => void;
   onOpenMcpModal?: () => void;
   onClose: () => void;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
@@ -58,8 +71,12 @@ interface PendingProposal {
   affectedRanges?: string[];
   isHighRisk?: boolean;
   capturedEpoch: number;
-  capturedStateHash: string;
-  apply: () => string;
+  apply: () => Promise<string> | string;
+}
+
+interface ChatHistoryEntry {
+  role: 'user' | 'assistant';
+  content: string;
 }
 
 const BYOK_STORAGE_KEY = 'online_office_ai_byok_config_v1';
@@ -122,22 +139,29 @@ const FALLBACK_PRESETS: AiProviderPreset[] = [
   },
 ];
 
-const QUICK_SHEET_PROMPTS = [
-  '为当前表格在表尾自动添加合计行与占比公式，并加粗表头居中冻结首行',
-  '按分类列新建一张动态 SUMIF 汇总工作表，全部使用活公式不要硬编码',
-  '检查并修复表格中的公式错误（#REF!/#DIV/0!），并美化表头背景色',
-  '清理多余重复行，并按主要金额/数值列降序排列',
-];
-
-function computeDocFingerprint(ydoc: Y.Doc): string {
-  const sv = Y.encodeStateVector(ydoc);
-  let h = 2166136261;
-  for (let i = 0; i < sv.length; i++) {
-    h ^= sv[i];
-    h = Math.imul(h, 16777619);
-  }
-  return `${sv.length}:${(h >>> 0).toString(36)}`;
-}
+const QUICK_PROMPTS_BY_TYPE: Record<DocType, string[]> = {
+  sheet: [
+    '表头加粗标浅蓝居中、冻结表头行，并自动调整列宽',
+    '在表尾自动添加动态 SUM 合计行与占比公式',
+    '新建「数据摘要」工作表，用跨表公式汇总核心指标',
+    '排查公式错误（#REF!/#DIV/0!）并给出修复方案',
+  ],
+  doc: [
+    '提炼全文核心要点，在文档开头插入执行摘要',
+    '在末尾补充一份标准里程碑行动计划表格',
+    '自动生成章节目录并清理全文多余空行',
+    '润色并扩充当前文档的总结与风险控制章节',
+  ],
+  slide: [
+    '新增一页「核心结论与下一步计划」总结幻灯片',
+    '为第 1 页补充专业演讲者备注与亮点卡片',
+    '基于现有幻灯片提炼 3 条管理层汇报要点并新增一页',
+  ],
+  pdf: [
+    '在第 1 页顶部添加一条中文审阅便利贴，提醒核对关键条款',
+    '总结当前已有的全部协同批注并列出待办事项',
+  ],
+};
 
 function uint8ToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -196,42 +220,58 @@ function loadSavedByok(): SavedByokState {
 }
 
 /**
- * Enterprise-Safe Smart Transform & Multi-Model AI Spreadsheet Copilot Drawer:
- *  - Tier 0 (Always-On Offline Deterministic Transforms): ZERO external APIs, works air-gapped.
- *  - Tier 1 (Multi-Model BYOK / Local Ollama Spreadsheet ReAct Agent):
- *      Supports OpenAI / DeepSeek / Qwen / Gemini / Claude / Zhipu / Kimi / Ollama,
- *      A1 coordinate Tool Calling, Schema-Only privacy mode, SSE reasoning trace,
- *      Dry-Run Diff preview, Stale-Epoch guard, Auto-Backup snapshot & single-step Ctrl+Z undo.
+ * Unified Full-Suite AI Copilot & Offline Smart Transform Drawer (v0.5.1):
+ *  - Controls Excel (A1 ops + live Univer replay), Word, PPT, PDF, AND Workspace actions
+ *    (rename document, move to org folder, create new doc, create snapshot, cross-doc reading).
+ *  - Multi-turn chat memory, built-in domain Skill prompt, SSE reasoning trace, Dry-Run validation
+ *    with self-correction, Schema-Only privacy toggle, optional auto-apply, and Ctrl+Z undo.
  */
 export function SmartTransformDrawer({
   ydoc,
   docId,
   docType,
+  documentTitle,
   docEpoch,
   role,
   userId,
+  userName = '协作者',
   activeSheetSelection,
+  onDocumentTitleChanged,
+  onWorkspaceMutated,
+  onOpenNewDoc,
   onOpenMcpModal,
   onClose,
   onNotify,
 }: SmartTransformDrawerProps) {
-  const canEdit = role === 'owner' || role === 'editor';
+  const canEdit = role === 'owner' || role === 'editor' || (docType === 'pdf' && role === 'commenter');
   const [aiStatus, setAiStatus] = useState<AiStatusResponse | null>(null);
   const [byok, setByok] = useState<SavedByokState>(() => loadSavedByok());
   const [showModelConfig, setShowModelConfig] = useState<boolean>(() => !loadSavedByok().apiKey);
   const [privacyMode, setPrivacyMode] = useState<'full' | 'schema_only'>('full');
+  const [autoApply, setAutoApply] = useState(false);
   const [autoBackupOnHighRisk, setAutoBackupOnHighRisk] = useState(true);
   const [testingConn, setTestingConn] = useState(false);
   const [connBadge, setConnBadge] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [instruction, setInstruction] = useState('');
+  const [chatHistory, setChatHistory] = useState<ChatHistoryEntry[]>([]);
   const [proposing, setProposing] = useState(false);
+  const [applying, setApplying] = useState(false);
   const [traceSteps, setTraceSteps] = useState<SheetAgentTraceStep[]>([]);
   const [assistantReply, setAssistantReply] = useState<string | null>(null);
   const [proposal, setProposal] = useState<PendingProposal | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const presets = aiStatus?.presets && aiStatus.presets.length > 0 ? aiStatus.presets : FALLBACK_PRESETS;
+
+  // Reset conversation context when switching documents
+  useEffect(() => {
+    setChatHistory([]);
+    setTraceSteps([]);
+    setAssistantReply(null);
+    setProposal(null);
+    setErrorMsg(null);
+  }, [docId]);
 
   useEffect(() => {
     try {
@@ -300,120 +340,255 @@ export function SmartTransformDrawer({
     setErrorMsg(null);
     try {
       const res = await api.testAiConnection(userId, getEffectiveProviderOverride());
-      setConnBadge({
-        ok: true,
-        text: `已连通 ${res.model}（${res.latencyMs}ms）`,
-      });
+      setConnBadge({ ok: true, text: `已连通 ${res.model}（${res.latencyMs}ms）` });
       onNotify(`模型 ${res.model} 连通测试成功（${res.latencyMs}ms）`, 'success');
     } catch (err) {
-      const msg = (err as Error).message || '连通测试失败';
-      setConnBadge({ ok: false, text: msg });
+      setConnBadge({ ok: false, text: (err as Error).message || '连通测试失败' });
     } finally {
       setTestingConn(false);
+    }
+  };
+
+  // ==================== Execute Workspace + Suite Plan ====================
+  const executeStagedPlan = async (plan: {
+    workspaceActions: WorkspaceToolAction[];
+    sheetOps: SheetToolOperation[];
+    wordOps: WordToolOperation[];
+    slideOps: SlideToolOperation[];
+    pdfOps: PdfToolOperation[];
+    isHighRisk: boolean;
+    summary: string;
+  }): Promise<string> => {
+    const doneMessages: string[] = [];
+
+    if (plan.isHighRisk && autoBackupOnHighRisk) {
+      try {
+        await api.createNamedSnapshot(userId, docId, 'AI 批量操作前自动备份', plan.summary);
+      } catch {
+        // non-blocking
+      }
+    }
+
+    // 1. Apply CRDT document operations locally (single undoable transaction -> instant live UI + collab broadcast!)
+    if (plan.sheetOps.length > 0) {
+      const res = applySheetOperations(ydoc, plan.sheetOps, {
+        dryRun: false,
+        origin: 'local-smart-transform',
+      });
+      doneMessages.push(res.summaryLines.join('；'));
+    }
+    if (plan.wordOps.length > 0) {
+      const res = applyWordOperations(ydoc, plan.wordOps, {
+        dryRun: false,
+        origin: 'local-smart-transform',
+      });
+      doneMessages.push(res.summaryLines.join('；'));
+    }
+    if (plan.slideOps.length > 0) {
+      const res = applySlideOperations(ydoc, plan.slideOps, {
+        dryRun: false,
+        origin: 'local-smart-transform',
+      });
+      doneMessages.push(res.summaryLines.join('；'));
+    }
+    if (plan.pdfOps.length > 0) {
+      const res = applyPdfOperations(ydoc, plan.pdfOps, {
+        authorId: userId,
+        authorName: `${userName} (AI)`,
+        dryRun: false,
+        origin: 'local-smart-transform',
+      });
+      doneMessages.push(res.summaryLines.join('；'));
+    }
+
+    // 2. Apply Workspace REST actions (rename document, move to org folder, create new doc, create snapshot)
+    let createdDocIdToOpen: string | null = null;
+    for (const act of plan.workspaceActions) {
+      if (act.action === 'rename_document') {
+        await api.updateDoc(userId, docId, { title: act.title });
+        ydoc.transact(() => {
+          ydoc.getMap(YDOC_ROOTS.META).set('title', act.title);
+        }, 'local-smart-transform');
+        onDocumentTitleChanged?.(act.title);
+        onWorkspaceMutated?.();
+        doneMessages.push(`文件已重命名为「${act.title}」`);
+      } else if (act.action === 'move_document') {
+        await api.updateDoc(userId, docId, {
+          parentFolderId: act.parentFolderId,
+          forceMove: true,
+        });
+        onWorkspaceMutated?.();
+        doneMessages.push(
+          act.parentFolderId ? `已归档至「${act.orgName || '目标部门'}」` : '已设为未归类',
+        );
+      } else if (act.action === 'create_document') {
+        const created = await api.createDoc(userId, {
+          docType: act.docType,
+          title: act.title,
+          templateId: act.templateId,
+          parentFolderId: act.parentFolderId ?? null,
+        });
+        createdDocIdToOpen = created.id;
+        onWorkspaceMutated?.();
+        doneMessages.push(`已新建文档「${created.title}」`);
+      } else if (act.action === 'create_snapshot') {
+        const snap = await api.createNamedSnapshot(userId, docId, act.label, act.description);
+        doneMessages.push(`已创建快照 v${snap.versionNo}`);
+      }
+    }
+
+    if (createdDocIdToOpen && onOpenNewDoc && plan.sheetOps.length === 0 && plan.wordOps.length === 0 && plan.slideOps.length === 0) {
+      onOpenNewDoc(createdDocIdToOpen);
+    }
+
+    return doneMessages.length > 0 ? `已应用：${doneMessages.join('；')}` : '已完成 AI 操作';
+  };
+
+  // ==================== Unified Multi-Suite AI Agent Call ====================
+  const handleRunAgent = async () => {
+    const trimmed = instruction.trim();
+    if (!trimmed || proposing) return;
+    setProposing(true);
+    setErrorMsg(null);
+    setProposal(null);
+    setAssistantReply(null);
+    setTraceSteps([]);
+
+    try {
+      const stateV2 = Y.encodeStateAsUpdateV2(ydoc);
+      const yjsStateV2Base64 = stateV2.byteLength <= 4 * 1024 * 1024 ? uint8ToBase64(stateV2) : undefined;
+
+      const res = await api.runSheetAgentStream(
+        userId,
+        {
+          docId,
+          docType,
+          documentTitle,
+          instruction: trimmed,
+          history: chatHistory.slice(-6),
+          activeSheetName: liveSheetName ?? activeSheetSelection?.sheetName,
+          selectedRangeA1: activeSheetSelection
+            ? `${liveSheetName ?? activeSheetSelection.sheetName}!${activeSheetSelection.rangeA1}`
+            : undefined,
+          privacyMode,
+          provider: getEffectiveProviderOverride(),
+          yjsStateV2Base64,
+        },
+        (step) => {
+          setTraceSteps((prev) => [...prev, step]);
+        },
+      );
+
+      setAssistantReply(res.assistantMessage);
+      setChatHistory((prev) => [
+        ...prev.slice(-8),
+        { role: 'user', content: trimmed },
+        { role: 'assistant', content: res.assistantMessage || res.summary },
+      ]);
+      setInstruction('');
+
+      const sheetOps = res.operations ?? [];
+      const wordOps = res.wordOperations ?? [];
+      const slideOps = res.slideOperations ?? [];
+      const pdfOps = res.pdfOperations ?? [];
+      const workspaceActions = res.workspaceActions ?? [];
+      const hasAnyChanges =
+        sheetOps.length > 0 ||
+        wordOps.length > 0 ||
+        slideOps.length > 0 ||
+        pdfOps.length > 0 ||
+        workspaceActions.length > 0;
+
+      if (hasAnyChanges) {
+        const diff = res.diffPreview;
+        const planData = {
+          workspaceActions,
+          sheetOps,
+          wordOps,
+          slideOps,
+          pdfOps,
+          isHighRisk: Boolean(res.isHighRisk || diff?.isHighRisk),
+          summary: res.summary,
+        };
+
+        if (autoApply && !planData.isHighRisk) {
+          const msg = await executeStagedPlan(planData);
+          onNotify(msg, 'success');
+        } else {
+          const previewLines: string[] = [
+            ...(res.summaryLines ?? diff?.summaryLines ?? []).map((l) => `• ${l}`),
+            ...(diff?.cellDiffs ?? [])
+              .slice(0, 12)
+              .map((d) => `${d.sheetName}!${d.ref}: ${d.before} → ${d.after}`),
+          ];
+          setProposal({
+            source: 'llm',
+            title: `AI 执行计划（${res.model}）`,
+            summary: res.summary,
+            previewLines: previewLines.length > 0 ? previewLines : ['已规划结构化文档操作'],
+            affectedRanges: diff?.affectedRanges,
+            isHighRisk: planData.isHighRisk,
+            capturedEpoch: docEpoch,
+            apply: () => executeStagedPlan(planData),
+          });
+        }
+      }
+    } catch (err) {
+      setErrorMsg((err as Error).message || 'AI 代理执行失败');
+    } finally {
+      setProposing(false);
     }
   };
 
   // ==================== Tier 0 Offline Deterministic Transforms ====================
   const buildWordTocProposal = () => {
     setErrorMsg(null);
-    const frag = ydoc.getXmlFragment(YDOC_ROOTS.PROSEMIRROR);
-    const headings: Array<{ level: number; text: string }> = [];
-    for (let i = 0; i < frag.length; i++) {
-      const node = frag.get(i);
-      if (node instanceof Y.XmlElement && node.nodeName === 'heading') {
-        let collected = '';
-        for (let j = 0; j < node.length; j++) {
-          const ch = node.get(j);
-          if (ch instanceof Y.XmlText) collected += ch.toString();
-        }
-        const trimmed = collected.trim();
-        if (trimmed) {
-          headings.push({ level: Number(node.getAttribute('level') ?? 1), text: trimmed });
-        }
-      }
-    }
-    if (headings.length === 0) {
-      setErrorMsg('当前文档未检测到 H1/H2/H3 标题，请先添加章节标题后再生成目录。');
-      return;
-    }
-
-    const capturedStateHash = computeDocFingerprint(ydoc);
-    setProposal({
-      source: 'offline',
-      title: '在文档顶部生成章节目录（TOC）',
-      summary: `扫描到 ${headings.length} 个章节标题，将在文档开头插入结构化目录清单（支持 Ctrl+Z 一键撤销）`,
-      previewLines: headings.slice(0, 12).map((h) => `${'  '.repeat(Math.max(0, h.level - 1))}• ${h.text}`),
-      capturedEpoch: docEpoch,
-      capturedStateHash,
-      apply: () => {
-        ydoc.transact(() => {
-          const tocHeading = new Y.XmlElement('heading');
-          tocHeading.setAttribute('level', 2 as unknown as string);
-          tocHeading.insert(0, [new Y.XmlText('目录导航')]);
-          const list = new Y.XmlElement('bulletList');
-          const items = headings.map((h) => {
-            const li = new Y.XmlElement('listItem');
-            const p = new Y.XmlElement('paragraph');
-            const prefix = h.level > 1 ? `${'　'.repeat(h.level - 1)}` : '';
-            p.insert(0, [new Y.XmlText(`${prefix}${h.text}`)]);
-            li.insert(0, [p]);
-            return li;
+    try {
+      const dry = applyWordOperations(ydoc, [{ op: 'generate_toc' }], { dryRun: true });
+      setProposal({
+        source: 'offline',
+        title: '在文档顶部生成章节目录（TOC）',
+        summary: dry.summaryLines.join('；'),
+        previewLines: dry.summaryLines,
+        capturedEpoch: docEpoch,
+        apply: () => {
+          const res = applyWordOperations(ydoc, [{ op: 'generate_toc' }], {
+            dryRun: false,
+            origin: 'local-smart-transform',
           });
-          list.insert(0, items);
-          const hr = new Y.XmlElement('horizontalRule');
-          frag.insert(0, [tocHeading, list, hr]);
-        }, 'local-smart-transform');
-        return `已在文档开头插入 ${headings.length} 条目录导航`;
-      },
-    });
+          return res.summaryLines.join('；');
+        },
+      });
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
   };
 
   const buildWordCleanupProposal = () => {
     setErrorMsg(null);
-    const frag = ydoc.getXmlFragment(YDOC_ROOTS.PROSEMIRROR);
-    const removableIndices: number[] = [];
-    let consecutiveEmpty = 0;
-    for (let i = 0; i < frag.length; i++) {
-      const node = frag.get(i);
-      if (node instanceof Y.XmlElement && node.nodeName === 'paragraph') {
-        let txt = '';
-        for (let j = 0; j < node.length; j++) {
-          const ch = node.get(j);
-          if (ch instanceof Y.XmlText) txt += ch.toString();
-        }
-        if (txt.trim().length === 0) {
-          consecutiveEmpty++;
-          if (consecutiveEmpty > 1) removableIndices.push(i);
-        } else {
-          consecutiveEmpty = 0;
-        }
-      } else {
-        consecutiveEmpty = 0;
+    try {
+      const dry = applyWordOperations(ydoc, [{ op: 'cleanup_empty_lines' }], { dryRun: true });
+      if (dry.summaryLines[0]?.includes('清理 0 处')) {
+        setErrorMsg('当前文档排版整洁，未发现连续多余空行。');
+        return;
       }
+      setProposal({
+        source: 'offline',
+        title: '清理多余连续空行',
+        summary: dry.summaryLines.join('；'),
+        previewLines: dry.summaryLines,
+        capturedEpoch: docEpoch,
+        apply: () => {
+          const res = applyWordOperations(ydoc, [{ op: 'cleanup_empty_lines' }], {
+            dryRun: false,
+            origin: 'local-smart-transform',
+          });
+          return res.summaryLines.join('；');
+        },
+      });
+    } catch (err) {
+      setErrorMsg((err as Error).message);
     }
-    if (removableIndices.length === 0) {
-      setErrorMsg('当前文档排版整洁，未发现连续多余空行。');
-      return;
-    }
-
-    const capturedStateHash = computeDocFingerprint(ydoc);
-    setProposal({
-      source: 'offline',
-      title: '清理多余连续空行',
-      summary: `检测到 ${removableIndices.length} 个多余连续空段落，清理后将保持段落紧凑清晰`,
-      previewLines: [`将合并压缩 ${removableIndices.length} 处多余空白段落，保留所有正文、表格与图片。`],
-      capturedEpoch: docEpoch,
-      capturedStateHash,
-      apply: () => {
-        ydoc.transact(() => {
-          for (let i = removableIndices.length - 1; i >= 0; i--) {
-            const idx = removableIndices[i];
-            if (idx < frag.length) frag.delete(idx, 1);
-          }
-        }, 'local-smart-transform');
-        return `已清理 ${removableIndices.length} 处多余空行`;
-      },
-    });
   };
 
   const buildSheetTrimProposal = () => {
@@ -454,16 +629,14 @@ export function SmartTransformDrawer({
       return;
     }
 
-    const capturedStateHash = computeDocFingerprint(ydoc);
     setProposal({
       source: 'offline',
       title: `清洗「${sheet.name}」首尾空白字符`,
-      summary: `检测到 ${fixes.length} 个单元格含多余空格或不可见换行空白，将保留原有单元格样式一次性清洗`,
+      summary: `检测到 ${fixes.length} 个单元格含多余空格，将保留原样式一次性清洗`,
       previewLines: fixes
         .slice(0, 10)
         .map((f) => `${colLetters(f.col)}${f.row + 1}: "${f.before}" → "${f.after}"`),
       capturedEpoch: docEpoch,
-      capturedStateHash,
       apply: () => {
         model.setRangeCells(
           sid,
@@ -526,14 +699,12 @@ export function SmartTransformDrawer({
         };
       }),
     ];
-    const capturedStateHash = computeDocFingerprint(ydoc);
     setProposal({
       source: 'offline',
       title: `为「${sheet.name}」追加动态 SUM 汇总行`,
       summary: `将在第 ${targetRow + 1} 行自动写入 ${cols.length} 个动态汇总公式（支持 Ctrl+Z 撤销）`,
       previewLines: updates.slice(0, 10).map((u) => `${colLetters(u.col)}${u.row + 1}: ${u.cell.f ?? u.cell.v}`),
       capturedEpoch: docEpoch,
-      capturedStateHash,
       apply: () => {
         model.setRangeCells(sid, updates, 'local-smart-transform');
         return `已在第 ${targetRow + 1} 行追加 ${cols.length} 列 SUM 汇总公式`;
@@ -556,176 +727,27 @@ export function SmartTransformDrawer({
       return;
     }
     const targetX = Math.max(48, Math.round(Math.min(...editableEls.map((e) => e.x))));
-    const capturedStateHash = computeDocFingerprint(ydoc);
     setProposal({
       source: 'offline',
       title: '左对齐首张幻灯片内容元素',
       summary: `将「${first.title || '第 1 页'}」中 ${editableEls.length} 个元素统一左对齐至 x=${targetX}px 基准线`,
       previewLines: editableEls.slice(0, 8).map((e) => `${e.type} (${Math.round(e.x)}px → ${targetX}px)`),
       capturedEpoch: docEpoch,
-      capturedStateHash,
       apply: () => {
         ydoc.transact(() => {
           for (const el of editableEls) {
             model.updateElement(first.id, el.id, { x: targetX });
           }
-        }, 'local-slide');
+        }, 'local-smart-transform');
         return `已将 ${editableEls.length} 个元素对齐至 x=${targetX}px`;
       },
     });
   };
 
-  // ==================== Tier 1 Multi-Model AI Execution ====================
-  const handleRunSheetAgent = async () => {
-    const trimmed = instruction.trim();
-    if (!trimmed || proposing) return;
-    setProposing(true);
-    setErrorMsg(null);
-    setProposal(null);
-    setAssistantReply(null);
-    setTraceSteps([]);
-
-    try {
-      const capturedStateHash = computeDocFingerprint(ydoc);
-      const stateV2 = Y.encodeStateAsUpdateV2(ydoc);
-      const yjsStateV2Base64 = stateV2.byteLength <= 4 * 1024 * 1024 ? uint8ToBase64(stateV2) : undefined;
-
-      const res = await api.runSheetAgentStream(
-        userId,
-        {
-          docId,
-          instruction: trimmed,
-          activeSheetName: activeSheetSelection?.sheetName,
-          selectedRangeA1: activeSheetSelection
-            ? `${activeSheetSelection.sheetName}!${activeSheetSelection.rangeA1}`
-            : undefined,
-          privacyMode,
-          provider: getEffectiveProviderOverride(),
-          yjsStateV2Base64,
-        },
-        (step) => {
-          setTraceSteps((prev) => [...prev, step]);
-        },
-      );
-
-      setAssistantReply(res.assistantMessage);
-
-      if (res.operations && res.operations.length > 0) {
-        const diff = res.diffPreview;
-        const previewLines: string[] = [
-          ...(diff?.summaryLines ?? []).map((l) => `• ${l}`),
-          ...(diff?.cellDiffs ?? [])
-            .slice(0, 12)
-            .map((d) => `${d.sheetName}!${d.ref}: ${d.before} → ${d.after}`),
-        ];
-        const opsToApply: SheetToolOperation[] = res.operations;
-
-        setProposal({
-          source: 'llm',
-          title: `AI 表格执行计划（${res.model}）`,
-          summary: res.summary,
-          previewLines: previewLines.length > 0 ? previewLines : [`共 ${opsToApply.length} 项结构化操作`],
-          affectedRanges: diff?.affectedRanges,
-          isHighRisk: diff?.isHighRisk,
-          capturedEpoch: docEpoch,
-          capturedStateHash,
-          apply: () => {
-            const applied = applySheetOperations(ydoc, opsToApply, {
-              dryRun: false,
-              origin: 'local-smart-transform',
-            });
-            return `已应用 ${applied.operationsApplied} 项表格操作（影响 ${applied.affectedCellCount} 格，支持 Ctrl+Z 撤销）`;
-          },
-        });
-      }
-    } catch (err) {
-      setErrorMsg((err as Error).message || 'AI 表格代理执行失败');
-    } finally {
-      setProposing(false);
-    }
-  };
-
-  const handleRequestLlmProposal = async () => {
-    if (docType === 'sheet') {
-      await handleRunSheetAgent();
-      return;
-    }
-    const trimmed = instruction.trim();
-    if (!trimmed || proposing) return;
-    setProposing(true);
-    setErrorMsg(null);
-    setProposal(null);
-    setAssistantReply(null);
-    try {
-      const capturedStateHash = computeDocFingerprint(ydoc);
-      const selectionText = extractPlainTextExcerpt(ydoc, 4000);
-      const res = await api.proposeAiTransform(userId, {
-        docId,
-        docType,
-        instruction: trimmed,
-        selectionText,
-        provider: getEffectiveProviderOverride(),
-      });
-
-      if (res.proposedText) {
-        setProposal({
-          source: 'llm',
-          title: 'AI 文本改写 / 扩写建议',
-          summary: res.summary,
-          previewLines: res.proposedText.split('\n').slice(0, 14),
-          capturedEpoch: docEpoch,
-          capturedStateHash,
-          apply: () => {
-            if (docType === 'doc') {
-              ydoc.transact(() => {
-                const frag = ydoc.getXmlFragment(YDOC_ROOTS.PROSEMIRROR);
-                const paras = res.proposedText!.split('\n').map((line) => {
-                  const p = new Y.XmlElement('paragraph');
-                  if (line) p.insert(0, [new Y.XmlText(line)]);
-                  return p;
-                });
-                frag.insert(frag.length, paras);
-              }, 'local-smart-transform');
-              return '已将 AI 建议内容追加写入文档末尾（支持 Ctrl+Z 撤销）';
-            }
-            if (docType === 'slide') {
-              const sm = new SlidesYjsModel(ydoc);
-              const first = sm.listSlides()[0];
-              if (first) {
-                sm.addElement(first.id, {
-                  type: 'card',
-                  x: 80,
-                  y: 320,
-                  w: 780,
-                  h: 160,
-                  content: res.proposedText!,
-                  bgColor: '#EFF6FF',
-                  borderColor: '#BFDBFE',
-                  borderWidth: 1,
-                  borderRadius: 8,
-                  textColor: '#1E3A8A',
-                  fontSize: 15,
-                });
-              }
-              return '已将 AI 建议内容作为卡片插入首页（支持 Ctrl+Z 撤销）';
-            }
-            return '已生成 AI 文本建议';
-          },
-        });
-      } else {
-        setErrorMsg(res.summary || 'AI 未生成可应用的变更项');
-      }
-    } catch (err) {
-      setErrorMsg((err as Error).message || 'AI 请求失败');
-    } finally {
-      setProposing(false);
-    }
-  };
-
   const handleConfirmApply = async () => {
-    if (!proposal) return;
+    if (!proposal || applying) return;
     if (!canEdit) {
-      setErrorMsg('当前角色权限已降级为只读，拒绝写入文档。');
+      setErrorMsg('当前角色权限为只读，拒绝写入文档。');
       return;
     }
     if (proposal.capturedEpoch !== docEpoch) {
@@ -733,25 +755,16 @@ export function SmartTransformDrawer({
       setProposal(null);
       return;
     }
-    const currentHash = computeDocFingerprint(ydoc);
-    if (currentHash !== proposal.capturedStateHash) {
-      setErrorMsg('检测到文档在预览期间已被协作者修改，为防止覆盖冲突，请重新生成预览。');
-      setProposal(null);
-      return;
-    }
+    setApplying(true);
+    setErrorMsg(null);
     try {
-      if (proposal.isHighRisk && autoBackupOnHighRisk) {
-        try {
-          await api.createNamedSnapshot(userId, docId, `AI 批量操作前自动备份`, proposal.summary);
-        } catch {
-          // non-blocking if demo mode or transient error
-        }
-      }
-      const msg = proposal.apply();
+      const msg = await proposal.apply();
       setProposal(null);
       onNotify(msg, 'success');
     } catch (err) {
       setErrorMsg(`应用变更失败：${(err as Error).message}`);
+    } finally {
+      setApplying(false);
     }
   };
 
@@ -761,14 +774,59 @@ export function SmartTransformDrawer({
       ? `${aiStatus.model}（服务端默认）`
       : '请配置第三方模型';
 
+  const suiteTitle =
+    docType === 'sheet'
+      ? 'AI 表格操盘手'
+      : docType === 'doc'
+        ? 'AI 文档助手'
+        : docType === 'slide'
+          ? 'AI 演示助手'
+          : 'AI 审阅助手';
+
+  const liveSheetName =
+    docType === 'sheet'
+      ? (() => {
+          try {
+            const snap = new UniverYjsModel(ydoc).toWorkbookSnapshot();
+            if (activeSheetSelection?.sheetId && snap.sheets[activeSheetSelection.sheetId]) {
+              return snap.sheets[activeSheetSelection.sheetId].name;
+            }
+            const activeSid =
+              snap.activeSheetId && snap.sheets[snap.activeSheetId]
+                ? snap.activeSheetId
+                : snap.sheetOrder[0];
+            return activeSid ? snap.sheets[activeSid]?.name : activeSheetSelection?.sheetName;
+          } catch {
+            return activeSheetSelection?.sheetName;
+          }
+        })()
+      : undefined;
+
+  const quickPrompts = QUICK_PROMPTS_BY_TYPE[docType] ?? QUICK_PROMPTS_BY_TYPE.sheet;
+
   return (
-    <aside className="side-drawer smart-transform-drawer" aria-label="智能助手与 AI 表格操盘手">
+    <aside className="side-drawer smart-transform-drawer" aria-label="AI 全家桶智能助手">
       <div className="drawer-header">
         <div className="drawer-title">
           <Sparkles size={16} color="#7C3AED" />
-          <span>{docType === 'sheet' ? 'AI 表格操盘手' : '智能助手'}</span>
+          <span>{suiteTitle}</span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          {chatHistory.length > 0 && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => {
+                setChatHistory([]);
+                setAssistantReply(null);
+                setTraceSteps([]);
+                setProposal(null);
+              }}
+              title="清空多轮对话记忆"
+            >
+              <RotateCcw size={14} />
+            </button>
+          )}
           {onOpenMcpModal && (
             <button
               type="button"
@@ -788,14 +846,14 @@ export function SmartTransformDrawer({
 
       <div className="drawer-body smart-drawer-body">
         {!canEdit && (
-          <div className="info-banner">当前为只读/批注角色，仅编辑者与所有者可应用文档变换。</div>
+          <div className="info-banner">当前为只读角色，仅编辑者与所有者可应用文档变更。</div>
         )}
 
         {/* Multi-Model BYOK Third-Party AI Section */}
         <section className="smart-section">
           <div className="smart-section-head-row">
             <div className="smart-section-title">
-              <Bot size={14} /> 第三方大模型接入（支持多步工具操表）
+              <Bot size={14} /> 第三方大模型接入（全文档 + 工作区控制）
             </div>
             <button
               type="button"
@@ -803,7 +861,7 @@ export function SmartTransformDrawer({
               onClick={() => setShowModelConfig((v) => !v)}
             >
               <Settings2 size={13} />
-              {showModelConfig ? '收起模型设置' : '模型设置'}
+              {showModelConfig ? '收起设置' : '模型设置'}
               {showModelConfig ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
             </button>
           </div>
@@ -915,38 +973,51 @@ export function SmartTransformDrawer({
             </div>
           )}
 
-          {docType === 'sheet' && (
-            <div className="ai-sheet-context-bar">
+          <div className="ai-sheet-context-bar">
+            {docType === 'sheet' ? (
               <span className="badge">
-                选区：{activeSheetSelection ? `${activeSheetSelection.sheetName}!${activeSheetSelection.rangeA1}` : '当前活动工作表'}
+                {documentTitle} · {activeSheetSelection ? `${liveSheetName ?? activeSheetSelection.sheetName}!${activeSheetSelection.rangeA1}` : liveSheetName || '活动工作表'}
               </span>
-              <label className="ai-privacy-toggle" title="开启后仅向模型发送表头列名和类型，不发送任何原始业务数据">
+            ) : (
+              <span className="badge">当前文件：{documentTitle}</span>
+            )}
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              {docType === 'sheet' && (
+                <label className="ai-privacy-toggle" title="仅发送表头与数据类型，不发送任何原始业务数字">
+                  <input
+                    type="checkbox"
+                    checked={privacyMode === 'schema_only'}
+                    onChange={(e) => setPrivacyMode(e.target.checked ? 'schema_only' : 'full')}
+                  />
+                  <Lock size={11} />
+                  <span>仅传表头</span>
+                </label>
+              )}
+              <label className="ai-privacy-toggle" title="开启后，非高危操作校验通过将直接自动生效（仍支持 Ctrl+Z 撤销）">
                 <input
                   type="checkbox"
-                  checked={privacyMode === 'schema_only'}
-                  onChange={(e) => setPrivacyMode(e.target.checked ? 'schema_only' : 'full')}
+                  checked={autoApply}
+                  onChange={(e) => setAutoApply(e.target.checked)}
                 />
-                <Lock size={11} />
-                <span>仅传表头脱敏</span>
+                <Zap size={11} />
+                <span>自动应用</span>
               </label>
             </div>
-          )}
+          </div>
 
-          {docType === 'sheet' && (
-            <div className="ai-quick-prompts">
-              {QUICK_SHEET_PROMPTS.map((q, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  className="ai-quick-chip"
-                  disabled={proposing}
-                  onClick={() => setInstruction(q)}
-                >
-                  {q}
-                </button>
-              ))}
-            </div>
-          )}
+          <div className="ai-quick-prompts">
+            {quickPrompts.map((q, idx) => (
+              <button
+                key={idx}
+                type="button"
+                className="ai-quick-chip"
+                disabled={proposing}
+                onClick={() => setInstruction(q)}
+              >
+                {q}
+              </button>
+            ))}
+          </div>
 
           <div className="smart-ai-form">
             <textarea
@@ -955,26 +1026,30 @@ export function SmartTransformDrawer({
               disabled={!canEdit || proposing}
               placeholder={
                 docType === 'sheet'
-                  ? '用自然语言操控表格：例如「新增毛利率列并向下填充公式，将表头标蓝加粗、冻结首行，再按部门生成一张动态 SUMIF 汇总表」'
-                  : '输入指令，例如：提炼当前文档核心结论并生成 3 条行动项...'
+                  ? '输入任意自然语言指令（支持改文件名、重命名/新建工作表、写公式、美化样式、冻结窗格、归档部门等）'
+                  : '输入自然语言指令（支持编辑正文/表格/PPT页面/PDF批注、重命名文件、归档部门或跨文档参考）'
               }
               value={instruction}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleRunAgent();
+                }
+              }}
               onChange={(e) => setInstruction(e.target.value)}
             />
             <button
               type="button"
               className="btn btn-primary btn-sm"
               disabled={!canEdit || proposing || !instruction.trim()}
-              onClick={() => void handleRequestLlmProposal()}
+              onClick={() => void handleRunAgent()}
             >
               {proposing ? <Loader2 size={14} className="spin-icon" /> : <Sparkles size={14} />}
               {proposing
-                ? docType === 'sheet'
-                  ? 'AI 正在探查表格并校验操作...'
-                  : '正在生成修改建议...'
-                : docType === 'sheet'
-                  ? '执行 AI 规划与 Dry-Run 预览'
-                  : '生成只读预览建议'}
+                ? 'AI 正在探查文档并干跑校验...'
+                : autoApply
+                  ? '执行 AI 指令并自动应用（Ctrl+Enter）'
+                  : '执行 AI 规划与 Dry-Run 预览（Ctrl+Enter）'}
             </button>
           </div>
         </section>
@@ -994,7 +1069,7 @@ export function SmartTransformDrawer({
 
         {assistantReply && (
           <div className="ai-reply-card">
-            <strong>AI 回复：</strong>
+            <strong>AI 回复{chatHistory.length > 2 ? `（已记住 ${Math.floor(chatHistory.length / 2)} 轮对话）` : ''}：</strong>
             <div className="ai-reply-body">{assistantReply}</div>
           </div>
         )}
@@ -1044,6 +1119,7 @@ export function SmartTransformDrawer({
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
+                disabled={applying}
                 onClick={() => setProposal(null)}
               >
                 放弃
@@ -1051,10 +1127,11 @@ export function SmartTransformDrawer({
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                disabled={!canEdit}
+                disabled={!canEdit || applying}
                 onClick={() => void handleConfirmApply()}
               >
-                <Check size={14} /> 确认应用（支持 Ctrl+Z 撤销）
+                {applying ? <Loader2 size={14} className="spin-icon" /> : <Check size={14} />}
+                {applying ? '正在应用...' : '确认应用（支持 Ctrl+Z 撤销）'}
               </button>
             </div>
           </div>
@@ -1141,7 +1218,7 @@ export function SmartTransformDrawer({
 
             {docType === 'pdf' && (
               <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
-                PDF 原文档不可篡改，支持在画布上使用高亮、墨迹与中文便利贴协同批注，也可通过 MCP 接口由外部 AI 自动落批注。
+                上方 AI 助手可直接向 PDF 任意页添加中文审阅便利贴、高亮批注，或把文件重命名与归档至对应部门。
               </p>
             )}
           </div>

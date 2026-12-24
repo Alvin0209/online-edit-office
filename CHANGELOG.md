@@ -4,6 +4,22 @@ All notable changes to **Online Edit Office** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-24
+
+### Fixed & Upgraded — Real-World DeepSeek Deep Audit, Live Univer Structural Sync & Full-Suite AI Agent
+- **Fixed Univer Live Style & Structural CRDT Replay (`UniverSheetPane.tsx`, `SlideDeckPane.tsx`, `PdfAnnotatorPane.tsx`)**:
+  - Fixed `syncStylesIntoUniver()` calling `stylesInst.setValue({ [sid]: def })` (which ignored `sid` and generated random IDs so AI/remote cell styles never rendered!) → switched to `stylesInst.addCustomStyle(sid, def)`.
+  - Added full live replay in `applyRemoteDeltaToUniver()` for **sheet tab renames** (`set-worksheet-name`), **sheet deletions** (`remove-sheet`), **freeze panes** (`set-frozen`), **cell merges/unmerges** (`add/remove-worksheet-merge`), **column widths** (`set-worksheet-col-width`), and **row heights** (`set-worksheet-row-height`).
+  - Added `'local-smart-transform'` to `SlideDeckPane` and `PdfAnnotatorPane` `Y.UndoManager` tracked origins so AI edits across all 4 engines support single-step `Ctrl+Z` undo.
+- **Built-In Master Domain Skill & Installable External Agent Skill (`apps/api/src/ai-skills.ts`, `docs/skills/online-edit-office/SKILL.md`, `mcp-routes.ts`)**:
+  - Created domain Skill prompt explicitly disambiguating **document title (`rename_document`)** vs **Excel worksheet tab name (`rename_sheet`)**, enforcing dynamic formulas over hardcoded math, providing exact JSON parameter cheatsheets for all 4 engines, and exposed it via MCP `prompts/get` (`online_office_master_skill`).
+- **Tolerant Operation Normalizer & No-Op Guards (`packages/shared-schema/src/office-tools.ts`)**:
+  - Added `normalizeSheetOperation()` safely accepting common LLM aliases (`set_freeze.cell: "A4"`, `create_sheet.sheetName`, `write_range.range`) while preventing `NaN` freeze corruption and rejecting no-op `rename_sheet` (`newName === currentName`) with an actionable hint pointing to `rename_document`.
+  - Added structured multi-op batch executors (`applyWordOperations` with `find_replace`/`insert_table`/`generate_toc`, `applySlideOperations`, `applyPdfOperations`) and `WorkspaceToolAction` (`rename_document`, `move_document`, `create_document`, `create_snapshot`).
+- **Unified Full-Suite Multi-Turn AI Agent (`POST /api/ai/agent`, `SmartTransformDrawer.tsx`, `CollaborativeWorkspace.tsx`)**:
+  - Upgraded the AI drawer from Excel-only to all 4 suites (**Excel, Word, PPT, PDF**) + **workspace actions** + **cross-document search/read** + **multi-turn chat memory** + optional **Auto-Apply** toggle, and removed false `capturedStateHash` hard-blocks during same-epoch background formula worker recalculations.
+- **Verified**: `42/42` Vitest tests, `740/740` pure-permissive license check, 8/8 real DeepSeek multi-suite scenarios (`selfFixCount: 0`), and live Chromium E2E verification on `http://localhost:4120`.
+
 ## [0.5.0] - 2026-12-24
 
 ### Added — Multi-Model AI Spreadsheet Copilot & Enterprise Streamable HTTP / Stdio MCP Server

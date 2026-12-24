@@ -868,17 +868,267 @@ function validateFormulaSyntaxBasic(formula: string): string | null {
 
 const MAX_CELLS_PER_BATCH = 5_000;
 
+/**
+ * Normalizes common LLM field aliases into canonical SheetToolOperation shapes
+ * and emits crystal-clear actionable errors when required parameters are missing.
+ */
+export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
+  if (!rawOp || typeof rawOp !== 'object' || Array.isArray(rawOp)) {
+    throw new Error('操作项必须是 JSON 对象，且包含 "op" 字段');
+  }
+  const r = rawOp as Record<string, unknown>;
+  const op = typeof r.op === 'string' ? r.op.trim() : '';
+  if (!op) throw new Error('缺少必需字段 "op"');
+
+  const str = (...keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const v = r[k];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return undefined;
+  };
+  const num = (...keys: string[]): number | undefined => {
+    for (const k of keys) {
+      const v = r[k];
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+      if (typeof v === 'string' && v.trim() && Number.isFinite(Number(v))) return Number(v);
+    }
+    return undefined;
+  };
+
+  switch (op) {
+    case 'write_range': {
+      const rawRef = str('startCell', 'cell', 'range', 'targetRange');
+      if (!rawRef) {
+        throw new Error('write_range 缺少 "startCell"（例如 "A1"）');
+      }
+      // If LLM passed a range like "A1:C4" or "'Sheet1'!A1:C4", extract top-left cell
+      const parsed = parseA1Range(rawRef);
+      const startCell = formatA1Cell(parsed.startRow, parsed.startCol);
+      const sheetName = parsed.sheetName ?? str('sheetName', 'sheet');
+      const rawValues = r.values ?? r.rows ?? r.data;
+      if (!Array.isArray(rawValues) || rawValues.length === 0) {
+        throw new Error('write_range 缺少非空二维数组 "values"（例如 [["标题", "金额"], ["收入", 100]]）');
+      }
+      const values = Array.isArray(rawValues[0])
+        ? (rawValues as Array<Array<string | number | boolean | null>>)
+        : [rawValues as Array<string | number | boolean | null>];
+      return { op: 'write_range', ...(sheetName ? { sheetName } : {}), startCell, values };
+    }
+
+    case 'fill_formula': {
+      const sourceCell = str('sourceCell', 'startCell', 'cell');
+      const targetRange = str('targetRange', 'range');
+      if (!sourceCell || !targetRange) {
+        throw new Error('fill_formula 需要 "sourceCell"（如 "E2"）和 "targetRange"（如 "E2:E20"）');
+      }
+      const formula = str('formula');
+      const sheetName = str('sheetName', 'sheet');
+      return {
+        op: 'fill_formula',
+        ...(sheetName ? { sheetName } : {}),
+        sourceCell,
+        targetRange,
+        ...(formula ? { formula } : {}),
+      };
+    }
+
+    case 'clear_range': {
+      const range = str('range', 'cell', 'targetRange');
+      if (!range) throw new Error('clear_range 缺少 "range"（如 "A5:D10"）');
+      const sheetName = str('sheetName', 'sheet');
+      return {
+        op: 'clear_range',
+        ...(sheetName ? { sheetName } : {}),
+        range,
+        ...(r.clearStyles !== undefined ? { clearStyles: Boolean(r.clearStyles) } : {}),
+      };
+    }
+
+    case 'format_range': {
+      const range = str('range', 'cell', 'targetRange');
+      if (!range) throw new Error('format_range 缺少 "range"（如 "A1:E1"）');
+      const style = (r.style && typeof r.style === 'object' ? r.style : {}) as SheetCellStylePatch;
+      const sheetName = str('sheetName', 'sheet');
+      return { op: 'format_range', ...(sheetName ? { sheetName } : {}), range, style };
+    }
+
+    case 'insert_rows':
+    case 'delete_rows': {
+      const atRow = num('atRow', 'row', 'startRow', 'index');
+      if (atRow === undefined || atRow < 1) {
+        throw new Error(`${op} 缺少 1-based 行号 "atRow"（如 5）`);
+      }
+      const count = num('count') ?? 1;
+      const sheetName = str('sheetName', 'sheet');
+      return { op, ...(sheetName ? { sheetName } : {}), atRow, count };
+    }
+
+    case 'insert_cols':
+    case 'delete_cols': {
+      const atCol = str('atCol', 'col', 'column');
+      if (!atCol) throw new Error(`${op} 缺少列字母 "atCol"（如 "C"）`);
+      const count = num('count') ?? 1;
+      const sheetName = str('sheetName', 'sheet');
+      return { op, ...(sheetName ? { sheetName } : {}), atCol, count };
+    }
+
+    case 'merge_cells':
+    case 'unmerge_cells': {
+      const range = str('range', 'cells', 'targetRange');
+      if (!range) throw new Error(`${op} 缺少 "range"（如 "A1:E1"）`);
+      const sheetName = str('sheetName', 'sheet');
+      return { op, ...(sheetName ? { sheetName } : {}), range };
+    }
+
+    case 'set_column_width': {
+      const range = str('range', 'col', 'column', 'columns');
+      const width = num('width', 'w');
+      if (!range || width === undefined) {
+        throw new Error('set_column_width 需要 "range"（如 "A:E"）和 "width"（如 160）');
+      }
+      const sheetName = str('sheetName', 'sheet');
+      return { op: 'set_column_width', ...(sheetName ? { sheetName } : {}), range, width };
+    }
+
+    case 'set_row_height': {
+      const startRow = num('startRow', 'row', 'atRow');
+      const endRow = num('endRow');
+      const height = num('height', 'h');
+      if (startRow === undefined || height === undefined) {
+        throw new Error('set_row_height 需要 "startRow"（1-based）和 "height"（如 32）');
+      }
+      const sheetName = str('sheetName', 'sheet');
+      return {
+        op: 'set_row_height',
+        ...(sheetName ? { sheetName } : {}),
+        startRow,
+        ...(endRow !== undefined ? { endRow } : {}),
+        height,
+      };
+    }
+
+    case 'set_freeze': {
+      const sheetName = str('sheetName', 'sheet');
+      let rows = num('rows', 'freezeRows', 'ySplit', 'row');
+      let cols = num('cols', 'freezeCols', 'xSplit', 'col');
+      const cellRef = str('cell', 'atCell');
+      if (rows === undefined && cols === undefined && cellRef) {
+        const p = parseA1Cell(cellRef);
+        rows = p.row;
+        cols = p.col;
+      }
+      if (rows === undefined && cols === undefined) {
+        throw new Error('set_freeze 需要 "rows"（冻结前几行，如 1）与 "cols"（冻结前几列，如 0）');
+      }
+      return {
+        op: 'set_freeze',
+        ...(sheetName ? { sheetName } : {}),
+        rows: rows ?? 0,
+        cols: cols ?? 0,
+      };
+    }
+
+    case 'create_sheet': {
+      const name = str('name', 'sheetName', 'title', 'newName');
+      if (!name) throw new Error('create_sheet 缺少工作表名 "name"（例如 "财务摘要"）');
+      const index = num('index');
+      return { op: 'create_sheet', name, ...(index !== undefined ? { index } : {}) };
+    }
+
+    case 'rename_sheet': {
+      const sheetName = str('sheetName', 'oldName', 'fromName', 'sheet') ?? '';
+      const newName = str('newName', 'name', 'toName', 'title');
+      if (!newName) {
+        throw new Error('rename_sheet 缺少新工作表名 "newName"（例如 "利润表2026"）');
+      }
+      return { op: 'rename_sheet', sheetName, newName };
+    }
+
+    case 'delete_sheet': {
+      const sheetName = str('sheetName', 'name', 'sheet');
+      if (!sheetName) throw new Error('delete_sheet 缺少 "sheetName"');
+      return { op: 'delete_sheet', sheetName };
+    }
+
+    case 'sort_range': {
+      const range = str('range', 'targetRange');
+      const sortByCol = str('sortByCol', 'column', 'col');
+      if (!range || !sortByCol) {
+        throw new Error('sort_range 需要 "range"（如 "A1:E20"）和 "sortByCol"（如 "C"）');
+      }
+      const sheetName = str('sheetName', 'sheet');
+      const order = r.order === 'desc' ? 'desc' : 'asc';
+      return {
+        op: 'sort_range',
+        ...(sheetName ? { sheetName } : {}),
+        range,
+        sortByCol,
+        order,
+        hasHeader: r.hasHeader !== false,
+      };
+    }
+
+    case 'deduplicate_rows': {
+      const range = str('range', 'targetRange');
+      if (!range) throw new Error('deduplicate_rows 需要 "range"（如 "A1:E20"）');
+      const sheetName = str('sheetName', 'sheet');
+      const keyCols = Array.isArray(r.keyCols)
+        ? r.keyCols.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+        : undefined;
+      return {
+        op: 'deduplicate_rows',
+        ...(sheetName ? { sheetName } : {}),
+        range,
+        ...(keyCols && keyCols.length > 0 ? { keyCols } : {}),
+        hasHeader: r.hasHeader !== false,
+      };
+    }
+
+    case 'create_summary_sheet': {
+      const sourceSheetName = str('sourceSheetName', 'sheetName', 'sourceSheet');
+      const targetSheetName = str('targetSheetName', 'name', 'targetSheet') ?? '智能汇总';
+      const groupByCol = str('groupByCol', 'groupCol', 'groupBy');
+      const rawValCols = r.valueCols ?? r.sumCols ?? r.metricsCols;
+      const valueCols = Array.isArray(rawValCols)
+        ? rawValCols.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+        : typeof rawValCols === 'string' && rawValCols.trim()
+          ? [rawValCols.trim()]
+          : [];
+      if (!groupByCol || valueCols.length === 0) {
+        throw new Error('create_summary_sheet 需要 "groupByCol"（如 "A"）和 "valueCols"（如 ["C","D"]）');
+      }
+      const agg =
+        r.aggregation === 'COUNT' || r.aggregation === 'AVERAGE' ? r.aggregation : 'SUM';
+      const headerRow = num('headerRow');
+      return {
+        op: 'create_summary_sheet',
+        ...(sourceSheetName ? { sourceSheetName } : {}),
+        targetSheetName,
+        groupByCol,
+        valueCols,
+        aggregation: agg,
+        ...(headerRow !== undefined ? { headerRow } : {}),
+      };
+    }
+
+    default:
+      throw new Error(`不支持的表格操作 op="${op}"`);
+  }
+}
+
 function executeSheetOpsInternal(
   targetDoc: Y.Doc,
-  operations: SheetToolOperation[],
+  rawOperations: SheetToolOperation[],
   origin: string,
 ): Omit<SheetBatchApplyResult, 'dryRun'> {
-  if (!Array.isArray(operations) || operations.length === 0) {
+  if (!Array.isArray(rawOperations) || rawOperations.length === 0) {
     throw new Error('operations must be a non-empty array');
   }
-  if (operations.length > 50) {
+  if (rawOperations.length > 50) {
     throw new Error('Maximum 50 operations per batch');
   }
+  const operations = rawOperations.map((item) => normalizeSheetOperation(item));
 
   const model = new UniverYjsModel(targetDoc);
   const summaryLines: string[] = [];
@@ -1177,15 +1427,32 @@ function executeSheetOpsInternal(
         case 'create_sheet': {
           const name = op.name.trim().slice(0, 31);
           if (!name) throw new Error('工作表名称不能为空');
+          const dup = wb.sheetOrder
+            .map((id) => wb.sheets[id])
+            .find((s) => s && s.name.toLowerCase() === name.toLowerCase());
+          if (dup) {
+            throw new Error(`工作表「${name}」已存在，请直接向其写入数据或使用其他名称`);
+          }
           model.insertSheet({ name, index: op.index }, origin);
           summaryLines.push(`新建工作表「${name}」`);
           break;
         }
 
         case 'rename_sheet': {
-          const sheet = resolveSheetFromSnapshot(wb, op.sheetName);
+          const sheet = resolveSheetFromSnapshot(wb, op.sheetName || undefined);
           const nextName = op.newName.trim().slice(0, 31);
           if (!nextName) throw new Error('新工作表名称不能为空');
+          if (sheet.name === nextName) {
+            throw new Error(
+              `工作表名称已经是「${nextName}」（无效空操作）。如果要重命名整个表格的文件标题（左侧列表/顶栏标题），请改用 workspaceActions: [{ "action": "rename_document", "title": "..." }]`,
+            );
+          }
+          const dup = wb.sheetOrder
+            .map((id) => wb.sheets[id])
+            .find((s) => s && s.id !== sheet.id && s.name.toLowerCase() === nextName.toLowerCase());
+          if (dup) {
+            throw new Error(`已存在同名工作表「${nextName}」，不能重复命名`);
+          }
           model.renameSheet(sheet.id, nextName, origin);
           summaryLines.push(`重命名工作表「${sheet.name}」→「${nextName}」`);
           break;
@@ -1848,4 +2115,468 @@ export function applyPdfToolAnnotation(
     annotationId: id,
     summary: `在第 ${page} 页添加 PDF ${opts.kind === 'highlight' ? '高亮' : '审阅便利贴'}`,
   };
+}
+
+
+// ============================================================================
+// Unified Multi-Suite Batch Operations (Word / Slide / PDF + Workspace Actions)
+// ============================================================================
+
+export type WorkspaceToolAction =
+  | { action: 'rename_document'; title: string }
+  | { action: 'move_document'; parentFolderId: string | null; orgName?: string }
+  | {
+      action: 'create_document';
+      docType: 'doc' | 'sheet' | 'slide' | 'pdf';
+      title: string;
+      templateId?: string;
+      parentFolderId?: string | null;
+    }
+  | { action: 'create_snapshot'; label: string; description?: string };
+
+export type WordToolOperation =
+  | { op: 'append_markdown'; markdown: string }
+  | { op: 'prepend_markdown'; markdown: string }
+  | { op: 'insert_after_heading'; headingMatch: string; markdown: string }
+  | { op: 'replace_all_markdown'; markdown: string }
+  | { op: 'find_replace'; find: string; replace: string; replaceAll?: boolean }
+  | { op: 'insert_table'; headers: string[]; rows: string[][] }
+  | { op: 'generate_toc' }
+  | { op: 'cleanup_empty_lines' };
+
+export type SlideToolOperation =
+  | {
+      op: 'add_slide';
+      title?: string;
+      bodyText?: string;
+      notes?: string;
+      background?: string;
+    }
+  | {
+      op: 'update_slide';
+      slideIndex: number; // 1-based
+      title?: string;
+      notes?: string;
+      background?: string;
+    }
+  | {
+      op: 'add_element';
+      slideIndex: number; // 1-based
+      elementType?: 'title' | 'text' | 'card';
+      content: string;
+      x?: number;
+      y?: number;
+      w?: number;
+      h?: number;
+      bgColor?: string;
+      textColor?: string;
+      fontSize?: number;
+    }
+  | { op: 'duplicate_slide'; slideIndex: number }
+  | { op: 'delete_slide'; slideIndex: number };
+
+export type PdfToolOperation =
+  | {
+      op: 'add_note';
+      page: number;
+      x: number;
+      y: number;
+      text: string;
+      color?: string;
+    }
+  | {
+      op: 'add_highlight';
+      page: number;
+      x: number;
+      y: number;
+      width?: number;
+      height?: number;
+      text?: string;
+      color?: string;
+    };
+
+export interface SuiteBatchResult {
+  dryRun: boolean;
+  operationsApplied: number;
+  summaryLines: string[];
+  isHighRisk: boolean;
+}
+
+function buildProseMirrorTableNode(headers: string[], rows: string[][]): Y.XmlElement {
+  const table = new Y.XmlElement('table');
+  const allRows: Array<{ cells: string[]; isHeader: boolean }> = [];
+  if (headers.length > 0) allRows.push({ cells: headers, isHeader: true });
+  for (const r of rows) {
+    if (Array.isArray(r)) allRows.push({ cells: r.map((v) => String(v ?? '')), isHeader: false });
+  }
+  const colCount = Math.max(1, ...allRows.map((r) => r.cells.length));
+  const rowNodes = allRows.map(({ cells, isHeader }) => {
+    const tr = new Y.XmlElement('tableRow');
+    const cellNodes: Y.XmlElement[] = [];
+    for (let c = 0; c < colCount; c++) {
+      const cellEl = new Y.XmlElement(isHeader ? 'tableHeader' : 'tableCell');
+      const p = new Y.XmlElement('paragraph');
+      const xt = new Y.XmlText();
+      appendInlineMarkdownToXmlText(xt, String(cells[c] ?? ''));
+      p.insert(0, [xt]);
+      cellEl.insert(0, [p]);
+      cellNodes.push(cellEl);
+    }
+    tr.insert(0, cellNodes);
+    return tr;
+  });
+  table.insert(0, rowNodes);
+  return table;
+}
+
+function walkXmlTextNodes(node: Y.XmlFragment | Y.XmlElement, visitor: (xt: Y.XmlText) => void): void {
+  for (let i = 0; i < node.length; i++) {
+    const child = node.get(i);
+    if (child instanceof Y.XmlText) visitor(child);
+    else if (child instanceof Y.XmlElement) walkXmlTextNodes(child, visitor);
+  }
+}
+
+function executeWordOpsInternal(
+  ydoc: Y.Doc,
+  operations: WordToolOperation[],
+  origin: string,
+): Omit<SuiteBatchResult, 'dryRun'> {
+  if (!Array.isArray(operations) || operations.length === 0) {
+    throw new Error('wordOperations 必须为非空数组');
+  }
+  const summaryLines: string[] = [];
+  let isHighRisk = false;
+
+  ydoc.transact(() => {
+    const frag = ydoc.getXmlFragment(YDOC_ROOTS.PROSEMIRROR);
+    for (const op of operations) {
+      if (!op || typeof op !== 'object') throw new Error('无效的 Word 操作对象');
+      switch (op.op) {
+        case 'append_markdown': {
+          const res = applyWordMarkdownEdit(ydoc, { mode: 'append', markdown: String(op.markdown ?? ''), origin });
+          summaryLines.push(`在文档末尾追加 ${res.blocksInserted} 个内容块`);
+          break;
+        }
+        case 'prepend_markdown': {
+          const res = applyWordMarkdownEdit(ydoc, { mode: 'prepend', markdown: String(op.markdown ?? ''), origin });
+          summaryLines.push(`在文档开头插入 ${res.blocksInserted} 个内容块`);
+          break;
+        }
+        case 'insert_after_heading': {
+          const res = applyWordMarkdownEdit(ydoc, {
+            mode: 'insert_after_heading',
+            headingMatch: String(op.headingMatch ?? ''),
+            markdown: String(op.markdown ?? ''),
+            origin,
+          });
+          summaryLines.push(
+            `在章节「${res.matchedHeading ?? op.headingMatch}」后插入 ${res.blocksInserted} 个内容块`,
+          );
+          break;
+        }
+        case 'replace_all_markdown': {
+          const res = applyWordMarkdownEdit(ydoc, { mode: 'replace_all', markdown: String(op.markdown ?? ''), origin });
+          isHighRisk = true;
+          summaryLines.push(`重写全文并写入 ${res.blocksInserted} 个内容块`);
+          break;
+        }
+        case 'find_replace': {
+          const needle = String(op.find ?? '');
+          const replacement = String(op.replace ?? '');
+          if (!needle) throw new Error('find_replace 缺少查找文本 "find"');
+          let count = 0;
+          const replaceAll = op.replaceAll !== false;
+          walkXmlTextNodes(frag, (xt) => {
+            if (!replaceAll && count > 0) return;
+            const current = xt.toString();
+            let searchFrom = 0;
+            let offsetDelta = 0;
+            while (true) {
+              const idx = current.indexOf(needle, searchFrom);
+              if (idx < 0) break;
+              xt.delete(idx + offsetDelta, needle.length);
+              if (replacement) xt.insert(idx + offsetDelta, replacement);
+              offsetDelta += replacement.length - needle.length;
+              searchFrom = idx + needle.length;
+              count++;
+              if (!replaceAll) break;
+            }
+          });
+          if (count === 0) {
+            throw new Error(`未在当前 Word 文档中找到文本「${needle}」`);
+          }
+          summaryLines.push(`替换「${needle}」→「${replacement}」（共 ${count} 处）`);
+          break;
+        }
+        case 'insert_table': {
+          const headers = Array.isArray(op.headers) ? op.headers.map(String) : [];
+          const rows = Array.isArray(op.rows) ? op.rows : [];
+          if (headers.length === 0 && rows.length === 0) {
+            throw new Error('insert_table 需要非空 headers 或 rows');
+          }
+          const tbl = buildProseMirrorTableNode(headers, rows);
+          frag.insert(frag.length, [tbl]);
+          summaryLines.push(`插入 ${rows.length + (headers.length > 0 ? 1 : 0)} 行原生 Word 表格`);
+          break;
+        }
+        case 'generate_toc': {
+          const headings: Array<{ level: number; text: string }> = [];
+          for (let i = 0; i < frag.length; i++) {
+            const node = frag.get(i);
+            if (node instanceof Y.XmlElement && node.nodeName === 'heading') {
+              let collected = '';
+              for (let j = 0; j < node.length; j++) {
+                const ch = node.get(j);
+                if (ch instanceof Y.XmlText) collected += ch.toString();
+              }
+              if (collected.trim()) {
+                headings.push({ level: Number(node.getAttribute('level') ?? 1) || 1, text: collected.trim() });
+              }
+            }
+          }
+          if (headings.length === 0) throw new Error('文档中暂无标题，无法生成目录');
+          const tocHeading = new Y.XmlElement('heading');
+          tocHeading.setAttribute('level', 2 as unknown as string);
+          tocHeading.insert(0, [new Y.XmlText('目录导航')]);
+          const list = new Y.XmlElement('bulletList');
+          list.insert(
+            0,
+            headings.map((h) => {
+              const li = new Y.XmlElement('listItem');
+              const p = new Y.XmlElement('paragraph');
+              p.insert(0, [new Y.XmlText(`${h.level > 1 ? '　'.repeat(h.level - 1) : ''}${h.text}`)]);
+              li.insert(0, [p]);
+              return li;
+            }),
+          );
+          frag.insert(0, [tocHeading, list, new Y.XmlElement('horizontalRule')]);
+          summaryLines.push(`在文档顶部生成 ${headings.length} 条章节目录`);
+          break;
+        }
+        case 'cleanup_empty_lines': {
+          const removable: number[] = [];
+          let consecutive = 0;
+          for (let i = 0; i < frag.length; i++) {
+            const node = frag.get(i);
+            if (node instanceof Y.XmlElement && node.nodeName === 'paragraph') {
+              let txt = '';
+              for (let j = 0; j < node.length; j++) {
+                const ch = node.get(j);
+                if (ch instanceof Y.XmlText) txt += ch.toString();
+              }
+              if (!txt.trim()) {
+                consecutive++;
+                if (consecutive > 1) removable.push(i);
+              } else {
+                consecutive = 0;
+              }
+            } else {
+              consecutive = 0;
+            }
+          }
+          for (let i = removable.length - 1; i >= 0; i--) {
+            frag.delete(removable[i], 1);
+          }
+          summaryLines.push(`清理 ${removable.length} 处多余连续空行`);
+          break;
+        }
+        default:
+          throw new Error(`不支持的 Word 操作 op="${String((op as Record<string, unknown>).op)}"`);
+      }
+    }
+  }, origin);
+
+  return { operationsApplied: operations.length, summaryLines, isHighRisk };
+}
+
+export function applyWordOperations(
+  ydoc: Y.Doc,
+  operations: WordToolOperation[],
+  opts?: { dryRun?: boolean; origin?: string },
+): SuiteBatchResult {
+  const dryRun = Boolean(opts?.dryRun);
+  const origin = opts?.origin ?? 'ai-agent';
+  if (dryRun) {
+    const clone = new Y.Doc();
+    try {
+      const st = Y.encodeStateAsUpdateV2(ydoc);
+      if (st.byteLength > 0) Y.applyUpdateV2(clone, st);
+      return { dryRun: true, ...executeWordOpsInternal(clone, operations, origin) };
+    } finally {
+      clone.destroy();
+    }
+  }
+  return { dryRun: false, ...executeWordOpsInternal(ydoc, operations, origin) };
+}
+
+function executeSlideOpsInternal(
+  ydoc: Y.Doc,
+  operations: SlideToolOperation[],
+  origin: string,
+): Omit<SuiteBatchResult, 'dryRun'> {
+  if (!Array.isArray(operations) || operations.length === 0) {
+    throw new Error('slideOperations 必须为非空数组');
+  }
+  const model = new SlidesYjsModel(ydoc);
+  const summaryLines: string[] = [];
+  let isHighRisk = false;
+
+  ydoc.transact(() => {
+    for (const op of operations) {
+      switch (op.op) {
+        case 'add_slide': {
+          const res = applySlideToolEdit(ydoc, {
+            action: 'add_slide',
+            title: op.title,
+            bodyText: op.bodyText,
+            notes: op.notes,
+            origin,
+          });
+          if (op.background) {
+            model.updateSlide(res.slideId, { background: op.background }, origin);
+          }
+          summaryLines.push(res.summary);
+          break;
+        }
+        case 'update_slide': {
+          const pages = model.listSlides();
+          const idx = Math.max(0, Math.min(pages.length - 1, Math.floor(op.slideIndex || 1) - 1));
+          const target = pages[idx];
+          if (!target) throw new Error(`第 ${op.slideIndex} 页幻灯片不存在`);
+          const patch: Record<string, unknown> = {};
+          if (op.title !== undefined) patch.title = op.title;
+          if (op.notes !== undefined) patch.notes = op.notes;
+          if (op.background !== undefined) patch.background = op.background;
+          model.updateSlide(target.id, patch, origin);
+          summaryLines.push(`更新第 ${idx + 1} 页属性（${Object.keys(patch).join('/')}）`);
+          break;
+        }
+        case 'add_element': {
+          const pages = model.listSlides();
+          const idx = Math.max(0, Math.min(pages.length - 1, Math.floor(op.slideIndex || 1) - 1));
+          const target = pages[idx];
+          if (!target) throw new Error(`第 ${op.slideIndex} 页幻灯片不存在`);
+          const content = String(op.content ?? '').trim();
+          if (!content) throw new Error('add_element 缺少内容 "content"');
+          const elType = op.elementType === 'title' || op.elementType === 'card' ? op.elementType : 'text';
+          model.addElement(
+            target.id,
+            {
+              type: elType,
+              x: op.x ?? 64,
+              y: op.y ?? (elType === 'title' ? 44 : 260),
+              w: op.w ?? 832,
+              h: op.h ?? (elType === 'title' ? 72 : 160),
+              content,
+              fontSize: op.fontSize ?? (elType === 'title' ? 30 : 18),
+              bold: elType === 'title',
+              textColor: op.textColor ?? (elType === 'card' ? '#1E3A8A' : '#1E293B'),
+              ...(elType === 'card'
+                ? {
+                    bgColor: op.bgColor ?? '#EFF6FF',
+                    borderColor: '#BFDBFE',
+                    borderWidth: 1,
+                    borderRadius: 10,
+                  }
+                : op.bgColor
+                  ? { bgColor: op.bgColor }
+                  : {}),
+            },
+            origin,
+          );
+          summaryLines.push(`向第 ${idx + 1} 页添加${elType === 'card' ? '高亮卡片' : '文本'}元素`);
+          break;
+        }
+        case 'duplicate_slide': {
+          const pages = model.listSlides();
+          const idx = Math.max(0, Math.min(pages.length - 1, Math.floor(op.slideIndex || 1) - 1));
+          const target = pages[idx];
+          if (!target) throw new Error(`第 ${op.slideIndex} 页幻灯片不存在`);
+          model.duplicateSlide(target.id, origin);
+          summaryLines.push(`复制第 ${idx + 1} 页幻灯片`);
+          break;
+        }
+        case 'delete_slide': {
+          const pages = model.listSlides();
+          if (pages.length <= 1) throw new Error('演示文稿至少保留 1 页幻灯片');
+          const idx = Math.max(0, Math.min(pages.length - 1, Math.floor(op.slideIndex || 1) - 1));
+          const target = pages[idx];
+          if (!target) throw new Error(`第 ${op.slideIndex} 页幻灯片不存在`);
+          model.deleteSlide(target.id, origin);
+          isHighRisk = true;
+          summaryLines.push(`删除第 ${idx + 1} 页幻灯片「${target.title}」`);
+          break;
+        }
+        default:
+          throw new Error(`不支持的 PPT 操作 op="${String((op as Record<string, unknown>).op)}"`);
+      }
+    }
+  }, origin);
+
+  return { operationsApplied: operations.length, summaryLines, isHighRisk };
+}
+
+export function applySlideOperations(
+  ydoc: Y.Doc,
+  operations: SlideToolOperation[],
+  opts?: { dryRun?: boolean; origin?: string },
+): SuiteBatchResult {
+  const dryRun = Boolean(opts?.dryRun);
+  const origin = opts?.origin ?? 'ai-agent';
+  if (dryRun) {
+    const clone = new Y.Doc();
+    try {
+      const st = Y.encodeStateAsUpdateV2(ydoc);
+      if (st.byteLength > 0) Y.applyUpdateV2(clone, st);
+      return { dryRun: true, ...executeSlideOpsInternal(clone, operations, origin) };
+    } finally {
+      clone.destroy();
+    }
+  }
+  return { dryRun: false, ...executeSlideOpsInternal(ydoc, operations, origin) };
+}
+
+export function applyPdfOperations(
+  ydoc: Y.Doc,
+  operations: PdfToolOperation[],
+  opts: { authorId: string; authorName: string; dryRun?: boolean; origin?: string },
+): SuiteBatchResult {
+  if (!Array.isArray(operations) || operations.length === 0) {
+    throw new Error('pdfOperations 必须为非空数组');
+  }
+  const run = (targetDoc: Y.Doc) => {
+    const summaryLines: string[] = [];
+    targetDoc.transact(() => {
+      for (const op of operations) {
+        const res = applyPdfToolAnnotation(targetDoc, {
+          kind: op.op === 'add_highlight' ? 'highlight' : 'note',
+          page: Number(op.page ?? 1) || 1,
+          x: Number(op.x ?? 0.1),
+          y: Number(op.y ?? 0.15),
+          width: op.op === 'add_highlight' ? op.width : undefined,
+          height: op.op === 'add_highlight' ? op.height : undefined,
+          text: op.text,
+          color: op.color,
+          authorId: opts.authorId,
+          authorName: opts.authorName,
+          origin: opts.origin ?? 'ai-agent',
+        });
+        summaryLines.push(res.summary);
+      }
+    }, opts.origin ?? 'ai-agent');
+    return { operationsApplied: operations.length, summaryLines, isHighRisk: false };
+  };
+
+  if (opts.dryRun) {
+    const clone = new Y.Doc();
+    try {
+      const st = Y.encodeStateAsUpdateV2(ydoc);
+      if (st.byteLength > 0) Y.applyUpdateV2(clone, st);
+      return { dryRun: true, ...run(clone) };
+    } finally {
+      clone.destroy();
+    }
+  }
+  return { dryRun: false, ...run(ydoc) };
 }

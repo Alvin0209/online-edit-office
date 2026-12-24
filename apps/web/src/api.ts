@@ -406,7 +406,7 @@ const liveApi = {
     body: SheetAgentRequest,
     onStep?: (step: SheetAgentTraceStep) => void,
   ): Promise<SheetAgentResponse> => {
-    const res = await fetch(`${API_BASE}/api/ai/sheet-agent`, {
+    const res = await fetch(`${API_BASE}/api/ai/agent`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

@@ -5,14 +5,18 @@ import {
   SlidesYjsModel,
   UniverYjsModel,
   YDOC_ROOTS,
+  applyPdfOperations,
   applyPdfToolAnnotation,
   applySheetOperations,
+  applySlideOperations,
   applySlideToolEdit,
   applyWordMarkdownEdit,
+  applyWordOperations,
   colIndexToLetters,
   colLettersToIndex,
   getSheetOverview,
   initializeUnifiedYDoc,
+  normalizeSheetOperation,
   parseA1Cell,
   parseA1Range,
   querySheetCells,
@@ -207,5 +211,81 @@ describe('office-tools: Word / Slide / PDF structured CRDT edits', () => {
     expect(pRes.annotationId).toBeTruthy();
     expect(new PdfYjsModel(pdfDoc).listAnnotations()).toHaveLength(1);
     pdfDoc.destroy();
+  });
+});
+
+
+describe('office-tools: LLM alias normalization, no-op guards & multi-suite batch ops', () => {
+  it('normalizes LLM aliases (set_freeze cell, create_sheet sheetName, write_range range) and blocks no-op rename_sheet', () => {
+    expect(normalizeSheetOperation({ op: 'set_freeze', cell: 'A4' })).toEqual({
+      op: 'set_freeze',
+      rows: 3,
+      cols: 0,
+    });
+    expect(normalizeSheetOperation({ op: 'create_sheet', sheetName: '财务摘要' })).toEqual({
+      op: 'create_sheet',
+      name: '财务摘要',
+    });
+    expect(
+      normalizeSheetOperation({
+        op: 'write_range',
+        sheetName: '财务摘要',
+        range: 'A1:B2',
+        values: [['指标', '金额'], ['营收', "='利润表'!C4"]],
+      }),
+    ).toMatchObject({ op: 'write_range', sheetName: '财务摘要', startCell: 'A1' });
+
+    const ydoc = createSeededSheetDoc();
+    try {
+      const sheetName = getSheetOverview(ydoc).activeSheetName;
+      expect(() =>
+        applySheetOperations(
+          ydoc,
+          [{ op: 'rename_sheet', sheetName, newName: sheetName }],
+          { dryRun: true },
+        ),
+      ).toThrow(/rename_document/);
+    } finally {
+      ydoc.destroy();
+    }
+  });
+
+  it('executes Word find_replace/insert_table, Slide add_element/duplicate, and PDF batch ops cleanly', () => {
+    const wdoc = new Y.Doc();
+    initializeUnifiedYDoc(wdoc, { docId: 'w2', docType: 'doc', title: '方案' });
+    const wRes = applyWordOperations(wdoc, [
+      { op: 'replace_all_markdown', markdown: '# 背景\n\n旧版本系统需要升级。' },
+      { op: 'find_replace', find: '旧版本', replace: 'V2.0' },
+      { op: 'insert_table', headers: ['阶段', '负责人'], rows: [['联调', '张明']] },
+      { op: 'generate_toc' },
+    ]);
+    expect(wRes.operationsApplied).toBe(4);
+    expect(wRes.summaryLines[1]).toContain('替换「旧版本」→「V2.0」');
+    wdoc.destroy();
+
+    const sdoc = new Y.Doc();
+    initializeUnifiedYDoc(sdoc, { docId: 's2', docType: 'slide', title: '汇报' });
+    const sRes = applySlideOperations(sdoc, [
+      { op: 'add_slide', title: '业绩亮点', bodyText: '• 增长 35%', notes: '语速放慢' },
+      { op: 'add_element', slideIndex: 2, elementType: 'card', content: '核心 KPI 达成' },
+      { op: 'duplicate_slide', slideIndex: 2 },
+    ]);
+    expect(sRes.operationsApplied).toBe(3);
+    expect(new SlidesYjsModel(sdoc).listSlides().length).toBeGreaterThanOrEqual(4);
+    sdoc.destroy();
+
+    const pdoc = new Y.Doc();
+    initializeUnifiedYDoc(pdoc, { docId: 'p2', docType: 'pdf', title: '审阅.pdf' });
+    const pRes = applyPdfOperations(
+      pdoc,
+      [
+        { op: 'add_note', page: 1, x: 0.15, y: 0.2, text: '核对金额' },
+        { op: 'add_highlight', page: 1, x: 0.1, y: 0.3, width: 0.4, height: 0.03 },
+      ],
+      { authorId: 'u1', authorName: 'AI' },
+    );
+    expect(pRes.operationsApplied).toBe(2);
+    expect(new PdfYjsModel(pdoc).listAnnotations()).toHaveLength(2);
+    pdoc.destroy();
   });
 });

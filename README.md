@@ -11,7 +11,7 @@
 <sub><em>English TL;DR: 100% pure permissive open-source (MIT / Apache-2.0, zero GPL/AGPL) self-hosted collaborative Word, Excel, PowerPoint &amp; PDF suite + zero-DB stateless URL iframe preview (lightweight kkFileView / ONLYOFFICE alternative without LibreOffice) + pure-MIT MCP server.</em></sub>
 
 [![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-16A34A.svg?style=flat-square&logo=githubpages&logoColor=white)](https://alvin0209.github.io/online-edit-office/)
-[![Release](https://img.shields.io/badge/Release-v0.5.0-0EA5E9.svg?style=flat-square)](https://github.com/Alvin0209/online-edit-office/releases)
+[![Release](https://img.shields.io/badge/Release-v0.5.1-0EA5E9.svg?style=flat-square)](https://github.com/Alvin0209/online-edit-office/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-纯宽松开源协议矩阵与致谢)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)

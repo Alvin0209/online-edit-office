@@ -1063,11 +1063,17 @@ function UniverSheetPaneImpl({
     const syncStylesIntoUniver = (styles?: Record<string, Record<string, unknown>>) => {
       if (!styles) return;
       const wbCore = getCoreWorkbook();
-      const stylesInst = wbCore?.getStyles?.();
+      const stylesInst = wbCore?.getStyles?.() as
+        | {
+            get?: (id: string) => unknown;
+            addCustomStyle?: (id: string, data: Record<string, unknown>) => void;
+          }
+        | undefined;
       if (!stylesInst) return;
       for (const [sid, def] of Object.entries(styles)) {
-        if (!stylesInst.get?.(sid) && typeof stylesInst.setValue === 'function') {
-          stylesInst.setValue({ [sid]: def });
+        if (!def || typeof def !== 'object') continue;
+        if (!stylesInst.get?.(sid) && typeof stylesInst.addCustomStyle === 'function') {
+          stylesInst.addCustomStyle(sid, def);
         }
       }
     };
@@ -1175,13 +1181,16 @@ function UniverSheetPaneImpl({
         syncStylesIntoUniver(snap.styles);
 
         const activeWb = univerAPI.getActiveWorkbook?.();
+        const remoteSheetSet = new Set(snap.sheetOrder);
+
+        // 1. Insert any newly added sheets and sync tab renames
         for (const sid of snap.sheetOrder) {
           if (disposed) break;
           const sheetView = snap.sheets[sid];
           if (!sheetView) continue;
 
-          // Ensure newly added remote sheet exists locally
-          if (activeWb && !activeWb.getSheetBySheetId?.(sid)) {
+          const existingSheet = activeWb?.getSheetBySheetId?.(sid);
+          if (activeWb && !existingSheet) {
             try {
               await univerAPI.executeCommand('sheet.mutation.insert-sheet', {
                 unitId,
@@ -1197,8 +1206,134 @@ function UniverSheetPaneImpl({
             } catch {
               // ignore if sheet already exists
             }
+          } else if (existingSheet) {
+            const currentName =
+              typeof existingSheet.getSheetName === 'function'
+                ? existingSheet.getSheetName()
+                : getCoreWorksheet(sid)?.getName?.();
+            if (currentName && currentName !== sheetView.name) {
+              try {
+                await univerAPI.executeCommand('sheet.mutation.set-worksheet-name', {
+                  unitId,
+                  subUnitId: sid,
+                  name: sheetView.name,
+                });
+              } catch {
+                // ignore rename race
+              }
+            }
           }
 
+          // 2. Sync freeze panes
+          const rawWs = getCoreWorksheet(sid);
+          if (rawWs && sheetView.freeze !== undefined) {
+            const curFreeze = rawWs.getFreeze?.() ?? { xSplit: 0, ySplit: 0, startRow: 0, startColumn: 0 };
+            const nextFreeze = sheetView.freeze ?? { xSplit: 0, ySplit: 0, startRow: 0, startColumn: 0 };
+            if (
+              curFreeze.xSplit !== nextFreeze.xSplit ||
+              curFreeze.ySplit !== nextFreeze.ySplit ||
+              curFreeze.startRow !== nextFreeze.startRow ||
+              curFreeze.startColumn !== nextFreeze.startColumn
+            ) {
+              try {
+                await univerAPI.executeCommand('sheet.mutation.set-frozen', {
+                  unitId,
+                  subUnitId: sid,
+                  xSplit: nextFreeze.xSplit,
+                  ySplit: nextFreeze.ySplit,
+                  startRow: nextFreeze.startRow,
+                  startColumn: nextFreeze.startColumn,
+                });
+              } catch {
+                // ignore freeze replay error
+              }
+            }
+          }
+
+          // 3. Sync merged regions
+          if (rawWs) {
+            const curMerges: MergeRegion[] = Array.isArray(rawWs.getMergeData?.())
+              ? (rawWs.getMergeData() as MergeRegion[])
+              : [];
+            const mergeKey = (m: MergeRegion) =>
+              `${m.startRow}:${m.startColumn}:${m.endRow}:${m.endColumn}`;
+            const curKeys = new Set(curMerges.map(mergeKey));
+            const nextKeys = new Set(sheetView.mergeData.map(mergeKey));
+            const toRemove = curMerges.filter((m) => !nextKeys.has(mergeKey(m)));
+            const toAdd = sheetView.mergeData.filter((m) => !curKeys.has(mergeKey(m)));
+            if (toRemove.length > 0) {
+              try {
+                await univerAPI.executeCommand('sheet.mutation.remove-worksheet-merge', {
+                  unitId,
+                  subUnitId: sid,
+                  ranges: toRemove,
+                });
+              } catch {
+                // ignore
+              }
+            }
+            if (toAdd.length > 0) {
+              try {
+                await univerAPI.executeCommand('sheet.mutation.add-worksheet-merge', {
+                  unitId,
+                  subUnitId: sid,
+                  ranges: toAdd,
+                });
+              } catch {
+                // ignore
+              }
+            }
+          }
+
+          // 4. Sync column widths and row heights
+          if (sheetView.columnData) {
+            const colWidthMap: Record<number, number> = {};
+            const colRanges: Array<{ startRow: number; endRow: number; startColumn: number; endColumn: number }> = [];
+            for (const [cStr, cMeta] of Object.entries(sheetView.columnData)) {
+              const cIdx = Number(cStr);
+              if (Number.isInteger(cIdx) && typeof cMeta?.w === 'number' && cMeta.w > 0) {
+                colWidthMap[cIdx] = cMeta.w;
+                colRanges.push({ startRow: 0, endRow: 0, startColumn: cIdx, endColumn: cIdx });
+              }
+            }
+            if (colRanges.length > 0) {
+              try {
+                await univerAPI.executeCommand('sheet.mutation.set-worksheet-col-width', {
+                  unitId,
+                  subUnitId: sid,
+                  ranges: colRanges,
+                  colWidth: colWidthMap,
+                });
+              } catch {
+                // ignore
+              }
+            }
+          }
+          if (sheetView.rowData) {
+            const rowHeightMap: Record<number, number> = {};
+            const rowRanges: Array<{ startRow: number; endRow: number; startColumn: number; endColumn: number }> = [];
+            for (const [rStr, rMeta] of Object.entries(sheetView.rowData)) {
+              const rIdx = Number(rStr);
+              if (Number.isInteger(rIdx) && typeof rMeta?.h === 'number' && rMeta.h > 0) {
+                rowHeightMap[rIdx] = rMeta.h;
+                rowRanges.push({ startRow: rIdx, endRow: rIdx, startColumn: 0, endColumn: 0 });
+              }
+            }
+            if (rowRanges.length > 0) {
+              try {
+                await univerAPI.executeCommand('sheet.mutation.set-worksheet-row-height', {
+                  unitId,
+                  subUnitId: sid,
+                  ranges: rowRanges,
+                  rowHeight: rowHeightMap,
+                });
+              } catch {
+                // ignore
+              }
+            }
+          }
+
+          // 5. Sync cell values, formulas & styles
           const deltaMatrix: Record<number, Record<number, any>> = {};
           let changeCount = 0;
           const nextSeenKeys = new Set<string>();
@@ -1241,6 +1376,24 @@ function UniverSheetPaneImpl({
               subUnitId: sid,
               cellValue: deltaMatrix,
             });
+          }
+        }
+
+        // 6. Remove deleted sheets from local Univer instance
+        if (activeWb && typeof activeWb.getSheets === 'function' && snap.sheetOrder.length > 0) {
+          const localSheets = activeWb.getSheets() as Array<{ getSheetId?: () => string }>;
+          for (const ls of localSheets) {
+            const lsid = ls.getSheetId?.();
+            if (lsid && !remoteSheetSet.has(lsid)) {
+              try {
+                await univerAPI.executeCommand('sheet.mutation.remove-sheet', {
+                  unitId,
+                  subUnitId: lsid,
+                });
+              } catch {
+                // ignore
+              }
+            }
           }
         }
       } catch (err) {

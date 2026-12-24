@@ -1302,10 +1302,15 @@ function CollaborativeWorkspaceImpl({
               ydoc={ydoc}
               docId={docMeta.id}
               docType={docMeta.docType}
+              documentTitle={titleDraft}
               docEpoch={docMeta.docEpoch}
               role={role}
               userId={user.id}
+              userName={user.name}
               activeSheetSelection={activeSheetSelection}
+              onDocumentTitleChanged={(nextTitle) => setTitleDraft(nextTitle)}
+              onWorkspaceMutated={onDocMetaChanged}
+              onOpenNewDoc={onDocDuplicated}
               onOpenMcpModal={() => setShowMcpModal(true)}
               onClose={() => setActiveDrawer(null)}
               onNotify={(msg, tone) => {

@@ -2,11 +2,23 @@ import type {
   DocRole,
   DocType,
   ImportWarning,
+  PdfToolOperation,
   SheetBatchApplyResult,
   SheetToolOperation,
+  SlideToolOperation,
+  WordToolOperation,
+  WorkspaceToolAction,
 } from '@online-office/shared-schema';
 
-export type { ImportWarning, SheetBatchApplyResult, SheetToolOperation };
+export type {
+  ImportWarning,
+  PdfToolOperation,
+  SheetBatchApplyResult,
+  SheetToolOperation,
+  SlideToolOperation,
+  WordToolOperation,
+  WorkspaceToolAction,
+};
 
 export type AiProviderProtocol = 'openai' | 'anthropic' | 'gemini';
 
@@ -58,7 +70,10 @@ export interface SheetAgentTraceStep {
 
 export interface SheetAgentRequest {
   docId: string;
+  docType?: DocType;
+  documentTitle?: string;
   instruction: string;
+  history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   activeSheetName?: string;
   selectedRangeA1?: string;
   privacyMode?: 'full' | 'schema_only';
@@ -69,13 +84,20 @@ export interface SheetAgentRequest {
 
 export interface SheetAgentResponse {
   ok: true;
+  docType?: DocType;
   model: string;
   protocol: AiProviderProtocol;
   privacyMode: 'full' | 'schema_only';
   summary: string;
   assistantMessage: string;
   operations: SheetToolOperation[];
+  wordOperations?: WordToolOperation[];
+  slideOperations?: SlideToolOperation[];
+  pdfOperations?: PdfToolOperation[];
+  workspaceActions?: WorkspaceToolAction[];
   diffPreview: SheetBatchApplyResult | null;
+  summaryLines?: string[];
+  isHighRisk?: boolean;
   steps: SheetAgentTraceStep[];
 }
 

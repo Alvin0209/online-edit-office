@@ -4,13 +4,26 @@ import * as Y from 'yjs';
 import {
   type DocRole,
   type DocType,
+  type PdfToolOperation,
+  PdfYjsModel,
   type SheetBatchApplyResult,
   type SheetToolOperation,
+  type SlideToolOperation,
+  SlidesYjsModel,
+  type WordToolOperation,
+  type WorkspaceToolAction,
+  YDOC_ROOTS,
+  applyPdfOperations,
   applySheetOperations,
+  applySlideOperations,
+  applyWordOperations,
+  extractPlainTextExcerpt,
   getSheetOverview,
+  normalizeSheetOperation,
   querySheetCells,
   readSheetRange,
 } from '@online-office/shared-schema';
+import { buildAgentSystemPrompt } from './ai-skills.js';
 
 export type AiProviderProtocol = 'openai' | 'anthropic' | 'gemini';
 
@@ -166,7 +179,10 @@ export interface AiProposeResponse {
 
 export interface SheetAgentRequestBody {
   docId?: string;
+  docType?: DocType;
+  documentTitle?: string;
   instruction?: string;
+  history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   activeSheetName?: string;
   selectedRangeA1?: string;
   privacyMode?: 'full' | 'schema_only';
@@ -186,13 +202,20 @@ export interface SheetAgentTraceStep {
 
 export interface SheetAgentResponse {
   ok: true;
+  docType: DocType;
   model: string;
   protocol: AiProviderProtocol;
   privacyMode: 'full' | 'schema_only';
   summary: string;
   assistantMessage: string;
   operations: SheetToolOperation[];
+  wordOperations: WordToolOperation[];
+  slideOperations: SlideToolOperation[];
+  pdfOperations: PdfToolOperation[];
+  workspaceActions: WorkspaceToolAction[];
   diffPreview: SheetBatchApplyResult | null;
+  summaryLines: string[];
+  isHighRisk: boolean;
   steps: SheetAgentTraceStep[];
 }
 
@@ -662,14 +685,44 @@ async function callLlmWithTools(params: {
 }
 
 // ============================================================================
-// Spreadsheet ReAct Agent Tool Schemas
+// Unified Multi-Suite ReAct Agent Tool Schemas (Excel / Word / PPT / PDF / Workspace)
 // ============================================================================
 
-const SHEET_AGENT_TOOLS: LlmToolSchema[] = [
+const WORKSPACE_READ_TOOLS: LlmToolSchema[] = [
+  {
+    name: 'workspace_list_org_tree',
+    description: 'List organization departments, teams, and folders with their UUIDs so you can move or organize documents.',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
+    name: 'workspace_search_docs',
+    description: 'Search other accessible documents (Word/Excel/PPT/PDF) in the workspace by title keyword or docType for cross-document reference.',
+    parameters: {
+      type: 'object',
+      properties: {
+        q: { type: 'string', description: 'Optional title search keyword.' },
+        docType: { type: 'string', enum: ['doc', 'sheet', 'slide', 'pdf'] },
+      },
+    },
+  },
+  {
+    name: 'workspace_read_doc',
+    description: 'Read a summary or content excerpt of another workspace document by its docId UUID.',
+    parameters: {
+      type: 'object',
+      properties: {
+        docId: { type: 'string', description: 'Target document UUID from workspace_search_docs.' },
+      },
+      required: ['docId'],
+    },
+  },
+];
+
+const SHEET_READ_TOOLS: LlmToolSchema[] = [
   {
     name: 'sheet_get_overview',
     description:
-      'Inspect all worksheets in the workbook: names, used A1 bounds, inferred column headers & data types, min/max/sum stats, merges, error cells (#REF!/#DIV/0!), and sample rows.',
+      'Inspect all worksheets in the current workbook: names, used A1 bounds, inferred column headers & data types, min/max/sum stats, merges, error cells (#REF!/#DIV/0!), and sample rows.',
     parameters: {
       type: 'object',
       properties: {
@@ -681,12 +734,12 @@ const SHEET_AGENT_TOOLS: LlmToolSchema[] = [
   {
     name: 'sheet_read_range',
     description:
-      'Read exact values and formulas inside an A1 range (e.g. "A1:G30" or "Sheet2!B2:E25"). Use this before making precise edits.',
+      'Read exact values and formulas inside an A1 range (e.g. "A1:G30" or "Sheet2!B2:E25"). Always call this when referencing specific row numbers beyond sample rows.',
     parameters: {
       type: 'object',
       properties: {
         sheetName: { type: 'string', description: 'Optional worksheet name (defaults to active sheet).' },
-        range: { type: 'string', description: 'A1 range such as "A1:F20".' },
+        range: { type: 'string', description: 'A1 range such as "A1:F35".' },
         maxRows: { type: 'integer', description: 'Max rows to return (default 80, max 200).' },
       },
       required: ['range'],
@@ -708,28 +761,200 @@ const SHEET_AGENT_TOOLS: LlmToolSchema[] = [
       },
     },
   },
+];
+
+const WORD_READ_TOOLS: LlmToolSchema[] = [
   {
-    name: 'sheet_stage_operations',
-    description:
-      'Validate and stage a batch of structured spreadsheet operations (previewed to the user before applying). Prefer Excel formulas over hardcoding computed numbers! Supported op values: write_range, fill_formula, clear_range, format_range, insert_rows, delete_rows, insert_cols, delete_cols, merge_cells, unmerge_cells, set_column_width, set_row_height, set_freeze, create_sheet, rename_sheet, delete_sheet, sort_range, deduplicate_rows, create_summary_sheet.',
-    parameters: {
-      type: 'object',
-      properties: {
-        summary: {
-          type: 'string',
-          description: 'Concise Chinese summary describing what these operations will achieve.',
-        },
-        operations: {
-          type: 'array',
-          description:
-            'Ordered list of SheetToolOperation objects using A1 notation (1-based rows, letter columns). Examples: {"op":"write_range","startCell":"A10","values":[["合计","=SUM(B2:B9)"]]}, {"op":"fill_formula","sourceCell":"E2","targetRange":"E2:E20","formula":"=C2*D2"}, {"op":"format_range","range":"A1:F1","style":{"bold":true,"bgColor":"#EFF6FF","textColor":"#1E3A8A","align":"center"}}, {"op":"create_summary_sheet","groupByCol":"B","valueCols":["D","E"],"targetSheetName":"分类汇总","aggregation":"SUM"}.',
-          items: { type: 'object' },
-        },
-      },
-      required: ['summary', 'operations'],
-    },
+    name: 'word_read_doc',
+    description: 'Read the full Markdown text and headings outline of the currently open Word document.',
+    parameters: { type: 'object', properties: {} },
   },
 ];
+
+const SLIDE_READ_TOOLS: LlmToolSchema[] = [
+  {
+    name: 'slide_read_deck',
+    description: 'Read all slides (1-based index, title, text/table/chart elements, speaker notes) of the currently open PowerPoint deck.',
+    parameters: { type: 'object', properties: {} },
+  },
+];
+
+const PDF_READ_TOOLS: LlmToolSchema[] = [
+  {
+    name: 'pdf_read_annotations',
+    description: 'Read existing collaborative highlights and review sticky notes on the currently open PDF.',
+    parameters: { type: 'object', properties: {} },
+  },
+];
+
+function buildStagePlanTool(docType: DocType): LlmToolSchema {
+  const props: Record<string, unknown> = {
+    summary: {
+      type: 'string',
+      description: 'Concise Chinese summary describing the exact changes.',
+    },
+    workspaceActions: {
+      type: 'array',
+      description:
+        'Optional workspace actions: {"action":"rename_document","title":"新文件名"}, {"action":"move_document","parentFolderId":"<uuid>","orgName":"部门名"}, {"action":"create_document","docType":"doc|sheet|slide|pdf","title":"标题"}, {"action":"create_snapshot","label":"快照名"}.',
+      items: { type: 'object' },
+    },
+  };
+  if (docType === 'sheet') {
+    props.operations = {
+      type: 'array',
+      description:
+        'Ordered SheetToolOperation objects (A1 coordinates). Exact fields: write_range{startCell,values,sheetName?}, fill_formula{sourceCell,targetRange,formula?,sheetName?}, format_range{range,style,sheetName?}, set_freeze{rows,cols,sheetName?}, create_sheet{name}, rename_sheet{sheetName,newName}, delete_sheet{sheetName}, merge_cells{range}, set_column_width{range,width}, set_row_height{startRow,endRow?,height}, insert_rows/delete_rows{atRow,count}, insert_cols/delete_cols{atCol,count}, clear_range{range}, sort_range{range,sortByCol,order?,hasHeader?}, deduplicate_rows{range,keyCols?,hasHeader?}, create_summary_sheet{groupByCol,valueCols,targetSheetName,aggregation?,sourceSheetName?}.',
+      items: { type: 'object' },
+    };
+  } else if (docType === 'doc') {
+    props.wordOperations = {
+      type: 'array',
+      description:
+        'Ordered WordToolOperation objects: append_markdown{markdown}, prepend_markdown{markdown}, insert_after_heading{headingMatch,markdown}, replace_all_markdown{markdown}, find_replace{find,replace,replaceAll?}, insert_table{headers,rows}, generate_toc{}, cleanup_empty_lines{}.',
+      items: { type: 'object' },
+    };
+  } else if (docType === 'slide') {
+    props.slideOperations = {
+      type: 'array',
+      description:
+        'Ordered SlideToolOperation objects: add_slide{title,bodyText?,notes?,background?}, update_slide{slideIndex,title?,notes?,background?}, add_element{slideIndex,elementType?,content,x?,y?,w?,h?,bgColor?,textColor?}, duplicate_slide{slideIndex}, delete_slide{slideIndex}.',
+      items: { type: 'object' },
+    };
+  } else {
+    props.pdfOperations = {
+      type: 'array',
+      description:
+        'Ordered PdfToolOperation objects (normalized 0..1 coordinates): add_note{page,x,y,text,color?}, add_highlight{page,x,y,width?,height?,text?,color?}.',
+      items: { type: 'object' },
+    };
+  }
+
+  return {
+    name: 'stage_plan',
+    description:
+      'Validate and stage the complete execution plan (document edits and/or workspace actions such as rename_document, move_document, create_document, create_snapshot). Automatically runs dry-run validation before presenting to the user.',
+    parameters: {
+      type: 'object',
+      properties: props,
+      required: ['summary'],
+    },
+  };
+}
+
+function readWordDocTextForAgent(ydoc: Y.Doc): {
+  headings: Array<{ level: number; text: string }>;
+  text: string;
+  blockCount: number;
+} {
+  const frag = ydoc.getXmlFragment(YDOC_ROOTS.PROSEMIRROR);
+  const headings: Array<{ level: number; text: string }> = [];
+  const lines: string[] = [];
+  const collectText = (el: Y.XmlElement): string => {
+    let s = '';
+    for (let j = 0; j < el.length; j++) {
+      const ch = el.get(j);
+      if (ch instanceof Y.XmlText) s += ch.toString();
+      else if (ch instanceof Y.XmlElement) s += collectText(ch);
+    }
+    return s;
+  };
+  for (let i = 0; i < frag.length; i++) {
+    const ch = frag.get(i);
+    if (ch instanceof Y.XmlElement) {
+      const txt = collectText(ch).trim();
+      if (ch.nodeName === 'heading' && txt) {
+        const level = Number(ch.getAttribute('level') ?? 1) || 1;
+        headings.push({ level, text: txt });
+        lines.push(`${'#'.repeat(Math.max(1, Math.min(6, level)))} ${txt}`);
+      } else if (txt) {
+        lines.push(txt);
+      }
+    }
+  }
+  const full = lines.join('\n\n');
+  return {
+    headings,
+    blockCount: frag.length,
+    text: full.length > 10_000 ? `${full.slice(0, 10_000)}\n...[truncated]` : full,
+  };
+}
+
+function readSlideDeckForAgent(ydoc: Y.Doc) {
+  const sm = new SlidesYjsModel(ydoc);
+  const pages = sm.listSlides();
+  return {
+    slideCount: pages.length,
+    slides: pages.slice(0, 30).map((s, idx) => ({
+      slideIndex: idx + 1,
+      id: s.id,
+      title: s.title,
+      background: s.background,
+      notes: s.notes ?? '',
+      elements: s.elements
+        .filter((e) => !e.fromMaster)
+        .slice(0, 25)
+        .map((e) => ({
+          type: e.type,
+          content: (e.content ?? '').slice(0, 300),
+          ...(e.table ? { tableRows: e.table.rows.length } : {}),
+          ...(e.chart ? { chartTitle: e.chart.title, chartType: e.chart.chartType } : {}),
+        })),
+    })),
+  };
+}
+
+function normalizeWorkspaceActions(
+  raw: unknown,
+  currentTitle: string,
+): { actions: WorkspaceToolAction[]; summaryLines: string[] } {
+  if (!Array.isArray(raw) || raw.length === 0) return { actions: [], summaryLines: [] };
+  const actions: WorkspaceToolAction[] = [];
+  const summaryLines: string[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const action = String(obj.action ?? '').trim();
+    if (action === 'rename_document') {
+      const title = String(obj.title ?? obj.newTitle ?? obj.name ?? '').trim().slice(0, 120);
+      if (!title) throw new Error('rename_document 缺少新文件名 "title"');
+      if (title === currentTitle) {
+        throw new Error(`当前文档标题已经是「${title}」（无效空操作），请提供不同的新标题`);
+      }
+      actions.push({ action: 'rename_document', title });
+      summaryLines.push(`重命名当前文件标题「${currentTitle}」→「${title}」`);
+    } else if (action === 'move_document') {
+      const parentFolderId =
+        obj.parentFolderId === null || obj.parentFolderId === ''
+          ? null
+          : String(obj.parentFolderId ?? obj.orgNodeId ?? '').trim();
+      const orgName = typeof obj.orgName === 'string' ? obj.orgName.trim() : undefined;
+      actions.push({ action: 'move_document', parentFolderId, ...(orgName ? { orgName } : {}) });
+      summaryLines.push(
+        parentFolderId
+          ? `移动当前文档至组织目录「${orgName || parentFolderId.slice(0, 8)}」`
+          : '移出部门目录（设为未归类）',
+      );
+    } else if (action === 'create_document') {
+      const dt = String(obj.docType ?? 'doc').trim() as DocType;
+      if (!VALID_DOC_TYPES.has(dt)) throw new Error(`create_document 无效文档类型 "${dt}"`);
+      const title = String(obj.title ?? '').trim() || '新建文档';
+      const templateId = typeof obj.templateId === 'string' && obj.templateId.trim() ? obj.templateId.trim() : undefined;
+      const parentFolderId =
+        typeof obj.parentFolderId === 'string' && obj.parentFolderId.trim() ? obj.parentFolderId.trim() : null;
+      actions.push({ action: 'create_document', docType: dt, title, ...(templateId ? { templateId } : {}), parentFolderId });
+      summaryLines.push(`新建 ${dt.toUpperCase()} 文档「${title}」`);
+    } else if (action === 'create_snapshot') {
+      const label = String(obj.label ?? '').trim() || 'AI 里程碑快照';
+      const description = typeof obj.description === 'string' ? obj.description.trim() : undefined;
+      actions.push({ action: 'create_snapshot', label, ...(description ? { description } : {}) });
+      summaryLines.push(`创建历史版本快照「${label}」`);
+    } else {
+      throw new Error(`不支持的工作区动作 action="${action}"`);
+    }
+  }
+  return { actions, summaryLines };
+}
 
 function extractJsonObjectFromLlmText(raw: string): Record<string, unknown> | null {
   const trimmed = raw.trim();
@@ -853,12 +1078,13 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
   );
 
   // ==========================================================================
-  // Multi-Turn Tool-Calling Spreadsheet AI Agent (JSON or SSE Stream)
+  // Unified Multi-Suite ReAct Tool-Calling AI Agent (/api/ai/agent + /api/ai/sheet-agent)
   // ==========================================================================
-  app.post<{ Body: SheetAgentRequestBody }>(
-    '/api/ai/sheet-agent',
-    { logLevel: 'silent' },
-    async (req, reply) => {
+  const handleUnifiedAgent = async (
+    req: { body?: SheetAgentRequestBody; headers: Record<string, unknown> },
+    reply: import('fastify').FastifyReply,
+    forceSheetMode = false,
+  ) => {
       const t0 = Date.now();
       const user = await deps.resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
       const docId = typeof req.body?.docId === 'string' ? req.body.docId.trim() : '';
@@ -872,7 +1098,7 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
         throw Object.assign(new Error('缺少文档编号 docId'), { statusCode: 400 });
       }
       if (!instruction) {
-        throw Object.assign(new Error('请输入表格 AI 操作指令'), { statusCode: 400 });
+        throw Object.assign(new Error('请输入 AI 操作指令'), { statusCode: 400 });
       }
       if (instruction.length > MAX_INSTRUCTION_CHARS) {
         throw Object.assign(
@@ -881,28 +1107,54 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
         );
       }
 
-      await deps.requireDocRole(docId, user.id, ['owner', 'editor']);
+      const requestedType = req.body?.docType;
+      const role = await deps.requireDocRole(
+        docId,
+        user.id,
+        requestedType === 'pdf' ? ['owner', 'editor', 'commenter'] : ['owner', 'editor'],
+      );
 
       const cfg = readAiConfig();
       const { provider, providerUrl } = resolveEffectiveProvider(req.body?.provider, cfg);
 
-      // Load live Y.Doc (prefer client-provided current state if passed, else live collab/PG state)
       let ydoc: Y.Doc;
-      let docTitle = '表格';
+      let docType: DocType =
+        requestedType && VALID_DOC_TYPES.has(requestedType)
+          ? requestedType
+          : forceSheetMode
+            ? 'sheet'
+            : 'sheet';
+      let docTitle =
+        typeof req.body?.documentTitle === 'string' && req.body.documentTitle.trim()
+          ? req.body.documentTitle.trim()
+          : '当前文档';
+
       if (typeof req.body?.yjsStateV2Base64 === 'string' && req.body.yjsStateV2Base64.length > 0) {
         ydoc = new Y.Doc();
         const bytes = Buffer.from(req.body.yjsStateV2Base64, 'base64');
         if (bytes.byteLength > 0) Y.applyUpdateV2(ydoc, new Uint8Array(bytes));
+        const metaTitle = ydoc.getMap(YDOC_ROOTS.META).get('title');
+        if ((!req.body?.documentTitle || !req.body.documentTitle.trim()) && typeof metaTitle === 'string' && metaTitle.trim()) {
+          docTitle = metaTitle.trim();
+        }
       } else if (deps.loadLiveYDoc) {
         const loaded = await deps.loadLiveYDoc(docId);
-        if (loaded.docType !== 'sheet') {
+        if (forceSheetMode && loaded.docType !== 'sheet') {
           loaded.ydoc.destroy();
           throw Object.assign(new Error('当前文档不是 Excel 表格'), { statusCode: 400 });
         }
         ydoc = loaded.ydoc;
+        docType = loaded.docType;
         docTitle = loaded.title;
       } else {
-        throw Object.assign(new Error('无法加载实时表格状态'), { statusCode: 500 });
+        throw Object.assign(new Error('无法加载实时文档状态'), { statusCode: 500 });
+      }
+
+      if (docType !== 'pdf' && role === 'commenter') {
+        ydoc.destroy();
+        throw Object.assign(new Error('评论者仅可向 PDF 添加批注，无权编辑此文档正文'), {
+          statusCode: 403,
+        });
       }
 
       const sseWrite = (event: string, data: unknown) => {
@@ -921,84 +1173,141 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
           'Cache-Control': 'no-cache, no-transform',
           Connection: 'keep-alive',
           'X-Accel-Buffering': 'no',
-          'Access-Control-Allow-Origin': req.headers.origin || '*',
+          'Access-Control-Allow-Origin': String(req.headers.origin || '*'),
         });
       }
 
       const steps: SheetAgentTraceStep[] = [];
       let stagedOperations: SheetToolOperation[] = [];
+      let stagedWordOps: WordToolOperation[] = [];
+      let stagedSlideOps: SlideToolOperation[] = [];
+      let stagedPdfOps: PdfToolOperation[] = [];
+      let stagedWorkspaceActions: WorkspaceToolAction[] = [];
       let stagedSummary = '';
       let stagedDiff: SheetBatchApplyResult | null = null;
+      let stagedSummaryLines: string[] = [];
+      let stagedHighRisk = false;
       let finalAssistantText = '';
 
       try {
-        const rawOverview = getSheetOverview(ydoc, {
-          sheetName: req.body?.activeSheetName,
-          sampleRows: privacyMode === 'schema_only' ? 1 : 6,
-        });
-        const initialOverview =
-          privacyMode === 'schema_only'
-            ? {
-                ...rawOverview,
-                privacyNotice:
-                  'SCHEMA_ONLY PRIVACY MODE: Raw cell values are redacted; propose formulas/structure using column headers and A1 coordinates only.',
-                sheets: rawOverview.sheets.map((s) => ({
-                  ...s,
-                  sampleRows: [],
-                  columns: s.columns.map((c) => ({
-                    col: c.col,
-                    header: c.header,
-                    inferredType: c.inferredType,
-                    nonEmptyCount: c.nonEmptyCount,
-                    sampleValues: [],
+        // Build doc-type-specific initial snapshot context
+        let initialContext: Record<string, unknown>;
+        let contextLabel = docTitle;
+        let cachedSheetOverview: unknown = null;
+
+        if (docType === 'sheet') {
+          const rawOverview = getSheetOverview(ydoc, {
+            sheetName: req.body?.activeSheetName,
+            sampleRows: privacyMode === 'schema_only' ? 1 : 6,
+          });
+          cachedSheetOverview =
+            privacyMode === 'schema_only'
+              ? {
+                  ...rawOverview,
+                  privacyNotice:
+                    'SCHEMA_ONLY PRIVACY MODE: Raw cell values are redacted; propose formulas/structure using column headers and A1 coordinates only.',
+                  sheets: rawOverview.sheets.map((s) => ({
+                    ...s,
+                    sampleRows: [],
+                    columns: s.columns.map((c) => ({
+                      col: c.col,
+                      header: c.header,
+                      inferredType: c.inferredType,
+                      nonEmptyCount: c.nonEmptyCount,
+                      sampleValues: [],
+                    })),
                   })),
-                })),
-              }
-            : rawOverview;
+                }
+              : rawOverview;
+          contextLabel = `${docTitle} / ${rawOverview.activeSheetName}`;
+          initialContext = {
+            documentId: docId,
+            docType,
+            documentTitle: docTitle,
+            activeSheetName: req.body?.activeSheetName ?? rawOverview.activeSheetName,
+            selectedRangeA1: req.body?.selectedRangeA1 ?? null,
+            privacyMode,
+            workbookOverview: cachedSheetOverview,
+          };
+        } else if (docType === 'doc') {
+          const wordSummary = readWordDocTextForAgent(ydoc);
+          initialContext = {
+            documentId: docId,
+            docType,
+            documentTitle: docTitle,
+            headings: wordSummary.headings,
+            blockCount: wordSummary.blockCount,
+            excerpt: privacyMode === 'schema_only' ? '(仅结构模式：已脱敏正文)' : wordSummary.text.slice(0, 3500),
+          };
+        } else if (docType === 'slide') {
+          const deck = readSlideDeckForAgent(ydoc);
+          initialContext = {
+            documentId: docId,
+            docType,
+            documentTitle: docTitle,
+            deck,
+          };
+        } else {
+          const anns = new PdfYjsModel(ydoc).listAnnotations();
+          initialContext = {
+            documentId: docId,
+            docType,
+            documentTitle: docTitle,
+            annotationCount: anns.length,
+            recentAnnotations: anns.slice(-15),
+          };
+        }
 
-        const systemPrompt = [
-          'You are an expert enterprise Excel Spreadsheet AI Copilot inside Online Edit Office.',
-          'You operate on spreadsheets using standard A1 coordinates (1-based rows like A1, B2:E10, Sheet2!C5). NEVER use 0-based row/col coordinates.',
-          'Workflow rules:',
-          '1. Inspect the provided workbook overview. If you need exact rows/formulas, call sheet_read_range or sheet_query_cells.',
-          '2. Prefer dynamic Excel formulas (=SUM, =AVERAGE, =SUMIF, =COUNTIF, =IF, fill_formula, or create_summary_sheet) instead of hardcoding arithmetic results.',
-          '3. Whenever modifying the spreadsheet, ALWAYS call `sheet_stage_operations` with validated operations. If `sheet_stage_operations` returns a validation error, fix the operation and call it again.',
-          '4. If the user only asks an analytical question without requesting edits, answer concisely in Chinese without staging edits.',
-          '5. Reply in concise, clear Chinese.',
-        ].join('\n');
+        const systemPrompt = buildAgentSystemPrompt(docType);
+        const stageTool = buildStagePlanTool(docType);
+        // Keep legacy tool name alias `sheet_stage_operations` working seamlessly for sheet mode
+        const docTools: LlmToolSchema[] =
+          docType === 'sheet'
+            ? privacyMode === 'schema_only'
+              ? [SHEET_READ_TOOLS[0], ...WORKSPACE_READ_TOOLS.slice(0, 2), stageTool]
+              : [...SHEET_READ_TOOLS, ...WORKSPACE_READ_TOOLS, stageTool]
+            : docType === 'doc'
+              ? [...WORD_READ_TOOLS, ...WORKSPACE_READ_TOOLS, stageTool]
+              : docType === 'slide'
+                ? [...SLIDE_READ_TOOLS, ...WORKSPACE_READ_TOOLS, stageTool]
+                : [...PDF_READ_TOOLS, ...WORKSPACE_READ_TOOLS, stageTool];
 
-        const userContext = JSON.stringify({
-          workbookTitle: docTitle,
-          activeSheetName: req.body?.activeSheetName ?? rawOverview.activeSheetName,
-          selectedRangeA1: req.body?.selectedRangeA1 ?? null,
-          privacyMode,
-          overview: initialOverview,
-          instruction,
-        });
+        const historyMsgs: LlmMessage[] = Array.isArray(req.body?.history)
+          ? req.body!.history
+              .slice(-8)
+              .filter(
+                (h) =>
+                  h &&
+                  (h.role === 'user' || h.role === 'assistant') &&
+                  typeof h.content === 'string' &&
+                  h.content.trim().length > 0,
+              )
+              .map((h) => ({ role: h.role, content: h.content.slice(0, 1500) }))
+          : [];
 
         const messages: LlmMessage[] = [
           { role: 'system', content: systemPrompt },
-          { role: 'user', content: userContext },
+          ...historyMsgs,
+          {
+            role: 'user',
+            content: JSON.stringify({
+              context: initialContext,
+              instruction,
+            }),
+          },
         ];
-
-        const activeTools =
-          privacyMode === 'schema_only'
-            ? SHEET_AGENT_TOOLS.filter(
-                (t) => t.name === 'sheet_get_overview' || t.name === 'sheet_stage_operations',
-              )
-            : SHEET_AGENT_TOOLS;
 
         sseWrite('step', {
           step: 0,
           kind: 'tool_result',
-          summary: `已连接 ${provider.model}（${providerUrl.host}），正在分析工作簿「${rawOverview.activeSheetName}」...`,
+          summary: `已连接 ${provider.model}（${providerUrl.host}），正在分析「${contextLabel}」...`,
         });
 
         for (let turn = 1; turn <= MAX_AGENT_TURNS; turn++) {
           const turnRes = await callLlmWithTools({
             provider,
             messages,
-            tools: activeTools,
+            tools: docTools,
             timeoutMs: cfg.timeoutMs,
           });
 
@@ -1006,29 +1315,46 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
             finalAssistantText = turnRes.text;
           }
 
-          // Fallback: some smaller OpenAI-compatible models output JSON operations directly in text without calling tool_calls
           if (turnRes.toolCalls.length === 0) {
-            if (stagedOperations.length === 0 && turnRes.text) {
+            // Fallback for models that output JSON operations directly in plain text
+            if (
+              stagedOperations.length === 0 &&
+              stagedWordOps.length === 0 &&
+              stagedSlideOps.length === 0 &&
+              stagedPdfOps.length === 0 &&
+              stagedWorkspaceActions.length === 0 &&
+              turnRes.text
+            ) {
               const maybeJson = extractJsonObjectFromLlmText(turnRes.text);
-              if (maybeJson && Array.isArray(maybeJson.operations) && maybeJson.operations.length > 0) {
+              if (maybeJson) {
                 try {
-                  const ops = maybeJson.operations as SheetToolOperation[];
-                  const diff = applySheetOperations(ydoc, ops, { dryRun: true });
-                  stagedOperations = ops;
-                  stagedDiff = diff;
-                  stagedSummary =
-                    typeof maybeJson.summary === 'string' && maybeJson.summary.trim()
-                      ? maybeJson.summary.trim()
-                      : diff.summaryLines.join('；');
+                  if (docType === 'sheet' && Array.isArray(maybeJson.operations) && maybeJson.operations.length > 0) {
+                    const normalized = maybeJson.operations.map((o) => normalizeSheetOperation(o));
+                    const diff = applySheetOperations(ydoc, normalized, { dryRun: true });
+                    stagedOperations = normalized;
+                    stagedDiff = diff;
+                    stagedSummaryLines = [...diff.summaryLines];
+                    stagedHighRisk = diff.isHighRisk;
+                    stagedSummary =
+                      typeof maybeJson.summary === 'string' && maybeJson.summary.trim()
+                        ? maybeJson.summary.trim()
+                        : diff.summaryLines.join('；');
+                  }
                 } catch {
-                  // keep text response as answer
+                  // keep text response as analytical answer
                 }
               }
             }
+            const hasStaged =
+              stagedOperations.length > 0 ||
+              stagedWordOps.length > 0 ||
+              stagedSlideOps.length > 0 ||
+              stagedPdfOps.length > 0 ||
+              stagedWorkspaceActions.length > 0;
             const doneStep: SheetAgentTraceStep = {
               step: turn,
               kind: 'final',
-              summary: stagedOperations.length > 0 ? '已完成变更规划与干跑校验' : '已完成分析回答',
+              summary: hasStaged ? '已完成变更规划与干跑校验' : '已完成分析回答',
               ok: true,
             };
             steps.push(doneStep);
@@ -1045,18 +1371,34 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
           let stagedSuccessfullyThisTurn = false;
 
           for (const tc of turnRes.toolCalls) {
+            const callLabel =
+              tc.name === 'stage_plan' || tc.name === 'sheet_stage_operations'
+                ? '规划执行方案并执行 Dry-Run 校验...'
+                : tc.name === 'sheet_read_range'
+                  ? `读取表格区域 ${String(tc.arguments.range ?? 'A1:Z35')}`
+                  : tc.name === 'sheet_query_cells'
+                    ? `检索单元格（${String(tc.arguments.query ?? (tc.arguments.errorsOnly ? '公式错误' : '条件筛选'))}）`
+                    : tc.name === 'sheet_get_overview'
+                      ? '扫描工作簿结构概览'
+                      : tc.name === 'word_read_doc'
+                        ? '读取当前 Word 全文与大纲'
+                        : tc.name === 'slide_read_deck'
+                          ? '读取当前 PPT 全部页面与备注'
+                          : tc.name === 'pdf_read_annotations'
+                            ? '读取当前 PDF 协同批注'
+                            : tc.name === 'workspace_list_org_tree'
+                              ? '查询企业组织架构目录树'
+                              : tc.name === 'workspace_search_docs'
+                                ? `检索工作区文档（${String(tc.arguments.q ?? '全部')}）`
+                                : tc.name === 'workspace_read_doc'
+                                  ? '跨文档读取参考内容'
+                                  : `调用工具 ${tc.name}`;
+
             const callStep: SheetAgentTraceStep = {
               step: turn,
               kind: 'tool_call',
               toolName: tc.name,
-              summary:
-                tc.name === 'sheet_stage_operations'
-                  ? `规划表格变更并执行 Dry-Run 校验...`
-                  : tc.name === 'sheet_read_range'
-                    ? `读取区域 ${String(tc.arguments.range ?? 'A1:Z30')}`
-                    : tc.name === 'sheet_query_cells'
-                      ? `检索单元格（${String(tc.arguments.query ?? (tc.arguments.errorsOnly ? '公式错误' : '条件筛选'))}）`
-                      : `扫描工作簿结构概览`,
+              summary: callLabel,
             };
             steps.push(callStep);
             sseWrite('step', callStep);
@@ -1067,14 +1409,14 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
               if (tc.name === 'sheet_get_overview') {
                 toolOutput =
                   privacyMode === 'schema_only'
-                    ? initialOverview
+                    ? cachedSheetOverview
                     : getSheetOverview(ydoc, {
                         sheetName: typeof tc.arguments.sheetName === 'string' ? tc.arguments.sheetName : undefined,
                         sampleRows: typeof tc.arguments.sampleRows === 'number' ? tc.arguments.sampleRows : 6,
                       });
               } else if (tc.name === 'sheet_read_range') {
                 if (privacyMode === 'schema_only') {
-                  throw new Error('Schema-Only privacy mode blocks reading raw cell values.');
+                  throw new Error('Schema-Only 隐私脱敏模式禁止读取原始单元格数据。');
                 }
                 toolOutput = readSheetRange(ydoc, {
                   sheetName: typeof tc.arguments.sheetName === 'string' ? tc.arguments.sheetName : undefined,
@@ -1083,7 +1425,7 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
                 });
               } else if (tc.name === 'sheet_query_cells') {
                 if (privacyMode === 'schema_only') {
-                  throw new Error('Schema-Only privacy mode blocks querying raw cell values.');
+                  throw new Error('Schema-Only 隐私脱敏模式禁止检索原始单元格数据。');
                 }
                 toolOutput = querySheetCells(ydoc, {
                   sheetName: typeof tc.arguments.sheetName === 'string' ? tc.arguments.sheetName : undefined,
@@ -1093,26 +1435,151 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
                   errorsOnly: Boolean(tc.arguments.errorsOnly),
                   limit: typeof tc.arguments.limit === 'number' ? tc.arguments.limit : 40,
                 });
-              } else if (tc.name === 'sheet_stage_operations') {
-                const ops = tc.arguments.operations;
-                if (!Array.isArray(ops) || ops.length === 0) {
-                  throw new Error('operations must be a non-empty array of SheetToolOperation objects.');
+              } else if (tc.name === 'word_read_doc') {
+                toolOutput = readWordDocTextForAgent(ydoc);
+              } else if (tc.name === 'slide_read_deck') {
+                toolOutput = readSlideDeckForAgent(ydoc);
+              } else if (tc.name === 'pdf_read_annotations') {
+                toolOutput = { annotations: new PdfYjsModel(ydoc).listAnnotations() };
+              } else if (tc.name === 'workspace_list_org_tree') {
+                const orgRes = await app.inject({
+                  method: 'GET',
+                  url: '/api/org-nodes',
+                  headers: { 'x-user-id': user.id },
+                });
+                toolOutput = orgRes.json();
+              } else if (tc.name === 'workspace_search_docs') {
+                const params = new URLSearchParams();
+                if (typeof tc.arguments.q === 'string' && tc.arguments.q.trim()) params.set('q', tc.arguments.q.trim());
+                if (typeof tc.arguments.docType === 'string') params.set('docType', tc.arguments.docType);
+                const sRes = await app.inject({
+                  method: 'GET',
+                  url: `/api/docs${params.toString() ? `?${params.toString()}` : ''}`,
+                  headers: { 'x-user-id': user.id },
+                });
+                const sData = sRes.json() as { documents?: Array<Record<string, unknown>> };
+                toolOutput = {
+                  documents: (sData.documents ?? []).slice(0, 25).map((d) => ({
+                    id: d.id,
+                    title: d.title,
+                    docType: d.docType,
+                    orgPath: d.orgPath,
+                  })),
+                };
+              } else if (tc.name === 'workspace_read_doc') {
+                const refDocId = typeof tc.arguments.docId === 'string' ? tc.arguments.docId.trim() : '';
+                if (!refDocId || !deps.loadLiveYDoc) {
+                  throw new Error('需要有效的跨文档 docId');
                 }
-                const diff = applySheetOperations(ydoc, ops as SheetToolOperation[], { dryRun: true });
-                stagedOperations = ops as SheetToolOperation[];
-                stagedDiff = diff;
+                await deps.requireDocRole(refDocId, user.id, ['owner', 'editor', 'commenter', 'viewer']);
+                const refLoaded = await deps.loadLiveYDoc(refDocId);
+                try {
+                  if (refLoaded.docType === 'sheet') {
+                    toolOutput = {
+                      title: refLoaded.title,
+                      docType: 'sheet',
+                      overview: getSheetOverview(refLoaded.ydoc, { sampleRows: 10 }),
+                    };
+                  } else if (refLoaded.docType === 'doc') {
+                    toolOutput = {
+                      title: refLoaded.title,
+                      docType: 'doc',
+                      ...readWordDocTextForAgent(refLoaded.ydoc),
+                    };
+                  } else if (refLoaded.docType === 'slide') {
+                    toolOutput = {
+                      title: refLoaded.title,
+                      docType: 'slide',
+                      ...readSlideDeckForAgent(refLoaded.ydoc),
+                    };
+                  } else {
+                    toolOutput = {
+                      title: refLoaded.title,
+                      docType: 'pdf',
+                      excerpt: extractPlainTextExcerpt(refLoaded.ydoc, 1500),
+                    };
+                  }
+                } finally {
+                  refLoaded.ydoc.destroy();
+                }
+              } else if (tc.name === 'stage_plan' || tc.name === 'sheet_stage_operations') {
+                const wsNorm = normalizeWorkspaceActions(tc.arguments.workspaceActions, docTitle);
+                const nextSummaryLines: string[] = [...wsNorm.summaryLines];
+                let nextSheetOps: SheetToolOperation[] = [];
+                let nextWordOps: WordToolOperation[] = [];
+                let nextSlideOps: SlideToolOperation[] = [];
+                let nextPdfOps: PdfToolOperation[] = [];
+                let nextDiff: SheetBatchApplyResult | null = null;
+                let highRisk = false;
+
+                const rawSheetOps = tc.arguments.operations ?? tc.arguments.sheetOperations;
+                if (Array.isArray(rawSheetOps) && rawSheetOps.length > 0) {
+                  if (docType !== 'sheet') {
+                    throw new Error('当前文档不是 Excel 表格，不能提交 sheet operations');
+                  }
+                  nextSheetOps = rawSheetOps.map((o) => normalizeSheetOperation(o));
+                  nextDiff = applySheetOperations(ydoc, nextSheetOps, { dryRun: true });
+                  nextSummaryLines.push(...nextDiff.summaryLines);
+                  highRisk = highRisk || nextDiff.isHighRisk;
+                }
+
+                if (Array.isArray(tc.arguments.wordOperations) && tc.arguments.wordOperations.length > 0) {
+                  if (docType !== 'doc') throw new Error('当前文档不是 Word 文档');
+                  nextWordOps = tc.arguments.wordOperations as WordToolOperation[];
+                  const wRes = applyWordOperations(ydoc, nextWordOps, { dryRun: true });
+                  nextSummaryLines.push(...wRes.summaryLines);
+                  highRisk = highRisk || wRes.isHighRisk;
+                }
+
+                if (Array.isArray(tc.arguments.slideOperations) && tc.arguments.slideOperations.length > 0) {
+                  if (docType !== 'slide') throw new Error('当前文档不是 PPT 演示文稿');
+                  nextSlideOps = tc.arguments.slideOperations as SlideToolOperation[];
+                  const sRes = applySlideOperations(ydoc, nextSlideOps, { dryRun: true });
+                  nextSummaryLines.push(...sRes.summaryLines);
+                  highRisk = highRisk || sRes.isHighRisk;
+                }
+
+                if (Array.isArray(tc.arguments.pdfOperations) && tc.arguments.pdfOperations.length > 0) {
+                  if (docType !== 'pdf') throw new Error('当前文档不是 PDF 文档');
+                  nextPdfOps = tc.arguments.pdfOperations as PdfToolOperation[];
+                  const pRes = applyPdfOperations(ydoc, nextPdfOps, {
+                    authorId: user.id,
+                    authorName: `${user.name} (AI)`,
+                    dryRun: true,
+                  });
+                  nextSummaryLines.push(...pRes.summaryLines);
+                }
+
+                if (
+                  wsNorm.actions.length === 0 &&
+                  nextSheetOps.length === 0 &&
+                  nextWordOps.length === 0 &&
+                  nextSlideOps.length === 0 &&
+                  nextPdfOps.length === 0
+                ) {
+                  throw new Error('stage_plan 至少需要包含一项有效的文档变更或 workspaceActions');
+                }
+
+                stagedWorkspaceActions = wsNorm.actions;
+                stagedOperations = nextSheetOps;
+                stagedWordOps = nextWordOps;
+                stagedSlideOps = nextSlideOps;
+                stagedPdfOps = nextPdfOps;
+                stagedDiff = nextDiff;
+                stagedSummaryLines = nextSummaryLines;
+                stagedHighRisk = highRisk;
                 stagedSummary =
                   typeof tc.arguments.summary === 'string' && tc.arguments.summary.trim()
                     ? tc.arguments.summary.trim()
-                    : diff.summaryLines.join('；');
+                    : nextSummaryLines.join('；');
                 stagedSuccessfullyThisTurn = true;
+
                 toolOutput = {
                   validated: true,
-                  operationsApplied: diff.operationsApplied,
-                  affectedCellCount: diff.affectedCellCount,
-                  affectedRanges: diff.affectedRanges,
-                  summaryLines: diff.summaryLines,
-                  warnings: diff.warnings,
+                  summaryLines: nextSummaryLines,
+                  affectedCellCount: nextDiff?.affectedCellCount ?? 0,
+                  affectedRanges: nextDiff?.affectedRanges ?? [],
+                  warnings: nextDiff?.warnings ?? [],
                 };
               } else {
                 throw new Error(`Unknown tool: ${tc.name}`);
@@ -1121,7 +1588,7 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
               toolOk = false;
               toolOutput = {
                 error: err instanceof Error ? err.message : String(err),
-                hint: 'Fix the parameters or A1 coordinates and retry.',
+                hint: '请根据上方错误说明修正字段名或参数后重试 stage_plan。',
               };
             }
 
@@ -1131,8 +1598,8 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
               toolName: tc.name,
               ok: toolOk,
               summary: toolOk
-                ? tc.name === 'sheet_stage_operations' && stagedDiff
-                  ? `校验通过：将影响 ${stagedDiff.affectedCellCount} 格（${stagedDiff.affectedRanges.slice(0, 3).join(', ') || '结构调整'}）`
+                ? tc.name === 'stage_plan' || tc.name === 'sheet_stage_operations'
+                  ? `校验通过：已规划 ${stagedSummaryLines.length} 项变更${stagedDiff && stagedDiff.affectedCellCount > 0 ? `（影响 ${stagedDiff.affectedCellCount} 格）` : ''}`
                   : `${tc.name} 执行成功`
                 : `${tc.name} 校验未通过，正在让模型自动修正：${String((toolOutput as { error?: string }).error ?? '')}`,
             };
@@ -1148,33 +1615,39 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
           }
 
           if (stagedSuccessfullyThisTurn && turn >= 2) {
-            // One clean finish without burning extra tokens if already validated
             break;
           }
         }
 
         const payload: SheetAgentResponse = {
           ok: true,
+          docType,
           model: provider.model,
           protocol: provider.protocol,
           privacyMode,
           summary:
             stagedSummary ||
-            (stagedDiff ? stagedDiff.summaryLines.join('；') : 'AI 已完成分析'),
+            (stagedSummaryLines.length > 0 ? stagedSummaryLines.join('；') : 'AI 已完成分析'),
           assistantMessage:
             finalAssistantText ||
-            (stagedDiff
-              ? `已为你规划 ${stagedOperations.length} 项表格操作：\n${stagedDiff.summaryLines.map((l) => `• ${l}`).join('\n')}`
+            (stagedSummaryLines.length > 0
+              ? `已为你规划 ${stagedSummaryLines.length} 项操作：\n${stagedSummaryLines.map((l) => `• ${l}`).join('\n')}`
               : '已完成分析。'),
           operations: stagedOperations,
+          wordOperations: stagedWordOps,
+          slideOperations: stagedSlideOps,
+          pdfOperations: stagedPdfOps,
+          workspaceActions: stagedWorkspaceActions,
           diffPreview: stagedDiff,
+          summaryLines: stagedSummaryLines,
+          isHighRisk: stagedHighRisk,
           steps,
         };
 
         await deps.recordAudit?.({
           userId: user.id,
           source: 'ai_agent',
-          toolName: 'ai_sheet_agent',
+          toolName: `ai_${docType}_agent`,
           docId,
           summary: `${provider.model}: ${payload.summary}`,
           status: 'ok',
@@ -1189,11 +1662,11 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
         }
         return payload;
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'AI 表格代理执行失败';
+        const message = err instanceof Error ? err.message : 'AI 代理执行失败';
         await deps.recordAudit?.({
           userId: user.id,
           source: 'ai_agent',
-          toolName: 'ai_sheet_agent',
+          toolName: `ai_${docType}_agent`,
           docId,
           summary: message,
           status: 'error',
@@ -1208,7 +1681,18 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
       } finally {
         ydoc.destroy();
       }
-    },
+  };
+
+  app.post<{ Body: SheetAgentRequestBody }>(
+    '/api/ai/agent',
+    { logLevel: 'silent' },
+    async (req, reply) => handleUnifiedAgent(req, reply, false),
+  );
+
+  app.post<{ Body: SheetAgentRequestBody }>(
+    '/api/ai/sheet-agent',
+    { logLevel: 'silent' },
+    async (req, reply) => handleUnifiedAgent(req, reply, true),
   );
 
   // ==========================================================================
