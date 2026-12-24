@@ -4,6 +4,23 @@ All notable changes to **Online Edit Office** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-24
+
+### Hardened & Upgraded — Zero-Escalation MCP Authorization, 24-Tool External AI Capabilities & Master Prompt Pack
+- **Zero-Escalation Authorization Red Lines (`apps/api/src/mcp-routes.ts`, `apps/api/src/index.ts`, `apps/api/src/ai-routes.ts`, `apps/mcp/src/index.ts`)**:
+  - **Fail-Closed Auth**: Removed silent Alice/owner fallback on `/mcp` and `apps/mcp/dist/index.js` stdio bridge; unauthenticated requests now strictly return `401`.
+  - **4-Layer Effective Permission Intersection**: Enforces `Per-Doc RBAC ∩ User Workspace Role Ceiling ∩ Token Scopes ∩ Recursive Org-Folder Subtree Sandbox` on every request, including real-time scope clamping when a user is demoted after token issuance, and `403` guards blocking `viewer`/`commenter` users from minting elevated tokens or self-promoting via `POST /api/docs`, `/api/docs/import`, `/api/docs/:id/duplicate`, or `/api/assets/upload`.
+  - **Session Isolation & Revocation**: Bound `Mcp-Session-Id` to `(userId, tokenId)` on `POST /mcp` & authenticated `DELETE /mcp` (blocking cross-user session hijack with `403` + `denied` audit log) and immediately invalidating active sessions upon token revocation.
+  - **Recursive Subtree Org-Folder Sandbox**: Fixed all `allowedOrgNodeIds` bypasses across document creation, move destinations, trash recovery, org-node edits/root deletion, ACL operations, `office_list_org_tree`, and MCP Resources (`office://org/tree`, `office://docs/recent`).
+  - **In-App AI Commenter Guard & Prompt-Injection Defense**: Blocked `commenter` from staging `workspaceActions` or spoofing `docType` via `yjsStateV2Base64`, logged all 401/403 denials as `status: 'denied'` in `mcp_audit_logs`, and attached `UNTRUSTED_DOCUMENT_DATA` boundary markers to content-reading tools.
+- **Supercharged External Model Capabilities (20 → 24 MCP Tools, 5 Resources, 6 Prompts)**:
+  - Added `office_whoami` (session identity & permission envelope preflight), `office_check_doc_access` (per-doc RBAC & sandbox preflight), `office_list_comments`, and `office_add_comment` (`create`/`reply`/`resolve`/`reopen` with new `comment:write` scope).
+  - Upgraded `word_edit_blocks`, `slide_edit_elements`, and `pdf_add_annotation` with atomic `operations[]` batching + `dryRun` (100% backward-compatible with legacy single-op args), added `normalizeSheetOperation` tolerance to `sheet_batch_ops`, and added standard MCP `2025-03-26` tool `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) on all 24 tools.
+  - Added MCP Resources `office://me/permissions` and `office://skill/guide`, plus MCP Prompts `sheet_wps_dashboard_builder` and `office_cross_doc_briefing`.
+- **External AI Prompt Pack & Upgraded MCP UI (`apps/api/src/ai-skills.ts`, `docs/skills/online-edit-office/SKILL.md`, `docs/EXTERNAL_AI_PROMPT_PACK.md`, `McpIntegrationModal.tsx`)**:
+  - Added role-ceiling scope locks, interactive department/folder sandbox picker (`allowedOrgNodeIds`), 1-click External AI System Prompt copy, tool security badges, and distinct `越权拦截 (denied)` audit badges in `McpIntegrationModal`.
+- **Verified**: `44/44` Vitest tests, `740/740` pure-permissive license check, 9/9 live PostgreSQL + MCP + compiled stdio bridge zero-escalation E2E checks, and live Chromium UI verification across Owner & Viewer roles (`0` console/network errors).
+
 ## [0.6.1] - 2026-12-24
 
 ### Upgraded — Native Excel Grid-Embedded Charts (1:1 Cell Anchor, Scroll/Zoom/Clip Lockstep & Y-Axis Polish)

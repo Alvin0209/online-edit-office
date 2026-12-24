@@ -54,7 +54,7 @@
 | **是否依赖 LibreOffice / JVM** | **否（纯 Node.js + 浏览器原生引擎，轻量秒启）** | 否（C++ 服务端渲染集群） | 是（LibreOffice 内核） | 是（Spring Boot JVM + LibreOffice） |
 | **无数据库 URL `iframe` 预览** | **内置 `/preview` 独立微服务 + HMAC 防篡改水印 + 防下载/打印锁** | 需配合业务回调与 Document Server | 需 WOPI 协议宿主 | 内置 URL 预览（转 PDF/HTML） |
 | **多人协同与安全机制** | **Yjs CRDT + 服务端二进制全帧 RBAC + Epoch 安全回滚** | 服务端会话协同 | 服务端 Tile 渲染协同 | 不支持 |
-| **AI Agent / MCP 生态** | **内置多模型 BYOK 表格操盘手 + 远程 Streamable HTTP(`/mcp`) & Stdio MCP（20 项实时协同工具 + Scoped Token + 审计日志）** | 需外部插件 | 需外部集成 | 无 |
+| **AI Agent / MCP 生态** | **内置多模型 AI 助手与专家库 + 远程 Streamable HTTP(`/mcp`) & Stdio MCP（24 项实时协同工具 + Scoped Token + 审计日志）** | 需外部插件 | 需外部集成 | 无 |
 
 > **选型透明说明**：若你需要 100% 桌面级 Word 复杂宏/VBA 执行或动态透视表刷新且可接受 AGPL/商业授权，ONLYOFFICE / Collabora 仍是成熟选择；若你优先看重 **零 GPL/AGPL 商用安全、免 LibreOffice 轻量部署、一行 `iframe` 接入内网预览、TypeScript 全栈可深度二开或 AI MCP 集成**，Online Edit Office 正是为此打造。
 
@@ -68,7 +68,7 @@
 <img src="./docs/screenshots/word-editor.png" alt="Word 高保真 A4 排版与文档大纲" width="100%" />
 
 ### 2. Excel 独立公式线程表格、交互式图表引擎与 10 套开源企业模板库（`v0.6.0` 升级）
-公式计算运行在独立 Web Worker 线程中，支持 50,000+ 单元格与跨表动态公式（`SUMIF`/`COUNTIF`/`IF`）实时联动；内置 **9 类纯 MIT 交互式图表引擎（柱状图、堆叠柱状图、条形图、折线图、面积图、饼图、环形图、柱折双轴组合图、散点图）**（支持公式联动、拖拽缩放、一键切换图型、高清 PNG 导出与 `.xlsx` 内嵌导出），并配备 **AI 一键公式体检、自适应列宽/行高、条件格式数据条/色阶、表头自动筛选、单元格批注** 及 10 套纯 MIT 开源中文企业级模板。
+公式计算运行在独立 Web Worker 线程中，支持 50,000+ 单元格与跨表动态公式（`SUMIF`/`COUNTIF`/`IF`）实时联动；内置 **9 类纯 MIT 交互式图表引擎（柱状图、堆叠柱状图、条形图、折线图、面积图、饼图、环形图、柱折双轴组合图、散点图）**（支持公式联动、拖拽缩放、一键切换图型、单独下载 PNG、导出可编辑的 Excel 原生图表与跨表引用、按金额显示格式加宽列），并配备 **AI 一键公式体检、自适应列宽/行高、条件格式数据条/色阶、表头自动筛选、单元格批注** 及 10 套纯 MIT 开源中文企业级模板。
 
 <table>
   <tr>
@@ -148,9 +148,11 @@
 
 - **🏢 企业级组织架构树**：支持无限级 `部门 → 小组 → 目录` 管理、子树递归筛选、新建/上传时自动归属当前目录，以及单篇/批量文档一键归档移动。
 - **⌨️ 桌面级效率与质感**：全局 **`Ctrl+K` Spotlight 命令指挥台**、组织节点与文档卡片 **右键上下文菜单**、**URL 深度分享链接（`?doc=<id>`）**、可拖拽调宽/一键折叠侧栏（`Ctrl+\`）、非阻塞玻璃态浮层 Toast、**亮色/深色双主题**，以及支持 **引用定位 + 嵌套回复 + `@成员` 提醒** 的协同评论面板。
-- **🤖 多模型 AI 表格操盘手 & 企业级 MCP Server（`v0.5.0` 重磅升级）**：
-  - **第三方大模型自然语言操表（BYOK）**：内置零第三方 SDK 依赖的多协议模型适配器（一键切换 **DeepSeek / 通义千问 / Gemini / OpenAI / Claude / 智谱 GLM / Kimi / 本地 Ollama**），基于 A1 坐标系实现多轮 Tool Calling、SSE 实时推理轨迹、Dry-Run 干跑自动纠错、**仅传表头脱敏隐私模式（`schema_only`）**、Diff 预览与 `Ctrl+Z` 单步撤销；保留 100% 离线可用的 Tier-0 确定性变换与 `AI_LOCAL_ONLY=true` 内网红线。
-  - **远程 Streamable HTTP（`/mcp`）+ 本地 Stdio MCP 服务**：提供 **20 项实时协同工具**（经由 Collab `openDirectConnection` 实时读写 `Y.Doc` 并毫秒广播给在线浏览器，覆盖 Excel 批量操作/公式填充/动态 `SUMIF` 汇总新表、Word/PPT/PDF 编辑、组织树、ACL、快照回滚与 `preview_create_link` 防篡改水印预览签票），配套 **Scoped API 令牌管理弹窗、高危操作写前自动快照与全链路审计日志**。
+- **[AI 助手、专家库与 MCP 库](./docs/AI_ASSISTANT.md)**
+  - 在四类编辑器右下角打开 AI 助手，查看当前文件夹与文档权限。专家库收录 20 位办公专家，按文件类型展示。可搜索技能并多选专家，共同生成一份回答或变更预览。
+  - 对话可回看最近 30 轮，点击「上下文」可查看下一次请求携带的历史问答。Excel 支持一次预览多张图表，按轮次查看处理过程和应用状态。
+  - 支持服务端模型、自带密钥和本地 Ollama。可预览变更，按需开启自动应用，在 MCP 库中控制目录查询、文档搜索和跨文件读取。Word、Excel 和 PPT 还提供离线工具。
+  - **远程 Streamable HTTP（`/mcp`）+ 本地 Stdio MCP 服务**：提供 **24 项实时协同工具**（经由 Collab `openDirectConnection` 实时读写 `Y.Doc` 并毫秒广播给在线浏览器，覆盖 Excel 批量操作/公式填充/动态 `SUMIF` 汇总新表、Word/PPT/PDF 编辑、组织树、ACL、快照回滚与 `preview_create_link` 防篡改水印预览签票），配套 **Scoped API 令牌管理弹窗、高危操作写前自动快照与全链路审计日志**。
 - **🔒 诚实持久化保存态、全帧 RBAC 与 Epoch 安全回滚**：移除盲目超时假绿灯，严格按客户端 `persistedClocks` 等待 PostgreSQL WAL 落盘确认（`WAL_SAVED` / `WAL_SAVE_FAILED`）；Hocuspocus 在线帧拦截关闭 `SyncReply`/`BroadcastStateless`/pending-struct/DeleteSet 越权绕过，支持长会话自动续签 JWT（`/collab-token`）、撤销成员权限（`DELETE /acl/:userId`）与多节点 Valkey 即时踢出；导入 OOXML 含修订痕迹/VBA 宏/透视表时主动展示兼容性提示并提供「下载导入原件」。
 
 ---
@@ -414,10 +416,10 @@ online-edit-office/
 ### 3. 完全断网的内网 / 政企隔离环境可以部署运行吗？
 **可以。** 全部引擎依赖（TipTap、Univer、PDF.js、pdf-lib、Hocuspocus、PostgreSQL、SeaweedFS）均为本地自托管，不依赖任何公网 SaaS 或云端转换接口；内置的 Tier-0 智能变换 100% 离线确定性执行，Tier-1 AI 建议默认关闭（`AI_ENABLED=false`）且支持 `AI_LOCAL_ONLY=true` 仅允许对接内网本地 Ollama。
 
-### 4. 如何将本项目接入 Claude / Cursor / Antigravity / Dify / Coze 等 AI Agent？
-项目内置**零第三方依赖、纯 MIT 协议的双模式 MCP 服务**（支持 **20 项实时协同工具**、3 项 Resources 与 3 项 Prompts）：
-- **远程 Streamable HTTP（推荐）**：在工作台右上角打开 **「MCP 服务与开放 API 令牌」** 签发细粒度 `oo_mcp_...` Bearer Token，直接将 `http://你的服务地址:4120/mcp` 接入 Cursor、Dify、Coze、n8n 或自研 Agent；
-- **本地 Stdio 桥接**：执行 `npm run build:mcp` 后配置 `node apps/mcp/dist/index.js`（传入 `OFFICE_API_URL` 与 `OFFICE_API_TOKEN`），即可通过 Claude Desktop / Antigravity 实时读写在线 Excel/Word/PPT/PDF 与签发水印预览链接，所有高危写操作均自动创建写前快照并记录审计日志。
+### 4. 如何将本项目接入 Claude / Cursor / Antigravity / Dify / Coze / DeepSeek 等外部 AI 模型？
+项目内置**零第三方依赖、纯 MIT 协议的双模式 MCP 服务（MCP `2025-03-26` + 工具安全注解）**，共暴露 **24 项实时协同工具**、**5 项 Resources**（含 `office://me/permissions`、`office://skill/guide`）与 **6 项内置 Prompts**，并坚持**零越权硬红线**（`当前用户逐文档 RBAC ∩ 用户工作区最高角色上限 ∩ Token Scopes ∩ 部门目录子树沙盒` 四重交集校验 + Fail-Closed 认证 + 会话隔离 + 防间接提示词注入）：
+- **远程 Streamable HTTP（推荐）**：在工作台打开 **「MCP 服务、零越权令牌与外部 AI 强化配置」**，按当前角色权限上限签发最小权限 `oo_mcp_...` Bearer Token（支持一键绑定部门目录沙盒）并直接一键复制强化版 System Prompt，将 `http://你的服务地址:4120/mcp` 接入 Cursor、Dify、Coze、n8n 或自研 Agent；
+- **本地 Stdio 桥接**：执行 `npm run build:mcp` 后配置 `node apps/mcp/dist/index.js`（必填 `OFFICE_API_URL` 与 `OFFICE_API_TOKEN`，默认 Fail-Closed 拒绝无凭据调用），即可通过 Claude Desktop / Antigravity 实时操控在线 Excel（活公式 + 嵌入式图表）、Word 批量块/表格、PPT 增删改页、PDF 批量批注、协同评论线程与水印预览链接，所有越权尝试均记录为 `denied` 审计日志。详细外部模型接入提示词包参见 [docs/EXTERNAL_AI_PROMPT_PACK.md](docs/EXTERNAL_AI_PROMPT_PACK.md) 与 [docs/skills/online-edit-office/SKILL.md](docs/skills/online-edit-office/SKILL.md)。
 
 ### 5. Office 复杂文件导入导出保真度如何？遇到高级特性会怎样？
 本仓库内置自动化 OOXML 回归探针（`npm run test:office:fidelity`）与 Vitest 单测（32/32 通过），支持 Word 嵌套表格/合并单元格/多级列表/OMML 公式/DrawingML 文本框、Excel 60 套内置与自定义 `<dxf>` 表样式/结构化引用公式/条件格式与 `SUBTOTAL` 汇总行无损导出、PPT 9 级母版继承/原生 SVG 图表（含 `multiLvlStrCache` 与图例）/真椭圆与演讲备注、PDF `/Rotate` + `/CropBox` + 双模式导出。对于暂不可在线编辑的高级特性（如 VBA 宏、动态透视表刷新），系统会主动展示兼容性提示并提供一键「下载导入原件」。

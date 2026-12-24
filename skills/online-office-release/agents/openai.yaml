@@ -1,0 +1,4 @@
+interface:
+  display_name: "Online Office Release"
+  short_description: "Release onlineOffice safely to GitHub and its Wiki"
+  default_prompt: "Use $online-office-release to prepare and publish a versioned onlineOffice release."
