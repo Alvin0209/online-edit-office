@@ -39,6 +39,13 @@ const RESIZE_HANDLES: ResizeHandleDir[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw'
 const FONT_FALLBACK =
   '"Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif';
 
+function cssFontFamily(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  return raw.includes(',') || raw.includes('"')
+    ? `${raw}, ${FONT_FALLBACK}`
+    : `"${raw}", ${FONT_FALLBACK}`;
+}
+
 const POLYGON_SHAPES = new Set<SlideShapeKind>([
   'triangle',
   'diamond',
@@ -760,7 +767,10 @@ function renderRichParagraphs(
             className="slide-rich-bullet"
             style={{
               color: p.bulletColor ?? p.runs[0]?.color ?? fallbackColor,
-              fontSize: `${p.runs[0]?.fontSize ?? fallbackFontSize}px`,
+              fontSize: `${p.bulletFontSize ?? p.runs[0]?.fontSize ?? fallbackFontSize}px`,
+              fontFamily: p.bulletFontFamily
+                ? `${p.bulletFontFamily}, ${FONT_FALLBACK}`
+                : undefined,
             }}
           >
             {p.bullet}{' '}
@@ -802,6 +812,9 @@ function renderRichParagraphs(
                   fontSize: `${r.fontSize ?? fallbackFontSize}px`,
                   fontWeight: r.bold ? 700 : 400,
                   fontStyle: r.italic ? 'italic' : 'normal',
+                  textTransform: r.textTransform,
+                  fontVariant: r.smallCaps ? 'small-caps' : undefined,
+                  verticalAlign: r.verticalAlign,
                   textDecoration: decorations.length > 0 ? decorations.join(' ') : undefined,
                   fontFamily: r.fontFamily
                     ? (r.fontFamily.includes(',') || r.fontFamily.includes('"')
@@ -854,7 +867,9 @@ function InlineTextEditor({
         fontWeight: el.bold ? 700 : 400,
         fontStyle: el.italic ? 'italic' : 'normal',
         textAlign: el.align ?? 'left',
-        fontFamily: el.fontFamily ? `"${el.fontFamily}", ${FONT_FALLBACK}` : FONT_FALLBACK,
+        fontFamily: cssFontFamily(el.fontFamily) ?? FONT_FALLBACK,
+        writingMode: el.textOrientation === 'horizontal' ? undefined : el.textOrientation,
+        textOrientation: el.textOrientation === 'horizontal' ? undefined : 'mixed',
       }}
       onClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
@@ -1389,7 +1404,11 @@ function SlideSurfaceImpl({
               ) : useRichParagraphs ? (
                 <div
                   className="slide-rich-text"
-                  style={el.noWrap ? { whiteSpace: 'nowrap' } : undefined}
+                  style={{
+                    ...(el.noWrap ? { whiteSpace: 'nowrap' } : {}),
+                    writingMode: el.textOrientation === 'horizontal' ? undefined : el.textOrientation,
+                    textOrientation: el.textOrientation === 'horizontal' ? undefined : 'mixed',
+                  }}
                 >
                   {renderRichParagraphs(
                     el.paragraphs!,
@@ -1407,9 +1426,11 @@ function SlideSurfaceImpl({
                     fontWeight: el.bold ? 700 : 400,
                     fontStyle: el.italic ? 'italic' : 'normal',
                     textAlign: el.align ?? 'left',
-                    fontFamily: el.fontFamily ? `"${el.fontFamily}", ${FONT_FALLBACK}` : undefined,
+                    fontFamily: cssFontFamily(el.fontFamily),
                     lineHeight: 1.22,
                     whiteSpace: el.noWrap ? 'nowrap' : 'pre-wrap',
+                    writingMode: el.textOrientation === 'horizontal' ? undefined : el.textOrientation,
+                    textOrientation: el.textOrientation === 'horizontal' ? undefined : 'mixed',
                   }}
                 >
                   {displayText}

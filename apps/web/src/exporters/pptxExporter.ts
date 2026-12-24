@@ -211,6 +211,9 @@ function buildTextPropsFromParagraphs(
         italic: r.italic ?? Boolean(el.italic),
         align,
       };
+      if (r.verticalAlign === 'super') opts.superscript = true;
+      if (r.verticalAlign === 'sub') opts.subscript = true;
+      if (r.letterSpacing) opts.charSpacing = r.letterSpacing;
       if (runColor) opts.color = runColor.color;
       if (r.underline) opts.underline = { style: 'sng' };
       if (r.strike) opts.strike = 'sngStrike';
@@ -223,7 +226,12 @@ function buildTextPropsFromParagraphs(
         opts.hyperlink = { slide: r.slideJumpIndex + 1 };
       }
       if (rIdx === 0 && p.bullet) {
-        opts.bullet = true;
+        const codePoint = p.bullet.codePointAt(0);
+        opts.bullet = {
+          type: 'bullet',
+          ...(codePoint !== undefined ? { characterCode: codePoint.toString(16).toUpperCase() } : {}),
+          ...(p.marginLeft !== undefined ? { indent: pxToPt(p.marginLeft, 10) } : {}),
+        };
       }
       if (rIdx === 0 && p.spaceBefore) {
         opts.paraSpaceBefore = pxToPt(p.spaceBefore, 0);
@@ -234,7 +242,7 @@ function buildTextPropsFromParagraphs(
       if (isLastRun && !isLastPara) {
         opts.breakLine = true;
       }
-      items.push({ text: r.text, options: opts });
+      items.push({ text: r.textTransform === 'uppercase' ? r.text.toUpperCase() : r.text, options: opts });
     });
   });
   return items;
@@ -266,8 +274,14 @@ export async function exportSlidesToPptxBlob(
     inchW = 10;
     inchH = 5.625;
   } else {
-    inchW = Math.max(4, Math.min(20, Number((firstW / 96).toFixed(3))));
-    inchH = Math.max(3, Math.min(15, Number((firstH / 96).toFixed(3))));
+    // Keep the exact logical-slide aspect ratio. Clamping width and height
+    // independently turns portrait and ultra-wide imports into a different
+    // canvas when they are exported back to PowerPoint.
+    const rawW = Math.max(0.1, firstW / 96);
+    const rawH = Math.max(0.1, firstH / 96);
+    const fit = Math.min(20 / rawW, 15 / rawH, 1);
+    inchW = Number((rawW * fit).toFixed(3));
+    inchH = Number((rawH * fit).toFixed(3));
     pptx.defineLayout({ name: 'CUSTOM_DECK', width: inchW, height: inchH });
     pptx.layout = 'CUSTOM_DECK';
   }
@@ -516,6 +530,9 @@ export async function exportSlidesToPptxBlob(
           valign: el.valign ?? 'top',
           margin: marginPt,
           wrap: !el.noWrap,
+          ...(el.textOrientation && el.textOrientation !== 'horizontal'
+            ? { vert: el.textOrientation === 'vertical-lr' ? 'vert270' : 'vert' }
+            : {}),
           ...(rotate ? { rotate } : {}),
           ...(hasVisualShape ? { shape: pptxShape } : {}),
           ...(fillObj ? { fill: fillObj } : {}),

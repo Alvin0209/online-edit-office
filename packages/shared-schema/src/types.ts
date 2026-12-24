@@ -245,6 +245,10 @@ export interface SlideTextRun {
   fontSize?: number;
   fontFamily?: string;
   letterSpacing?: number;
+  /** PowerPoint character casing and baseline controls. */
+  textTransform?: 'uppercase';
+  smallCaps?: boolean;
+  verticalAlign?: 'super' | 'sub';
   href?: string;
   slideJumpIndex?: number;
 }
@@ -254,6 +258,8 @@ export interface SlideParagraph {
   align?: 'left' | 'center' | 'right' | 'justify';
   bullet?: string;
   bulletColor?: string;
+  bulletFontFamily?: string;
+  bulletFontSize?: number;
   emptyFontSize?: number;
   level?: number;
   spaceBefore?: number;
@@ -362,6 +368,8 @@ export interface SlideElementData {
   padding?: [number, number, number, number];
   /** PowerPoint bodyPr wrap="none" — keep single-line without wrapping */
   noWrap?: boolean;
+  /** DrawingML bodyPr vert mapping for vertical East-Asian text boxes. */
+  textOrientation?: 'horizontal' | 'vertical-rl' | 'vertical-lr';
   /** Rich multi-paragraph / multi-run text formatting */
   paragraphs?: SlideParagraph[];
   /** Shape & vector styling */

@@ -458,9 +458,10 @@ function parseGradientFill(gradNode: XmlNode | undefined, theme: ThemeContext): 
 function parseOuterShadow(effectLst: XmlNode | undefined, theme: ThemeContext, scalePx: number): string | undefined {
   const shdw = findChild(effectLst, 'outerShdw');
   if (!shdw) return undefined;
-  const blur = Math.max(2, Math.min(24, Math.round(Number(shdw.attrs.blurRad ?? 38100) * scalePx)));
-  const dist = Math.max(0, Math.min(16, Math.round(Number(shdw.attrs.dist ?? 19050) * scalePx)));
-  const dirRad = ((Number(shdw.attrs.dir ?? 2700000) / 60000) * Math.PI) / 180;
+  const safeScale = Number.isFinite(scalePx) && scalePx > 0 ? scalePx : 1;
+  const blur = Math.max(2, Math.min(24, Math.round(finiteNumber(shdw.attrs.blurRad, 38100) * safeScale)));
+  const dist = Math.max(0, Math.min(16, Math.round(finiteNumber(shdw.attrs.dist, 19050) * safeScale)));
+  const dirRad = ((finiteNumber(shdw.attrs.dir, 2700000) / 60000) * Math.PI) / 180;
   const ox = Math.round(Math.cos(dirRad) * dist);
   const oy = Math.round(Math.sin(dirRad) * dist);
   const col = resolveColorNode(shdw, theme) ?? 'rgba(15, 23, 42, 0.14)';
@@ -611,6 +612,9 @@ interface TextLevelStyle {
   buNone?: boolean;
   buAutoNum?: string;
   bulletColor?: string;
+  bulletFontFamily?: string;
+  bulletFontSize?: number;
+  bulletSizePct?: number;
   marginLeft?: number;
   indent?: number;
   lineHeight?: number;
@@ -639,6 +643,7 @@ interface PlaceholderDefault {
   paddingBottom?: number;
   paddingLeft?: number;
   noWrap?: boolean;
+  textOrientation?: 'horizontal' | 'vertical-rl' | 'vertical-lr';
   fontScale?: number;
   bgColor?: string;
   bgGradient?: string;
@@ -844,7 +849,7 @@ function parseTableBorderSide(
   if (findChild(ln, 'noFill')) return { none: true };
   const color = resolveColorNode(findChild(ln, 'solidFill'), theme);
   if (!color) return undefined;
-  const rawW = ln.attrs.w !== undefined ? Number(ln.attrs.w) : 12700;
+  const rawW = ln.attrs.w !== undefined ? finiteNumber(ln.attrs.w, 12700) : 12700;
   if (rawW === 0) return { none: true };
   const width = Math.max(0.5, Math.round(rawW * scaleEmu * 10) / 10);
   const dash = parseBorderDash(findChild(ln, 'prstDash')?.attrs.val);
@@ -1154,6 +1159,25 @@ function parseBorderDash(prstDash: string | undefined): 'solid' | 'dashed' | 'do
   return 'dashed';
 }
 
+function finiteNumber(raw: string | number | undefined, fallback = 0): number {
+  const value = typeof raw === 'number' ? raw : Number(raw);
+  return Number.isFinite(value) ? value : fallback;
+}
+
+function parseTextOrientation(vert: string | undefined): 'horizontal' | 'vertical-rl' | 'vertical-lr' {
+  switch (vert) {
+    case 'vert':
+    case 'eaVert':
+    case 'wordArtVert':
+      return 'vertical-rl';
+    case 'vert270':
+    case 'wordArtVertRtl':
+      return 'vertical-lr';
+    default:
+      return 'horizontal';
+  }
+}
+
 // ============================================================================
 // Rich Text Body Extractor
 // ============================================================================
@@ -1178,6 +1202,8 @@ function extractRichTextBody(params: {
   valign: 'top' | 'middle' | 'bottom';
   padding: [number, number, number, number];
   noWrap: boolean;
+  textOrientation: 'horizontal' | 'vertical-rl' | 'vertical-lr';
+  dominantFontFamily?: string;
 } {
   const {
     txBody,
@@ -1197,31 +1223,34 @@ function extractRichTextBody(params: {
     bodyPr?.attrs.wrap !== undefined
       ? bodyPr.attrs.wrap === 'none'
       : Boolean(phDefault?.noWrap);
+  const textOrientation = parseTextOrientation(bodyPr?.attrs.vert) === 'horizontal'
+    ? (phDefault?.textOrientation ?? 'horizontal')
+    : parseTextOrientation(bodyPr?.attrs.vert);
 
   // PowerPoint default text insets: lIns=91440 (0.1in), rIns=91440, tIns=45720 (0.05in), bIns=45720
   // Inherit from layout/master placeholder bodyPr before falling back to global OOXML defaults
   const defaultPadX = Math.max(0, Math.round(91440 * scaleEmuX * 10) / 10);
   const defaultPadY = Math.max(0, Math.round(45720 * scaleEmuY * 10) / 10);
   const padding: [number, number, number, number] = [
-    bodyPr?.attrs.tIns !== undefined
-      ? Math.max(0, Math.round(Number(bodyPr.attrs.tIns) * scaleEmuY * 10) / 10)
+      bodyPr?.attrs.tIns !== undefined
+      ? Math.max(0, Math.round(finiteNumber(bodyPr.attrs.tIns) * scaleEmuY * 10) / 10)
       : (phDefault?.paddingTop ?? defaultPadY),
-    bodyPr?.attrs.rIns !== undefined
-      ? Math.max(0, Math.round(Number(bodyPr.attrs.rIns) * scaleEmuX * 10) / 10)
+      bodyPr?.attrs.rIns !== undefined
+      ? Math.max(0, Math.round(finiteNumber(bodyPr.attrs.rIns) * scaleEmuX * 10) / 10)
       : (phDefault?.paddingRight ?? defaultPadX),
-    bodyPr?.attrs.bIns !== undefined
-      ? Math.max(0, Math.round(Number(bodyPr.attrs.bIns) * scaleEmuY * 10) / 10)
+      bodyPr?.attrs.bIns !== undefined
+      ? Math.max(0, Math.round(finiteNumber(bodyPr.attrs.bIns) * scaleEmuY * 10) / 10)
       : (phDefault?.paddingBottom ?? defaultPadY),
-    bodyPr?.attrs.lIns !== undefined
-      ? Math.max(0, Math.round(Number(bodyPr.attrs.lIns) * scaleEmuX * 10) / 10)
+      bodyPr?.attrs.lIns !== undefined
+      ? Math.max(0, Math.round(finiteNumber(bodyPr.attrs.lIns) * scaleEmuX * 10) / 10)
       : (phDefault?.paddingLeft ?? defaultPadX),
   ];
 
   // PowerPoint auto-fit font shrink multiplier (e.g., fontScale="85000" -> 0.85)
   const normAutofit = findChild(bodyPr, 'normAutofit');
   const fontScale =
-    normAutofit?.attrs.fontScale && Number(normAutofit.attrs.fontScale) > 0
-      ? Number(normAutofit.attrs.fontScale) / 100000
+    normAutofit?.attrs.fontScale && finiteNumber(normAutofit.attrs.fontScale) > 0
+      ? finiteNumber(normAutofit.attrs.fontScale) / 100000
       : (phDefault?.fontScale ?? 1);
 
   const valign = parseValign(bodyPr?.attrs.anchor) ?? phDefault?.valign ?? 'top';
@@ -1235,6 +1264,7 @@ function extractRichTextBody(params: {
   let firstFontSize: number | undefined;
   let firstBold: boolean | undefined;
   let firstColor: string | undefined;
+  let firstFontFamily: string | undefined;
   let firstAlign: 'left' | 'center' | 'right' | 'justify' | undefined;
   let autoNumCounter = 0;
 
@@ -1305,6 +1335,18 @@ function extractRichTextBody(params: {
           : undefined;
 
     const pDefRPr = findChild(pPr, 'defRPr');
+    const bulletFontNode = findChild(pPr, 'buFont');
+    const bulletSizePctRaw = findChild(pPr, 'buSzPct')?.attrs.val;
+    const bulletSizePtsRaw = findChild(pPr, 'buSzPts')?.attrs.val;
+    const bulletFontFamily = bulletFontNode?.attrs.typeface
+      ? composeFontFamily(bulletFontNode.attrs.typeface, undefined, theme)
+      : lvlDef?.bulletFontFamily;
+    const bulletFontSize = bulletSizePtsRaw !== undefined
+      ? Math.max(5.5, Math.round((finiteNumber(bulletSizePtsRaw) / 100) * ptToPx * 10) / 10)
+      : lvlDef?.bulletFontSize;
+    const bulletSizePct = bulletSizePctRaw !== undefined
+      ? Math.max(0.1, Math.min(4, finiteNumber(bulletSizePctRaw) / 100000))
+      : lvlDef?.bulletSizePct;
     const runs: SlideTextRun[] = [];
     let lineText = '';
 
@@ -1322,8 +1364,9 @@ function extractRichTextBody(params: {
         if (!txt) continue;
 
         const rawSz = rPr?.attrs.sz ?? pDefRPr?.attrs.sz;
-        const baseSz = rawSz
-          ? (Number(rawSz) / 100) * ptToPx
+        const rawSzNumber = rawSz !== undefined ? finiteNumber(rawSz, 0) : 0;
+        const baseSz = rawSzNumber > 0
+          ? (rawSzNumber / 100) * ptToPx
           : lvlDef?.fontSize ?? phDefault?.fontSize ?? 14 * ptToPx;
         const fontSize = Math.max(5.5, Math.round(baseSz * fontScale * 10) / 10);
 
@@ -1372,11 +1415,17 @@ function extractRichTextBody(params: {
           phDefault?.eaFont ||
           theme.minorEaFont;
         const fontFamily = composeFontFamily(ltFont, eaFont, theme);
+        if (firstFontFamily === undefined) firstFontFamily = fontFamily;
+
+        const cap = rPr?.attrs.cap ?? pDefRPr?.attrs.cap;
+        const smallCapsAttr = rPr?.attrs.smallCap ?? pDefRPr?.attrs.smallCap;
+        const baseline = finiteNumber(rPr?.attrs.baseline ?? pDefRPr?.attrs.baseline, 0);
+        const verticalAlign = baseline > 0 ? 'super' : baseline < 0 ? 'sub' : undefined;
 
         const rawSpc = rPr?.attrs.spc ?? pDefRPr?.attrs.spc;
         const letterSpacing =
-          rawSpc && Number(rawSpc) !== 0
-            ? Math.round(((Number(rawSpc) / 100) * ptToPx) * 100) / 100
+          rawSpc && finiteNumber(rawSpc) !== 0
+            ? Math.round(((finiteNumber(rawSpc) / 100) * ptToPx) * 100) / 100
             : undefined;
 
         if (firstFontSize === undefined) firstFontSize = fontSize;
@@ -1393,6 +1442,9 @@ function extractRichTextBody(params: {
           color,
           fontFamily,
           letterSpacing,
+          textTransform: cap === 'all' ? 'uppercase' : undefined,
+          smallCaps: cap === 'small' || smallCapsAttr === '1' || smallCapsAttr === 'true' || undefined,
+          verticalAlign,
           href: link.href,
           slideJumpIndex: link.slideJumpIndex,
         });
@@ -1400,6 +1452,9 @@ function extractRichTextBody(params: {
       } else if (child.local === 'br') {
         runs.push({ text: '\n' });
         lineText += '\n';
+      } else if (child.local === 'tab') {
+        runs.push({ text: '\t' });
+        lineText += '\t';
       }
     }
 
@@ -1420,7 +1475,7 @@ function extractRichTextBody(params: {
         ? Math.max(
             5.5,
             Math.round(
-              (endParaSzRaw ? (Number(endParaSzRaw) / 100) * ptToPx : refFontSize) * fontScale * 10,
+              (endParaSzRaw ? (finiteNumber(endParaSzRaw) / 100) * ptToPx : refFontSize) * fontScale * 10,
             ) / 10,
           )
         : undefined;
@@ -1431,6 +1486,11 @@ function extractRichTextBody(params: {
         align,
         bullet: runs.length > 0 ? bullet : undefined,
         bulletColor: runs.length > 0 && bullet ? bulletColor : undefined,
+        bulletFontFamily: runs.length > 0 && bullet ? bulletFontFamily : undefined,
+        bulletFontSize:
+          runs.length > 0 && bullet
+            ? bulletFontSize ?? (bulletSizePct ? Math.round(refFontSize * bulletSizePct * 10) / 10 : undefined)
+            : undefined,
         emptyFontSize,
         level: level > 0 ? level : undefined,
         spaceBefore,
@@ -1462,6 +1522,8 @@ function extractRichTextBody(params: {
     valign,
     padding,
     noWrap,
+    textOrientation,
+    dominantFontFamily: firstFontFamily,
   };
 }
 
@@ -1499,17 +1561,17 @@ function parseParagraphStyleProps(
   const spcBefPts = findChild(spcBefNode, 'spcPts')?.attrs.val;
   const spcBefPctRaw = findChild(spcBefNode, 'spcPct')?.attrs.val;
   const spaceBefore =
-    spcBefPts !== undefined ? Math.round(((Number(spcBefPts) / 100) * ptToPx) * 10) / 10 : undefined;
+    spcBefPts !== undefined ? Math.round(((finiteNumber(spcBefPts) / 100) * ptToPx) * 10) / 10 : undefined;
   const spaceBeforePct =
-    spcBefPts === undefined && spcBefPctRaw !== undefined ? Number(spcBefPctRaw) / 100000 : undefined;
+    spcBefPts === undefined && spcBefPctRaw !== undefined ? finiteNumber(spcBefPctRaw) / 100000 : undefined;
 
   const spcAftNode = findChild(pPr, 'spcAft');
   const spcAftPts = findChild(spcAftNode, 'spcPts')?.attrs.val;
   const spcAftPctRaw = findChild(spcAftNode, 'spcPct')?.attrs.val;
   const spaceAfter =
-    spcAftPts !== undefined ? Math.round(((Number(spcAftPts) / 100) * ptToPx) * 10) / 10 : undefined;
+    spcAftPts !== undefined ? Math.round(((finiteNumber(spcAftPts) / 100) * ptToPx) * 10) / 10 : undefined;
   const spaceAfterPct =
-    spcAftPts === undefined && spcAftPctRaw !== undefined ? Number(spcAftPctRaw) / 100000 : undefined;
+    spcAftPts === undefined && spcAftPctRaw !== undefined ? finiteNumber(spcAftPctRaw) / 100000 : undefined;
 
   let lineHeight: number | undefined;
   let lineHeightPx: number | undefined;
@@ -1517,26 +1579,29 @@ function parseParagraphStyleProps(
   const lnSpcPct = findChild(lnSpc, 'spcPct')?.attrs.val;
   const lnSpcPts = findChild(lnSpc, 'spcPts')?.attrs.val;
   if (lnSpcPct !== undefined) {
-    const lh = Number(lnSpcPct) / 100000;
+    const lh = finiteNumber(lnSpcPct) / 100000;
     if (lh >= 0.7 && lh <= 3.5) lineHeight = Math.round(lh * 100) / 100;
   } else if (lnSpcPts !== undefined) {
-    const lhp = (Number(lnSpcPts) / 100) * ptToPx;
+    const lhp = (finiteNumber(lnSpcPts) / 100) * ptToPx;
     if (lhp >= 6 && lhp <= 240) lineHeightPx = Math.round(lhp * 10) / 10;
   }
 
   const marginLeft =
-    pPr.attrs.marL !== undefined ? Math.round(Number(pPr.attrs.marL) * scaleEmuX * 10) / 10 : undefined;
+    pPr.attrs.marL !== undefined ? Math.round(finiteNumber(pPr.attrs.marL) * scaleEmuX * 10) / 10 : undefined;
   const indent =
-    pPr.attrs.indent !== undefined ? Math.round(Number(pPr.attrs.indent) * scaleEmuX * 10) / 10 : undefined;
+    pPr.attrs.indent !== undefined ? Math.round(finiteNumber(pPr.attrs.indent) * scaleEmuX * 10) / 10 : undefined;
 
   const buNone = Boolean(findChild(pPr, 'buNone')) || undefined;
   const bullet = !buNone ? findChild(pPr, 'buChar')?.attrs.char : undefined;
   const buAutoNumNode = !buNone ? findChild(pPr, 'buAutoNum') : undefined;
   const buAutoNum = buAutoNumNode ? (buAutoNumNode.attrs.type ?? 'arabicPeriod') : undefined;
   const bulletColor = resolveColorNode(findChild(pPr, 'buClr'), theme);
+  const bulletFontNode = findChild(pPr, 'buFont');
+  const bulletSizePctRaw = findChild(pPr, 'buSzPct')?.attrs.val;
+  const bulletSizePtsRaw = findChild(pPr, 'buSzPts')?.attrs.val;
 
   return {
-    fontSize: defRPr?.attrs.sz ? (Number(defRPr.attrs.sz) / 100) * ptToPx : undefined,
+    fontSize: defRPr?.attrs.sz ? (finiteNumber(defRPr.attrs.sz) / 100) * ptToPx : undefined,
     bold: parseOptionalBool(defRPr?.attrs.b),
     italic: parseOptionalBool(defRPr?.attrs.i),
     color: resolveColorNode(findChild(defRPr, 'solidFill'), theme),
@@ -1547,6 +1612,17 @@ function parseParagraphStyleProps(
     buNone,
     buAutoNum,
     bulletColor,
+    bulletFontFamily: bulletFontNode?.attrs.typeface
+      ? composeFontFamily(bulletFontNode.attrs.typeface, undefined, theme)
+      : undefined,
+    bulletFontSize:
+      bulletSizePtsRaw !== undefined
+        ? Math.max(5.5, (finiteNumber(bulletSizePtsRaw) / 100) * ptToPx)
+        : undefined,
+    bulletSizePct:
+      bulletSizePctRaw !== undefined
+        ? Math.max(0.1, Math.min(4, finiteNumber(bulletSizePctRaw) / 100000))
+        : undefined,
     marginLeft,
     indent,
     lineHeight,
@@ -1606,6 +1682,9 @@ function mergeTextLevelStyle(
     buNone,
     buAutoNum,
     bulletColor: over.bulletColor ?? base.bulletColor,
+    bulletFontFamily: over.bulletFontFamily ?? base.bulletFontFamily,
+    bulletFontSize: over.bulletFontSize ?? base.bulletFontSize,
+    bulletSizePct: over.bulletSizePct ?? base.bulletSizePct,
     marginLeft: over.marginLeft !== undefined ? over.marginLeft : base.marginLeft,
     indent: over.indent !== undefined ? over.indent : base.indent,
     lineHeight: overSetsLine ? over.lineHeight : base.lineHeight,
@@ -1657,6 +1736,7 @@ function mergePlaceholderDefaults(
     paddingBottom: over.paddingBottom !== undefined ? over.paddingBottom : base.paddingBottom,
     paddingLeft: over.paddingLeft !== undefined ? over.paddingLeft : base.paddingLeft,
     noWrap: over.noWrap !== undefined ? over.noWrap : base.noWrap,
+    textOrientation: over.textOrientation ?? base.textOrientation,
     fontScale: over.fontScale !== undefined ? over.fontScale : base.fontScale,
     bgColor: over.bgColor ?? base.bgColor,
     bgGradient: over.bgGradient ?? base.bgGradient,
@@ -1716,15 +1796,15 @@ function extractPlaceholdersFromTree(
       const ln = findChild(spPr, 'ln');
       const hasNoLine = Boolean(findChild(ln, 'noFill')) || ln?.attrs.w === '0';
       const borderColor = !hasNoLine ? resolveColorNode(findChild(ln, 'solidFill'), theme) : undefined;
-      const borderWidth = borderColor
-        ? Math.max(0.5, Math.round(Number(ln?.attrs.w ?? 12700) * baseTransform.scaleX * 10) / 10)
+        const borderWidth = borderColor
+          ? Math.max(0.5, Math.round(finiteNumber(ln?.attrs.w, 12700) * baseTransform.scaleX * 10) / 10)
         : undefined;
 
       const def: PlaceholderDefault = {
-        x: off?.attrs.x !== undefined ? baseTransform.originX + Number(off.attrs.x) * baseTransform.scaleX : undefined,
-        y: off?.attrs.y !== undefined ? baseTransform.originY + Number(off.attrs.y) * baseTransform.scaleY : undefined,
-        w: ext?.attrs.cx !== undefined ? Number(ext.attrs.cx) * baseTransform.scaleX : undefined,
-        h: ext?.attrs.cy !== undefined ? Number(ext.attrs.cy) * baseTransform.scaleY : undefined,
+        x: off?.attrs.x !== undefined ? baseTransform.originX + finiteNumber(off.attrs.x) * baseTransform.scaleX : undefined,
+        y: off?.attrs.y !== undefined ? baseTransform.originY + finiteNumber(off.attrs.y) * baseTransform.scaleY : undefined,
+        w: ext?.attrs.cx !== undefined ? finiteNumber(ext.attrs.cx) * baseTransform.scaleX : undefined,
+        h: ext?.attrs.cy !== undefined ? finiteNumber(ext.attrs.cy) * baseTransform.scaleY : undefined,
         fontSize: lvl0?.fontSize,
         bold: lvl0?.bold,
         italic: lvl0?.italic,
@@ -1735,21 +1815,22 @@ function extractPlaceholdersFromTree(
         valign: parseValign(bodyPr?.attrs.anchor),
         paddingTop:
           bodyPr?.attrs.tIns !== undefined
-            ? Math.max(0, Math.round(Number(bodyPr.attrs.tIns) * baseTransform.scaleY * 10) / 10)
+            ? Math.max(0, Math.round(finiteNumber(bodyPr.attrs.tIns) * baseTransform.scaleY * 10) / 10)
             : undefined,
         paddingRight:
           bodyPr?.attrs.rIns !== undefined
-            ? Math.max(0, Math.round(Number(bodyPr.attrs.rIns) * baseTransform.scaleX * 10) / 10)
+            ? Math.max(0, Math.round(finiteNumber(bodyPr.attrs.rIns) * baseTransform.scaleX * 10) / 10)
             : undefined,
         paddingBottom:
           bodyPr?.attrs.bIns !== undefined
-            ? Math.max(0, Math.round(Number(bodyPr.attrs.bIns) * baseTransform.scaleY * 10) / 10)
+            ? Math.max(0, Math.round(finiteNumber(bodyPr.attrs.bIns) * baseTransform.scaleY * 10) / 10)
             : undefined,
         paddingLeft:
           bodyPr?.attrs.lIns !== undefined
-            ? Math.max(0, Math.round(Number(bodyPr.attrs.lIns) * baseTransform.scaleX * 10) / 10)
+            ? Math.max(0, Math.round(finiteNumber(bodyPr.attrs.lIns) * baseTransform.scaleX * 10) / 10)
             : undefined,
         noWrap: bodyPr?.attrs.wrap !== undefined ? bodyPr.attrs.wrap === 'none' : undefined,
+        textOrientation: bodyPr?.attrs.vert ? parseTextOrientation(bodyPr.attrs.vert) : undefined,
         fontScale,
         bgColor: resolveColorNode(findChild(spPr, 'solidFill'), theme),
         bgGradient:
@@ -1965,8 +2046,15 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
     throw Object.assign(new Error('未在 .pptx 中发现幻灯片页面'), { statusCode: 400 });
   }
 
-  const STAGE_W = 960;
-  const STAGE_H = Math.max(360, Math.min(960, Math.round(STAGE_W * (slideCy / slideCx))));
+  // Keep one uniform EMU -> logical-pixel scale for every slide.  The previous
+  // min/max height clamp silently changed scaleY for portrait and ultra-wide
+  // decks, which made text, borders and groups drift away from PowerPoint.
+  // Fit unusually tall decks into the same 960px editing envelope while
+  // preserving their exact aspect ratio.
+  const MAX_STAGE_DIM = 960;
+  const stageScale = Math.min(MAX_STAGE_DIM / slideCx, MAX_STAGE_DIM / slideCy);
+  const STAGE_W = Math.max(1, Math.round(slideCx * stageScale));
+  const STAGE_H = Math.max(1, Math.round(slideCy * stageScale));
   const baseTransform: AffineTransform = {
     originX: 0,
     originY: 0,
@@ -2129,15 +2217,15 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
 
         let nextTransform = transform;
         if (off && ext && chOff && chExt) {
-          const gw = Number(ext.attrs.cx ?? 0);
-          const gh = Number(ext.attrs.cy ?? 0);
-          const cw = Number(chExt.attrs.cx ?? 0);
-          const ch = Number(chExt.attrs.cy ?? 0);
+          const gw = finiteNumber(ext.attrs.cx);
+          const gh = finiteNumber(ext.attrs.cy);
+          const cw = finiteNumber(chExt.attrs.cx);
+          const ch = finiteNumber(chExt.attrs.cy);
           if (gw > 0 && gh > 0 && cw > 0 && ch > 0) {
-            const gx = Number(off.attrs.x ?? 0);
-            const gy = Number(off.attrs.y ?? 0);
-            const cx0 = Number(chOff.attrs.x ?? 0);
-            const cy0 = Number(chOff.attrs.y ?? 0);
+            const gx = finiteNumber(off.attrs.x);
+            const gy = finiteNumber(off.attrs.y);
+            const cx0 = finiteNumber(chOff.attrs.x);
+            const cy0 = finiteNumber(chOff.attrs.y);
             const ratioX = gw / cw;
             const ratioY = gh / ch;
             const newScaleX = transform.scaleX * ratioX;
@@ -2182,10 +2270,10 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         const picCNvPr = findChild(findChild(child, 'nvPicPr'), 'cNvPr');
         const picLink = resolveHyperlink(findChild(picCNvPr, 'hlinkClick'), partRels, slidePathToIndex);
 
-        const x = Math.round((transform.originX + Number(off.attrs.x ?? 0) * transform.scaleX) * 10) / 10;
-        const y = Math.round((transform.originY + Number(off.attrs.y ?? 0) * transform.scaleY) * 10) / 10;
-        const w = Math.max(4, Math.round(Number(ext.attrs.cx ?? 0) * transform.scaleX * 10) / 10);
-        const h = Math.max(4, Math.round(Number(ext.attrs.cy ?? 0) * transform.scaleY * 10) / 10);
+        const x = Math.round((transform.originX + finiteNumber(off.attrs.x) * transform.scaleX) * 10) / 10;
+        const y = Math.round((transform.originY + finiteNumber(off.attrs.y) * transform.scaleY) * 10) / 10;
+        const w = Math.max(4, Math.round(finiteNumber(ext.attrs.cx) * transform.scaleX * 10) / 10);
+        const h = Math.max(4, Math.round(finiteNumber(ext.attrs.cy) * transform.scaleY * 10) / 10);
         const prst = findChild(spPr, 'prstGeom')?.attrs.prst;
         const shapeKind = mapPresetGeometry(prst);
         const rotation = xfrm?.attrs.rot ? Math.round((Number(xfrm.attrs.rot) / 60000) * 10) / 10 : undefined;
@@ -2193,7 +2281,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         const hasNoLine = Boolean(findChild(ln, 'noFill'));
         const borderColor = !hasNoLine ? resolveColorNode(findChild(ln, 'solidFill'), theme) : undefined;
         const borderWidth = borderColor
-          ? Math.max(0.5, Math.round(Number(ln?.attrs.w ?? 12700) * transform.scaleX * 10) / 10)
+          ? Math.max(0.5, Math.round(finiteNumber(ln?.attrs.w, 12700) * transform.scaleX * 10) / 10)
           : undefined;
         const imageCrop = parseImageCrop(blipFill);
         const picBgColor = resolveColorNode(findChild(spPr, 'solidFill'), theme);
@@ -2246,11 +2334,11 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         }
         if (!borderColor) borderColor = '#94A3B8';
 
-        const x = Math.round((transform.originX + Number(off.attrs.x ?? 0) * transform.scaleX) * 10) / 10;
-        const y = Math.round((transform.originY + Number(off.attrs.y ?? 0) * transform.scaleY) * 10) / 10;
-        const w = Math.round(Number(ext.attrs.cx ?? 0) * transform.scaleX * 10) / 10;
-        const h = Math.round(Number(ext.attrs.cy ?? 0) * transform.scaleY * 10) / 10;
-        const borderWidth = Math.max(0.5, Math.round(Number(ln?.attrs.w ?? 12700) * transform.scaleX * 10) / 10);
+        const x = Math.round((transform.originX + finiteNumber(off.attrs.x) * transform.scaleX) * 10) / 10;
+        const y = Math.round((transform.originY + finiteNumber(off.attrs.y) * transform.scaleY) * 10) / 10;
+        const w = Math.round(finiteNumber(ext.attrs.cx) * transform.scaleX * 10) / 10;
+        const h = Math.round(finiteNumber(ext.attrs.cy) * transform.scaleY * 10) / 10;
+        const borderWidth = Math.max(0.5, Math.round(finiteNumber(ln?.attrs.w, 12700) * transform.scaleX * 10) / 10);
         const borderDash = parseBorderDash(findChild(ln, 'prstDash')?.attrs.val);
         const headType = findChild(ln, 'headEnd')?.attrs.type;
         const tailType = findChild(ln, 'tailEnd')?.attrs.type;
@@ -2285,10 +2373,10 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         const xfrm = findChild(child, 'xfrm');
         const off = findChild(xfrm, 'off');
         const ext = findChild(xfrm, 'ext');
-        const x = off?.attrs.x ? Math.round((transform.originX + Number(off.attrs.x) * transform.scaleX) * 10) / 10 : 48;
-        const y = off?.attrs.y ? Math.round((transform.originY + Number(off.attrs.y) * transform.scaleY) * 10) / 10 : 110;
-        const w = ext?.attrs.cx ? Math.max(80, Math.round(Number(ext.attrs.cx) * transform.scaleX * 10) / 10) : 864;
-        const h = ext?.attrs.cy ? Math.max(60, Math.round(Number(ext.attrs.cy) * transform.scaleY * 10) / 10) : 260;
+        const x = off?.attrs.x !== undefined ? Math.round((transform.originX + finiteNumber(off.attrs.x) * transform.scaleX) * 10) / 10 : 48;
+        const y = off?.attrs.y !== undefined ? Math.round((transform.originY + finiteNumber(off.attrs.y) * transform.scaleY) * 10) / 10 : 110;
+        const w = ext?.attrs.cx !== undefined ? Math.max(1, Math.round(finiteNumber(ext.attrs.cx) * transform.scaleX * 10) / 10) : 864;
+        const h = ext?.attrs.cy !== undefined ? Math.max(1, Math.round(finiteNumber(ext.attrs.cy) * transform.scaleY * 10) / 10) : 260;
 
         // 4A. DrawingML Chart (<c:chart r:id="..."/>)
         const chartRef = findFirstDesc(child, 'chart');
@@ -2435,10 +2523,10 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
               borderLeft?.color ??
               '#CBD5E1';
 
-            const marL = tcPr?.attrs.marL !== undefined ? Number(tcPr.attrs.marL) : 91440;
-            const marR = tcPr?.attrs.marR !== undefined ? Number(tcPr.attrs.marR) : 91440;
-            const marT = tcPr?.attrs.marT !== undefined ? Number(tcPr.attrs.marT) : 45720;
-            const marB = tcPr?.attrs.marB !== undefined ? Number(tcPr.attrs.marB) : 45720;
+            const marL = tcPr?.attrs.marL !== undefined ? finiteNumber(tcPr.attrs.marL, 91440) : 91440;
+            const marR = tcPr?.attrs.marR !== undefined ? finiteNumber(tcPr.attrs.marR, 91440) : 91440;
+            const marT = tcPr?.attrs.marT !== undefined ? finiteNumber(tcPr.attrs.marT, 45720) : 45720;
+            const marB = tcPr?.attrs.marB !== undefined ? finiteNumber(tcPr.attrs.marB, 45720) : 45720;
             const cellPadding: [number, number, number, number] = [
               Math.max(0, Math.round(marT * transform.scaleY * 10) / 10),
               Math.max(0, Math.round(marR * transform.scaleX * 10) / 10),
@@ -2537,10 +2625,10 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         const off = findChild(xfrm, 'off');
         const ext = findChild(xfrm, 'ext');
 
-        const rawX = off?.attrs.x !== undefined ? transform.originX + Number(off.attrs.x) * transform.scaleX : phDefault?.x;
-        const rawY = off?.attrs.y !== undefined ? transform.originY + Number(off.attrs.y) * transform.scaleY : phDefault?.y;
-        const rawW = ext?.attrs.cx !== undefined ? Number(ext.attrs.cx) * transform.scaleX : phDefault?.w;
-        const rawH = ext?.attrs.cy !== undefined ? Number(ext.attrs.cy) * transform.scaleY : phDefault?.h;
+        const rawX = off?.attrs.x !== undefined ? transform.originX + finiteNumber(off.attrs.x) * transform.scaleX : phDefault?.x;
+        const rawY = off?.attrs.y !== undefined ? transform.originY + finiteNumber(off.attrs.y) * transform.scaleY : phDefault?.y;
+        const rawW = ext?.attrs.cx !== undefined ? finiteNumber(ext.attrs.cx) * transform.scaleX : phDefault?.w;
+        const rawH = ext?.attrs.cy !== undefined ? finiteNumber(ext.attrs.cy) * transform.scaleY : phDefault?.h;
 
         if (rawX === undefined || rawY === undefined || rawW === undefined || rawH === undefined) {
           continue;
@@ -2594,7 +2682,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
           }
         }
         const borderWidth = borderColor
-          ? Math.max(0.5, Math.round(Number(ln?.attrs.w ?? 12700) * transform.scaleX * 10) / 10)
+          ? Math.max(0.5, Math.round(finiteNumber(ln?.attrs.w, 12700) * transform.scaleX * 10) / 10)
           : undefined;
         const borderDash = borderColor ? parseBorderDash(findChild(ln, 'prstDash')?.attrs.val) : undefined;
 
@@ -2689,11 +2777,13 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
           bgGradient,
           textColor: extracted?.dominantColor ?? defaultTextColor,
           fontSize: extracted?.dominantFontSize,
+          fontFamily: extracted?.dominantFontFamily,
           bold: extracted?.dominantBold || undefined,
           align: extracted?.dominantAlign,
           valign: extracted?.valign,
           padding: extracted?.padding,
           noWrap: extracted?.noWrap || undefined,
+          textOrientation: extracted?.textOrientation,
           shapeKind,
           borderColor,
           borderWidth,

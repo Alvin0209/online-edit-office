@@ -231,6 +231,41 @@ describe('Offline OOXML Importers & Compatibility Warnings', () => {
     expect(extractPlainTextExcerpt(ydoc)).toContain('CTO Review Deck');
   });
 
+  it('keeps unusual slide aspect ratios and preserves DrawingML text controls', async () => {
+    const zip = new JSZip();
+    zip.file(
+      'ppt/presentation.xml',
+      `<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst><p:sldSz cx="20000000" cy="2000000"/></p:presentation>`,
+    );
+    zip.file(
+      'ppt/_rels/presentation.xml.rels',
+      `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>`,
+    );
+    zip.file(
+      'ppt/slides/slide1.xml',
+      `<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Vertical text"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="100000" y="100000"/><a:ext cx="4000000" cy="1500000"/></a:xfrm><a:solidFill><a:srgbClr val="102030"/></a:solidFill></p:spPr><p:txBody><a:bodyPr vert="vert" anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"><a:buChar char="•"/><a:buFont typeface="Arial"/><a:buSzPct val="80000"/></a:pPr><a:r><a:rPr cap="all" smallCap="1" baseline="30000" sz="2400"><a:latin typeface="Arial"/></a:rPr><a:t>Vertical</a:t></a:r><a:tab/><a:r><a:rPr baseline="-25000" sz="1800"><a:latin typeface="Arial"/></a:rPr><a:t>Text</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`,
+    );
+
+    const ydoc = new Y.Doc();
+    await populateSlideYDocFromPptxHighFidelity({ ydoc, buffer: await zip.generateAsync({ type: 'nodebuffer' }) });
+    const slides = new SlidesYjsModel(ydoc).listSlides();
+    expect(slides[0].slideWidth).toBe(960);
+    expect(slides[0].slideHeight).toBe(96);
+
+    const element = slides[0].elements[0];
+    expect(element.textOrientation).toBe('vertical-rl');
+    expect(element.paragraphs?.[0].runs[0].fontFamily).toContain('Arial');
+    expect(element.valign).toBe('middle');
+    expect(element.paragraphs?.[0].bullet).toBe('•');
+    expect(element.paragraphs?.[0].bulletFontFamily).toContain('Arial');
+    expect(element.paragraphs?.[0].bulletFontSize).toBeCloseTo(11.7, 1);
+    expect(element.paragraphs?.[0].runs[0].textTransform).toBe('uppercase');
+    expect(element.paragraphs?.[0].runs[0].smallCaps).toBe(true);
+    expect(element.paragraphs?.[0].runs[0].verticalAlign).toBe('super');
+    expect(element.paragraphs?.[0].runs[2].verticalAlign).toBe('sub');
+    expect(element.content).toContain('\t');
+  });
+
   it('prevents Yjs mark bleeding and preserves nested tables, OMML math, multi-level lists, and textboxes in .docx', async () => {
     const zip = new JSZip();
     zip.file(
