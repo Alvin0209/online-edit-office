@@ -357,6 +357,16 @@ const liveApi = {
     window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
   },
 
+  fetchSourceFileBytes: async (userId: string, docId: string): Promise<Uint8Array> => {
+    const res = await fetch(`${API_BASE}/api/docs/${docId}/source-file`, {
+      headers: { 'X-User-Id': userId },
+    });
+    if (!res.ok) {
+      throw new ApiError(`读取导入原件失败（状态码 ${res.status}）`, res.status);
+    }
+    return new Uint8Array(await res.arrayBuffer());
+  },
+
   uploadImageAsset: (
     userId: string,
     body: { fileName: string; mimeType: string; dataBase64: string },

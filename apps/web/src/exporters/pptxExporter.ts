@@ -5,6 +5,7 @@ import type {
   SlideParagraph,
   SlideShapeKind,
 } from '@online-office/shared-schema';
+import { fingerprintSlidePage } from '@online-office/shared-schema';
 
 /**
  * Parses hex (`#RRGGBB`, `#RGB`) or `rgb()` / `rgba()` into PowerPoint `{ color: 'RRGGBB', transparency?: 0..100 }`.
@@ -256,7 +257,24 @@ function buildTextPropsFromParagraphs(
 export async function exportSlidesToPptxBlob(
   slides: SlidePageData[],
   docTitle: string,
+  options: { sourcePptx?: Blob | ArrayBuffer | Uint8Array } = {},
 ): Promise<Blob> {
+  // Preserve the original package byte-for-byte when the logical slide
+  // projection has not changed. This retains animations, SmartArt, embedded
+  // objects, custom XML, signatures and vendor extensions exactly.
+  if (options.sourcePptx && slides.length > 0 && slides.every((page) =>
+    page.sourceOrder !== undefined &&
+    page.sourceOrder === slides.indexOf(page) &&
+    Boolean(page.sourceFingerprint) && fingerprintSlidePage(page) === page.sourceFingerprint,
+  )) {
+    if (options.sourcePptx instanceof Blob) return options.sourcePptx;
+    const sourcePart = options.sourcePptx instanceof Uint8Array
+      ? new Uint8Array(options.sourcePptx).buffer
+      : options.sourcePptx;
+    return new Blob([sourcePart as ArrayBuffer], {
+      type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    });
+  }
   const PptxGenJS = (await import('pptxgenjs')).default;
   const pptx = new PptxGenJS();
 
@@ -568,9 +586,79 @@ export async function exportSlidesToPptxBlob(
   }
 
   const out = await pptx.write({ outputType: 'blob' });
-  return out instanceof Blob
+  const rebuilt = out instanceof Blob
     ? out
     : new Blob([out as ArrayBuffer], {
         type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
       });
+
+  if (!options.sourcePptx) return rebuilt;
+
+  // Keep package-level parts which pptxgenjs cannot model. Known generated
+  // parts remain authoritative for edited content.
+  try {
+    const { default: JSZip } = await import('jszip');
+    const sourceBytes = options.sourcePptx instanceof Blob
+      ? await options.sourcePptx.arrayBuffer()
+      : options.sourcePptx instanceof Uint8Array
+        ? options.sourcePptx
+        : new Uint8Array(options.sourcePptx);
+    const sourceZip = await JSZip.loadAsync(sourceBytes);
+    const outputZip = await JSZip.loadAsync(await rebuilt.arrayBuffer());
+    for (const path of Object.keys(sourceZip.files)) {
+      if (outputZip.file(path)) continue;
+      const entry = sourceZip.file(path);
+      if (entry) outputZip.file(path, await entry.async('uint8array'));
+    }
+
+    // A copied custom part must also have a matching content-type declaration
+    // or Office will report the package as corrupt. Merge missing Default and
+    // Override entries from the source package without touching generated ones.
+    const sourceTypes = sourceZip.file('[Content_Types].xml');
+    const outputTypes = outputZip.file('[Content_Types].xml');
+    if (sourceTypes && outputTypes) {
+      const [sourceXml, outputXml] = await Promise.all([
+        sourceTypes.async('string'),
+        outputTypes.async('string'),
+      ]);
+      const missingEntries = [...sourceXml.matchAll(/<(?:Default|Override)\b[^>]*\/\s*>/g)]
+        .map((match) => match[0])
+        .filter((entry) => {
+          const key = entry.match(/\b(?:Extension|PartName)="([^"]+)"/)?.[1];
+          return key ? !outputXml.includes(`"${key}"`) : false;
+        });
+      if (missingEntries.length > 0) {
+        outputZip.file(
+          '[Content_Types].xml',
+          outputXml.replace('</Types>', `${missingEntries.join('')}</Types>`),
+        );
+      }
+    }
+
+    // Unchanged slides retain their original slide XML and relationships,
+    // preserving per-slide animation and transition extensions exactly.
+    for (let index = 0; index < slides.length; index += 1) {
+      const page = slides[index];
+      const sourcePath = page.sourcePartPath;
+      if (!sourcePath || !page.sourceFingerprint || fingerprintSlidePage(page) !== page.sourceFingerprint) continue;
+      const generatedPath = `ppt/slides/slide${index + 1}.xml`;
+      if (sourcePath !== generatedPath) continue;
+      const sourceSlide = sourceZip.file(sourcePath);
+      if (sourceSlide) outputZip.file(generatedPath, await sourceSlide.async('uint8array'));
+      const relsPath = `ppt/slides/_rels/${sourcePath.slice(sourcePath.lastIndexOf('/') + 1)}.rels`;
+      const sourceRels = sourceZip.file(relsPath);
+      if (sourceRels) {
+        outputZip.file(`ppt/slides/_rels/slide${index + 1}.xml.rels`, await sourceRels.async('uint8array'));
+      }
+    }
+    const merged = await outputZip.generateAsync({ type: 'blob' });
+    return merged instanceof Blob
+      ? merged
+      : new Blob([merged as ArrayBuffer], {
+          type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        });
+  } catch {
+    // The rebuilt deck is still a valid fallback if the source asset is absent.
+    return rebuilt;
+  }
 }

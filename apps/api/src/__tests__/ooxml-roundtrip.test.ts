@@ -228,6 +228,13 @@ describe('Offline OOXML Importers & Compatibility Warnings', () => {
     expect(slides).toHaveLength(1);
     expect(slides[0].elements.some((e) => e.content.includes('CTO Review Deck'))).toBe(true);
     expect(slides[0].notes).toContain('Remember to demo live rollback');
+    expect(slides[0].sourcePartPath).toBe('ppt/slides/slide1.xml');
+    expect(slides[0].sourceOrder).toBe(0);
+    expect(slides[0].sourceFingerprint).toMatch(/^[0-9a-f]{8}$/);
+    expect(ydoc.getMap(YDOC_ROOTS.META).get('pptxSource')).toMatchObject({
+      version: 1,
+      slides: [{ partPath: 'ppt/slides/slide1.xml' }],
+    });
     expect(extractPlainTextExcerpt(ydoc)).toContain('CTO Review Deck');
   });
 

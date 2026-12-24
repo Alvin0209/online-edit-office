@@ -15,6 +15,8 @@ import {
   populateYDocFromExcelTemplate,
   rotatedPointToCanonical,
   rotatedRectToCanonical,
+  fingerprintSlidePage,
+  readSlidePackageSource,
 } from '../index.js';
 
 describe('UniverYjsModel extended structural & formatting operations', () => {
@@ -139,6 +141,26 @@ describe('PdfYjsModel rotation & CropBox coordinate transforms', () => {
 });
 
 describe('extractPlainTextExcerpt & EXCEL_TEMPLATES integrity', () => {
+  it('keeps PPTX passthrough identity stable across CRDT projection reads', () => {
+    const doc = new Y.Doc();
+    initializeUnifiedYDoc(doc, { docId: 'sl-passthrough', docType: 'slide', title: 'Deck' });
+    const model = new SlidesYjsModel(doc);
+    const page = model.listSlides()[0];
+    const fingerprint = fingerprintSlidePage(page);
+    model.updateSlide(page.id, {
+      sourcePartPath: 'ppt/slides/slide1.xml',
+      sourceFingerprint: fingerprint,
+    });
+    doc.getMap('meta').set('pptxSource', {
+      version: 1,
+      sha256: 'abc123',
+      slides: [{ partPath: 'ppt/slides/slide1.xml', fingerprint }],
+    });
+    const reloaded = new SlidesYjsModel(doc).listSlides()[0];
+    expect(fingerprintSlidePage(reloaded)).toBe(fingerprint);
+    expect(readSlidePackageSource(doc)?.slides[0].partPath).toBe('ppt/slides/slide1.xml');
+  });
+
   it('reflects edited slide element overrides in extractPlainTextExcerpt', () => {
     const doc = new Y.Doc();
     initializeUnifiedYDoc(doc, { docId: 'sl-excerpt', docType: 'slide', title: 'Deck' });

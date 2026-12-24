@@ -199,6 +199,7 @@ function SlideDeckPaneImpl({
   } | null>(null);
   const [dragThumbIdx, setDragThumbIdx] = useState<number | null>(null);
   const [overThumbIdx, setOverThumbIdx] = useState<number | null>(null);
+  const sourcePptxRef = useRef<Uint8Array | null>(null);
   const [zoomMode, setZoomMode] = useState<'fit' | number>('fit');
   const [stageBoxSize, setStageBoxSize] = useState({ width: 960, height: 600 });
   const [presentViewport, setPresentViewport] = useState(() => ({
@@ -874,7 +875,16 @@ function SlideDeckPaneImpl({
     try {
       flushAllPendingText();
       const latestSlides = model.listSlides();
-      const blob = await exportSlidesToPptxBlob(latestSlides, docTitleRef.current);
+      if (!sourcePptxRef.current) {
+        try {
+          sourcePptxRef.current = await api.fetchSourceFileBytes(userId, docId);
+        } catch {
+          // New decks and demo-only documents may not have an imported source.
+        }
+      }
+      const blob = await exportSlidesToPptxBlob(latestSlides, docTitleRef.current, {
+        sourcePptx: sourcePptxRef.current ?? undefined,
+      });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;

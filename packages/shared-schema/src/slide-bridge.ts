@@ -2,6 +2,7 @@ import * as Y from 'yjs';
 import {
   type SlideElementData,
   type SlidePageData,
+  type SlidePackageSource,
   YDOC_ROOTS,
 } from './types.js';
 
@@ -9,6 +10,48 @@ let slideCounter = 0;
 function makeId(prefix: 'sl' | 'el'): string {
   slideCounter = (slideCounter + 1) % 1_000_000;
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}_${slideCounter.toString(36)}`;
+}
+
+/**
+ * Stable projection fingerprint used to decide whether an imported slide can
+ * be emitted byte-for-byte from its original OOXML package. It deliberately
+ * excludes CRDT identity and passthrough bookkeeping fields.
+ */
+export function fingerprintSlidePage(page: SlidePageData): string {
+  const projection = {
+    title: page.title,
+    background: page.background,
+    backgroundGradient: page.backgroundGradient,
+    backgroundImageUrl: page.backgroundImageUrl,
+    slideWidth: page.slideWidth,
+    slideHeight: page.slideHeight,
+    notes: page.notes,
+    elements: page.elements,
+  };
+  const json = JSON.stringify(projection);
+  let hash = 2166136261;
+  for (let i = 0; i < json.length; i += 1) {
+    hash ^= json.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+export function readSlidePackageSource(doc: Y.Doc): SlidePackageSource | undefined {
+  const raw = doc.getMap<unknown>(YDOC_ROOTS.META).get('pptxSource');
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = raw as Partial<SlidePackageSource>;
+  if (value.version !== 1 || typeof value.sha256 !== 'string' || !Array.isArray(value.slides)) {
+    return undefined;
+  }
+  const slides = value.slides.filter(
+    (item): item is { partPath: string; fingerprint: string } =>
+      Boolean(item) &&
+      typeof item === 'object' &&
+      typeof (item as { partPath?: unknown }).partPath === 'string' &&
+      typeof (item as { fingerprint?: unknown }).fingerprint === 'string',
+  );
+  return { version: 1, sha256: value.sha256, fileName: value.fileName, slides };
 }
 
 /**
@@ -180,6 +223,9 @@ export class SlidesYjsModel {
       slideWidth: partial?.slideWidth,
       slideHeight: partial?.slideHeight,
       notes: partial?.notes ?? '',
+      sourcePartPath: partial?.sourcePartPath,
+      sourceOrder: partial?.sourceOrder,
+      sourceFingerprint: partial?.sourceFingerprint,
       elements: partial?.elements ?? [
         {
           id: makeId('el'),
@@ -236,6 +282,9 @@ export class SlidesYjsModel {
         slideWidth: src.slideWidth,
         slideHeight: src.slideHeight,
         notes: src.notes,
+        sourcePartPath: undefined,
+        sourceOrder: undefined,
+        sourceFingerprint: undefined,
         elements: src.elements.map((el) => ({ ...el, id: makeId('el') })),
       },
       idx + 1,

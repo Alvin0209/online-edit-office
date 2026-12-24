@@ -1763,6 +1763,16 @@ export const demoApi = {
     window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
   },
 
+  fetchSourceFileBytes: async (userId: string, docId: string): Promise<Uint8Array> => {
+    const state = await ensureSeeded();
+    const user = resolveUser(userId);
+    const doc = state.docs.find((d) => d.id === docId && !d.deletedAt);
+    if (!doc) throw new ApiError('文档不存在', 404);
+    requireRole(doc, user.id, ['owner', 'editor', 'commenter', 'viewer']);
+    if (!doc.baseAssetId) throw new ApiError('该文档无保留的导入原件', 404);
+    return new Uint8Array(await loadDemoAssetBytes(doc.baseAssetId));
+  },
+
   uploadImageAsset: async (
     _userId: string,
     body: { fileName: string; mimeType: string; dataBase64: string },

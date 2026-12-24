@@ -4,8 +4,9 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import * as Y from 'yjs';
-import { YDOC_ROOTS, UniverYjsModel } from '@online-office/shared-schema';
+import { YDOC_ROOTS, SlidesYjsModel, UniverYjsModel } from '@online-office/shared-schema';
 import { parseDocxHighFidelity } from '../apps/api/dist/docx-importer.js';
+import { populateSlideYDocFromPptxHighFidelity } from '../apps/api/dist/pptx-importer.js';
 import { populateSheetYDocFromXlsxHighFidelity } from '../apps/api/dist/xlsx-importer.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -91,6 +92,29 @@ for (const entry of manifest) {
   }
 }
 
+// Deterministic package-level PPT probe. It exercises the same importer path
+// used for uploads and verifies that source part identity/fingerprints survive
+// in the collaborative model alongside an unsupported transition/custom part.
+const { default: JSZip } = await import('jszip');
+const pptProbe = new JSZip();
+pptProbe.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>');
+pptProbe.file('ppt/presentation.xml', '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>');
+pptProbe.file('ppt/_rels/presentation.xml.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>');
+pptProbe.file('ppt/slides/slide1.xml', '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr/><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="914400" y="685800"/><a:ext cx="10363200" cy="1143000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="3200"/><a:t>Parity probe</a:t></a:r></a:p></p:txBody></p:sp><p:transition advClick="1"/></p:spTree></p:cSld></p:sld>');
+pptProbe.file('ppt/customXml/item1.xml', '<custom:marker xmlns:custom="urn:online-office">keep-me</custom:marker>');
+const pptProbeBuffer = await pptProbe.generateAsync({ type: 'nodebuffer' });
+const pptProbeDoc = new Y.Doc();
+await populateSlideYDocFromPptxHighFidelity({ ydoc: pptProbeDoc, buffer: pptProbeBuffer });
+const pptProbeSlides = new SlidesYjsModel(pptProbeDoc).listSlides();
+results.push({
+  name: 'pptx-package-passthrough-probe',
+  format: 'pptx',
+  slideCount: pptProbeSlides.length,
+  sourcePartPath: pptProbeSlides[0]?.sourcePartPath,
+  hasSourceFingerprint: Boolean(pptProbeSlides[0]?.sourceFingerprint),
+  hasPackageMetadata: Boolean(pptProbeDoc.getMap(YDOC_ROOTS.META).get('pptxSource')),
+});
+
 const EXPECTATIONS = {
   'complex-word-bullets': { minBlocks: 14, minTextLength: 15000 },
   'word-header-and-page-break': { minBlocks: 8, minTextLength: 2500, requirePageBreak: true },
@@ -99,6 +123,7 @@ const EXPECTATIONS = {
   'excel-conditional-formatting': { minSheets: 3, minCells: 15, requireResource: 'SHEET_CONDITIONAL_FORMATTING_PLUGIN' },
   'excel-performance-workbook': { minSheets: 1, minCells: 37000, minStyles: 5 },
   'excel-pivot-workbook': { minSheets: 4, minCells: 13, minStyles: 1 },
+  'pptx-package-passthrough-probe': { minSlides: 1, requireSourcePart: true },
 };
 
 const failures = [];
@@ -117,6 +142,13 @@ for (const r of results) {
     }
     if (exp.requirePageBreak && !r.hasPageBreak) {
       failures.push(`${r.name}: expected pageBreak marker to be preserved`);
+    }
+  } else if (r.format === 'pptx') {
+    if (exp.minSlides !== undefined && r.slideCount < exp.minSlides) {
+      failures.push(`${r.name}: slideCount ${r.slideCount} < ${exp.minSlides}`);
+    }
+    if (exp.requireSourcePart && (!r.sourcePartPath || !r.hasSourceFingerprint || !r.hasPackageMetadata)) {
+      failures.push(`${r.name}: source package metadata/fingerprint missing`);
     }
   } else {
     if (exp.minSheets !== undefined && r.sheetCount < exp.minSheets) {

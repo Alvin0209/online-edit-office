@@ -13,6 +13,7 @@ import {
   type SlideTableCell,
   type SlideTextRun,
   SlidesYjsModel,
+  fingerprintSlidePage,
   YDOC_ROOTS,
 } from '@online-office/shared-schema';
 
@@ -1994,6 +1995,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
   storeMediaAsset?: StoreMediaAssetFn;
 }): Promise<string> {
   const { ydoc, buffer, storeMediaAsset } = params;
+  const sourceSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
 
   let zip: JSZip;
   try {
@@ -2993,8 +2995,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
       }
     }
 
-    model.addSlide(
-      {
+    const importedPage = {
         title: slideTitle || `第 ${idx + 1} 页`,
         background: finalBgColor,
         backgroundGradient: finalBgGradient,
@@ -3003,12 +3004,34 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         slideHeight: STAGE_H,
         notes,
         elements,
+        sourcePartPath: sPath,
+        sourceOrder: idx,
+      };
+    model.addSlide(
+      {
+        ...importedPage,
+        sourceFingerprint: fingerprintSlidePage({
+          id: `source-${idx}`,
+          ...importedPage,
+        }),
       },
       idx,
       'system-import',
     );
     totalElements += elements.length;
   }
+
+  const importedSlides = model.listSlides();
+  ydoc.transact(() => {
+    ydoc.getMap<unknown>(YDOC_ROOTS.META).set('pptxSource', {
+      version: 1,
+      sha256: sourceSha256,
+      slides: importedSlides.map((slide) => ({
+        partPath: slide.sourcePartPath ?? '',
+        fingerprint: slide.sourceFingerprint ?? fingerprintSlidePage(slide),
+      })),
+    });
+  }, 'system-import');
 
   return `${slidePaths.length} 页幻灯片（${STAGE_W}×${STAGE_H}），高保真导入 ${totalElements} 个矢量/图文元素`;
 }

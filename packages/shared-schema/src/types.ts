@@ -414,7 +414,23 @@ export interface SlidePageData {
   slideWidth?: number;
   slideHeight?: number;
   notes?: string;
+  /** Original OOXML part identity used by the package passthrough exporter. */
+  sourcePartPath?: string;
+  /** Original zero-based slide order. */
+  sourceOrder?: number;
+  /** Fingerprint of the logical projection at import time. */
+  sourceFingerprint?: string;
   elements: SlideElementData[];
+}
+
+export interface SlidePackageSource {
+  /** SHA-256 of the imported PPTX package. */
+  sha256: string;
+  fileName?: string;
+  /** Original slide part path and logical projection fingerprint in slide order. */
+  slides: Array<{ partPath: string; fingerprint: string }>;
+  /** Versioned metadata so future exporters can evolve the contract safely. */
+  version: 1;
 }
 
 export interface UnifiedDocEnvelope {
