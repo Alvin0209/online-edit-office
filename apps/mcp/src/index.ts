@@ -2,18 +2,23 @@
 import readline from 'node:readline';
 
 /**
- * Online Edit Office — Pure-MIT Zero-Dependency Stdio MCP Bridge (v0.5.0)
+ * Online Edit Office — Pure-MIT Zero-Dependency Stdio MCP Bridge (v0.7.0)
  *
  * Bridges local stdio MCP clients (Claude Desktop, Cursor, Windsurf, Antigravity)
  * directly to the authoritative Streamable HTTP MCP gateway (`POST /mcp`) exposed by
- * `@online-office/api`, inheriting all 20+ live collaborative tools (Excel A1 ops,
- * Word/PPT/PDF edits, Org tree, ACL, Snapshots, Watermarked Preview), Resources,
- * Prompts, Scoped API Token authentication, and PostgreSQL audit logs.
+ * `@online-office/api`, inheriting all 24 live collaborative tools (Excel A1 ops + charts,
+ * Word/PPT/PDF batch edits, Comments, Org tree, ACL, Snapshots, Watermarked Preview),
+ * Resources, Prompts, strict user-ceiling RBAC, org-folder sandboxing, and PostgreSQL audit logs.
+ *
+ * Security Red Line (Fail-Closed):
+ *  - NEVER silently defaults to an owner/admin user when credentials are missing.
+ *  - Set `OFFICE_API_TOKEN` (strongly recommended, minted per-user in Web UI → MCP 令牌)
+ *    or explicit `OFFICE_USER_ID` for local development.
  */
 
 const SERVER_NAME = 'online-office-mcp';
-const SERVER_VERSION = '0.5.0';
-const DEFAULT_ALICE_USER_ID = '11111111-1111-4111-8111-111111111111';
+const SERVER_VERSION = '0.7.0';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const JSONRPC_ERRORS = {
   PARSE_ERROR: -32700,
@@ -33,7 +38,8 @@ function loadConfig(): BridgeConfig {
   const rawBase = (process.env.OFFICE_API_URL ?? 'http://127.0.0.1:4000').trim().replace(/\/+$/, '');
   const mcpEndpoint = rawBase.endsWith('/mcp') ? rawBase : `${rawBase || 'http://127.0.0.1:4000'}/mcp`;
   const apiToken = (process.env.OFFICE_API_TOKEN ?? '').trim();
-  const userId = (process.env.OFFICE_USER_ID ?? DEFAULT_ALICE_USER_ID).trim() || DEFAULT_ALICE_USER_ID;
+  const userId = (process.env.OFFICE_USER_ID ?? '').trim();
+  // In dev header mode without a scoped Bearer token, default to read-only unless MCP_READ_ONLY=0 is explicit
   const readOnly = process.env.MCP_READ_ONLY !== '0';
   const parsedTimeout = Number(process.env.OFFICE_API_TIMEOUT_MS);
   const timeoutMs =
@@ -62,8 +68,7 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v && typeof v === 'object' && !Array.isArray(v));
 }
 
-async function forwardToRemoteMcp(rawPayload: Record<string, unknown>, hasId: boolean): Promise<void> {
-  const id = hasId ? (rawPayload.id as string | number | null) : null;
+function buildAuthHeaders(): Record<string, string> | null {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
@@ -74,11 +79,30 @@ async function forwardToRemoteMcp(rawPayload: Record<string, unknown>, hasId: bo
   }
   if (config.apiToken) {
     headers.Authorization = `Bearer ${config.apiToken}`;
-  } else {
+    return headers;
+  }
+  if (config.userId && UUID_RE.test(config.userId)) {
     headers['X-User-Id'] = config.userId;
     if (config.readOnly) {
       headers['X-Mcp-Read-Only'] = '1';
     }
+    return headers;
+  }
+  return null;
+}
+
+async function forwardToRemoteMcp(rawPayload: Record<string, unknown>, hasId: boolean): Promise<void> {
+  const id = hasId ? (rawPayload.id as string | number | null) : null;
+  const headers = buildAuthHeaders();
+  if (!headers) {
+    const errMsg =
+      '安全认证失败（防越权默认拒绝）：未配置 OFFICE_API_TOKEN 或有效的 OFFICE_USER_ID。请在云协办公 Web 端点击「MCP 令牌」为当前用户签发最小权限 Token 并设置环境变量 OFFICE_API_TOKEN。';
+    if (hasId) {
+      sendError(id, JSONRPC_ERRORS.INTERNAL_ERROR, errMsg);
+    } else {
+      logStderr(errMsg);
+    }
+    return;
   }
 
   let res: Response;
@@ -133,6 +157,21 @@ async function forwardToRemoteMcp(rawPayload: Record<string, unknown>, hasId: bo
   }
 }
 
+async function closeRemoteSession(): Promise<void> {
+  if (!sessionId) return;
+  const headers = buildAuthHeaders();
+  if (!headers) return;
+  try {
+    await fetch(config.mcpEndpoint, {
+      method: 'DELETE',
+      headers,
+      signal: AbortSignal.timeout(3000),
+    });
+  } catch {
+    // ignore shutdown cleanup errors
+  }
+}
+
 async function processLine(rawLine: string): Promise<void> {
   const line = rawLine.trim();
   if (!line) return;
@@ -180,11 +219,12 @@ function main(): void {
     logStderr(`stdout error: ${err.message}`);
   });
 
-  logStderr(
-    `Started v${SERVER_VERSION} stdio bridge -> ${config.mcpEndpoint} (auth=${
-      config.apiToken ? 'BearerToken' : `HeaderUser:${config.userId}:${config.readOnly ? 'RO' : 'RW'}`
-    })`,
-  );
+  const authDesc = config.apiToken
+    ? 'BearerToken'
+    : config.userId && UUID_RE.test(config.userId)
+      ? `HeaderUser:${config.userId}:${config.readOnly ? 'RO' : 'RW'}`
+      : 'UNCONFIGURED (fail-closed)';
+  logStderr(`Started v${SERVER_VERSION} stdio bridge -> ${config.mcpEndpoint} (auth=${authDesc})`);
 
   const rl = readline.createInterface({
     input: process.stdin,
@@ -197,7 +237,9 @@ function main(): void {
     queue = queue.then(() => processLine(line));
   });
   rl.on('close', () => {
-    queue.catch((err) => logStderr(`Shutdown error: ${err instanceof Error ? err.message : String(err)}`));
+    queue
+      .then(() => closeRemoteSession())
+      .catch((err) => logStderr(`Shutdown error: ${err instanceof Error ? err.message : String(err)}`));
   });
 }
 

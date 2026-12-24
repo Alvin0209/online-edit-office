@@ -168,18 +168,38 @@ async function publishCollabControl(msg: Record<string, unknown>): Promise<void>
   }
 }
 
-async function requireWorkspaceOrgWritePermission(userId: string): Promise<void> {
-  const res = await pool.query<{ has_write: boolean }>(
-    `SELECT EXISTS (
-       SELECT 1 FROM doc_acl WHERE user_id = $1 AND role IN ('owner', 'editor')
-     ) AS has_write`,
-    [userId],
+async function requireWorkspaceWritePermission(
+  userId: string,
+  actionLabel = '执行此写入操作',
+): Promise<void> {
+  const res = await pool.query<{ has_write: boolean; has_any_docs: boolean }>(
+    `SELECT
+       EXISTS (
+         SELECT 1
+           FROM doc_acl a
+           JOIN documents d ON d.id = a.doc_id
+          WHERE a.user_id = $1
+            AND a.role IN ('owner', 'editor')
+            AND d.deleted_at IS NULL
+       ) AS has_write,
+       EXISTS (
+         SELECT 1 FROM documents WHERE workspace_id = $2 AND deleted_at IS NULL
+       ) AS has_any_docs`,
+    [userId, DEFAULT_WORKSPACE_ID],
   );
-  if (!res.rows[0]?.has_write) {
-    throw Object.assign(new Error('当前角色为只读/仅批注权限，无权修改企业组织架构'), {
-      statusCode: 403,
-    });
+  const row = res.rows[0];
+  // Allow initial bootstrap only if the workspace has zero active documents
+  if (row?.has_write || !row?.has_any_docs) {
+    return;
   }
+  throw Object.assign(
+    new Error(`越权拦截：当前用户仅具备只读/评论者权限，无权${actionLabel}`),
+    { statusCode: 403 },
+  );
+}
+
+async function requireWorkspaceOrgWritePermission(userId: string): Promise<void> {
+  return requireWorkspaceWritePermission(userId, '修改企业组织架构');
 }
 
 function buildOrgPathMap(nodes: RawOrgNodeRow[]): Map<string, string[]> {
@@ -674,6 +694,7 @@ app.post<{
   };
 }>('/api/docs', async (req, reply) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  await requireWorkspaceWritePermission(user.id, '新建工作区文档');
   let docType: DocType =
     req.body?.docType && VALID_DOC_TYPES.includes(req.body.docType)
       ? req.body.docType
@@ -737,6 +758,7 @@ app.post<{
   };
 }>('/api/docs/import', async (req, reply) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  await requireWorkspaceWritePermission(user.id, '导入上传文档');
   const fileName = (req.body?.fileName ?? '').trim();
   const fileBase64 = req.body?.fileBase64 ?? '';
   if (!fileName || !fileBase64) {
@@ -1255,11 +1277,11 @@ app.delete<{ Params: { docId: string } }>('/api/docs/:docId/permanent', async (r
   }
 });
 
-// Duplicate document (any suite type)
+// Duplicate document (any suite type) — restricted to owner/editor to prevent viewer self-promotion
 app.post<{ Params: { docId: string } }>('/api/docs/:docId/duplicate', async (req, reply) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
   const { docId } = req.params;
-  await requireDocRole(docId, user.id, ['owner', 'editor', 'commenter', 'viewer']);
+  await requireDocRole(docId, user.id, ['owner', 'editor']);
   const created = await duplicateDocument({ sourceDocId: docId, actorId: user.id });
   return reply.code(201).send(created);
 });
@@ -1477,6 +1499,7 @@ app.post<{
   Body: { fileName?: string; mimeType?: string; dataBase64?: string };
 }>('/api/assets/upload', async (req, reply) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  await requireWorkspaceWritePermission(user.id, '上传图片/媒体资源');
   const mimeType = (req.body?.mimeType ?? 'image/png').toLowerCase();
   if (!ALLOWED_IMAGE_MIME.has(mimeType)) {
     throw Object.assign(new Error('仅支持上传 PNG / JPG / WebP / GIF / SVG 图片格式'), {

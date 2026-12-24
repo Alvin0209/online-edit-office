@@ -1,4 +1,5 @@
 import type {
+  AiExpertId,
   DocRole,
   DocType,
   ImportWarning,
@@ -11,6 +12,7 @@ import type {
 } from '@online-office/shared-schema';
 
 export type {
+  AiExpertId,
   ImportWarning,
   PdfToolOperation,
   SheetBatchApplyResult,
@@ -68,8 +70,13 @@ export interface SheetAgentTraceStep {
   ok?: boolean;
 }
 
+export type AiMcpTool = 'office_list_org_tree' | 'office_search_docs' | 'office_read_doc';
+
 export interface SheetAgentRequest {
   docId: string;
+  expertId?: AiExpertId;
+  expertIds?: AiExpertId[];
+  enabledMcpTools?: AiMcpTool[];
   docType?: DocType;
   documentTitle?: string;
   instruction: string;
@@ -84,6 +91,7 @@ export interface SheetAgentRequest {
 
 export interface SheetAgentResponse {
   ok: true;
+  outcome?: 'answer' | 'preview' | 'incomplete';
   docType?: DocType;
   model: string;
   protocol: AiProviderProtocol;
@@ -130,19 +138,37 @@ export interface McpAuditLogItem {
   createdAt: string;
 }
 
+export interface McpToolAnnotations {
+  title: string;
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+}
+
+export interface McpUserWorkspaceProfile {
+  highestRole: DocRole | 'none';
+  allowedScopes: string[];
+  docRoleCounts: Record<DocRole, number>;
+  isBootstrapEmptyWorkspace?: boolean;
+}
+
 export interface McpToolsCatalogResponse {
   serverName: string;
   serverVersion: string;
   protocolVersion: string;
   scopes: string[];
+  userProfile?: McpUserWorkspaceProfile;
   tools: Array<{
     name: string;
     category: string;
     requiredScope: string;
     description: string;
+    annotations?: McpToolAnnotations;
   }>;
   resources: Array<{ uri: string; name: string; description: string; mimeType: string }>;
   prompts: Array<{ name: string; description: string }>;
+  externalSystemPrompt?: string;
 }
 
 export interface AiProposeRequest {

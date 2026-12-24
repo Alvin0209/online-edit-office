@@ -405,8 +405,10 @@ const liveApi = {
     userId: string,
     body: SheetAgentRequest,
     onStep?: (step: SheetAgentTraceStep) => void,
+    signal?: AbortSignal,
   ): Promise<SheetAgentResponse> => {
     const res = await fetch(`${API_BASE}/api/ai/agent`, {
+      signal,
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -423,7 +425,7 @@ const liveApi = {
       } catch {
         // ignore
       }
-      throw new ApiError(detail || `AI 表格代理调用失败（HTTP ${res.status}）`, res.status);
+      throw new ApiError(detail || `AI 助手调用失败（HTTP ${res.status}）`, res.status);
     }
 
     const contentType = res.headers.get('content-type') ?? '';
@@ -470,7 +472,7 @@ const liveApi = {
       throw new ApiError(streamError, 502);
     }
     if (!finalResult) {
-      throw new ApiError('AI 表格代理流意外中断，未返回结果', 502);
+      throw new ApiError('AI 助手连接意外中断，未返回结果', 502);
     }
     return finalResult;
   },

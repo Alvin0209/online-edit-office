@@ -60,6 +60,9 @@ export function ChartBuilderModal({
 }: ChartBuilderModalProps) {
   const activeSheet = wb.sheets[activeSheetId] ?? wb.sheets[wb.sheetOrder[0]];
   const smartDefaultRange = useMemo(() => {
+    // Opening an AI chart to adjust its appearance must not replace its explicit
+    // series and cross-sheet references with the current selection.
+    if (editingChart?.series?.length) return '';
     if (editingChart?.dataRange) return editingChart.dataRange;
     if (defaultRangeA1 && defaultRangeA1.includes(':')) return defaultRangeA1;
     // Detect populated block on active sheet
@@ -180,6 +183,11 @@ export function ChartBuilderModal({
       ...(editingChart?.series && !dataRange.trim() ? { series: editingChart.series } : {}),
       anchorRow: smart.anchorRow,
       anchorCol: smart.anchorCol,
+      ...(editingChart && {
+        customSized: editingChart.customSized,
+        anchorRowOffset: editingChart.anchorRowOffset,
+        anchorColOffset: editingChart.anchorColOffset,
+      }),
       colSpan: editingChart?.colSpan ?? smart.colSpan,
       rowSpan: editingChart?.rowSpan ?? smart.rowSpan,
       x: editingChart?.x ?? smart.anchorCol * 116,
@@ -229,7 +237,7 @@ export function ChartBuilderModal({
                 className="input"
                 value={dataRange}
                 onChange={(e) => setDataRange(e.target.value)}
-                placeholder="例如 A1:D8 或 '利润表'!A4:C15"
+                placeholder={editingChart?.series?.length ? '留空保留原有系列，填写新区域可替换' : "例如 A1:D8 或 '利润表'!A4:C15"}
               />
             </label>
             <label>

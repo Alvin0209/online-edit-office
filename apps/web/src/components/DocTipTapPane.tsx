@@ -35,7 +35,6 @@ import {
   Redo2,
   Search,
   SeparatorHorizontal,
-  Sparkles,
   Strikethrough,
   Table as TableIcon,
   Underline as UnderlineIcon,
@@ -67,7 +66,6 @@ interface DocTipTapPaneProps {
   userName: string;
   userColor: string;
   onDocReplaced?: (msg: string) => void;
-  onOpenSmartTransform?: () => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
@@ -86,7 +84,6 @@ function DocTipTapPaneImpl({
   userName,
   userColor,
   onDocReplaced,
-  onOpenSmartTransform,
   onNotify,
 }: DocTipTapPaneProps) {
   const [findOpen, setFindOpen] = useState(false);
@@ -1004,15 +1001,6 @@ function DocTipTapPaneImpl({
           </div>
 
           <div className="toolbar-right-group">
-            {canEdit && onOpenSmartTransform && (
-              <button
-                className="btn btn-ghost btn-sm"
-                onClick={onOpenSmartTransform}
-                title="智能排版整理（自动目录/清理空白）或调用本地 AI 改写建议"
-              >
-                <Sparkles size={14} /> 智能助手
-              </button>
-            )}
             {!canEdit && (
               <span className="readonly-chip">
                 {role === 'commenter' ? '评论者模式：正文只读' : '只读预览模式'}

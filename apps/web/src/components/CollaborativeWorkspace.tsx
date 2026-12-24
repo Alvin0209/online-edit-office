@@ -1,4 +1,5 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import './AiLauncher.css';
 import { HocuspocusProvider } from '@hocuspocus/provider';
 import { LocalBroadcastProvider } from '../demo/LocalBroadcastProvider';
 import {
@@ -158,7 +159,7 @@ function CollaborativeWorkspaceImpl({
   const [restoring, setRestoring] = useState(false);
   const [showAcl, setShowAcl] = useState(false);
   const [showMcpModal, setShowMcpModal] = useState(false);
-  const [aiPrefillPrompt, setAiPrefillPrompt] = useState<string | null>(null);
+  const aiLauncherRef = useRef<HTMLButtonElement>(null);
   const [activeSheetSelection, setActiveSheetSelection] = useState<{
     sheetId: string;
     sheetName: string;
@@ -998,15 +999,6 @@ function CollaborativeWorkspaceImpl({
 
           <button
             type="button"
-            className={`btn btn-sm ${activeDrawer === 'smart' ? 'btn-active' : 'btn-ghost'}`}
-            onClick={() => setActiveDrawer(activeDrawer === 'smart' ? null : 'smart')}
-            title="智能助手（离线确定性变换与可选私有化 AI 建议）"
-          >
-            <Sparkles size={14} /> 智能
-          </button>
-
-          <button
-            type="button"
             className={`btn btn-sm ${activeDrawer === 'comments' ? 'btn-active' : 'btn-ghost'}`}
             onClick={() => setActiveDrawer(activeDrawer === 'comments' ? null : 'comments')}
             title="协同评论（Ctrl+Shift+M）"
@@ -1099,18 +1091,6 @@ function CollaborativeWorkspaceImpl({
                     <span>下载导入原件</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="topbar-more-item"
-                  role="menuitem"
-                  onClick={() => {
-                    setMoreMenuOpen(false);
-                    setActiveDrawer((prev) => (prev === 'smart' ? null : 'smart'));
-                  }}
-                >
-                  <Sparkles size={14} />
-                  <span>{docMeta.docType === 'sheet' ? 'AI 表格操盘手与智能变换' : '智能助手与排版变换'}</span>
-                </button>
                 <button
                   type="button"
                   className="topbar-more-item"
@@ -1237,7 +1217,6 @@ function CollaborativeWorkspaceImpl({
               userName={user.name}
               userColor={user.avatarColor}
               onDocReplaced={(msg) => onEpochReloadRequired(msg)}
-              onOpenSmartTransform={() => setActiveDrawer((prev) => (prev === 'smart' ? null : 'smart'))}
               onNotify={onNotify}
             />
           )}
@@ -1256,11 +1235,6 @@ function CollaborativeWorkspaceImpl({
               dataReady={synced}
               onOpenTemplates={onOpenExcelTemplates}
               onSheetReplaced={(msg) => onEpochReloadRequired(msg)}
-              onOpenSmartTransform={() => setActiveDrawer((prev) => (prev === 'smart' ? null : 'smart'))}
-              onAskAiWithPrompt={(prompt) => {
-                setAiPrefillPrompt(prompt);
-                setActiveDrawer('smart');
-              }}
               onSelectionChange={setActiveSheetSelection}
               onNotify={onNotify}
             />
@@ -1278,7 +1252,6 @@ function CollaborativeWorkspaceImpl({
               userName={user.name}
               userColor={user.avatarColor}
               onPptReplaced={(msg) => onEpochReloadRequired(msg)}
-              onOpenSmartTransform={() => setActiveDrawer((prev) => (prev === 'smart' ? null : 'smart'))}
               onNotify={onNotify}
             />
           )}
@@ -1301,10 +1274,31 @@ function CollaborativeWorkspaceImpl({
           )}
         </Suspense>
 
+        {activeDrawer !== 'smart' && (
+          <div className="ai-launcher-anchor">
+            <button
+              ref={aiLauncherRef}
+              type="button"
+              className="ai-launcher"
+              data-suite={docMeta.docType}
+              aria-label="AI 助手"
+              aria-haspopup="dialog"
+              title="打开 AI 助手"
+              onClick={() => setActiveDrawer('smart')}
+            >
+              <span className="ai-launcher-icon" aria-hidden="true">
+                <Sparkles size={17} strokeWidth={2.1} />
+              </span>
+              <span className="ai-launcher-label">AI 助手</span>
+            </button>
+          </div>
+        )}
+
         {activeDrawer === 'smart' && (
-          <Suspense fallback={<aside className="right-drawer"><div className="drawer-empty muted-text">正在加载智能助手...</div></aside>}>
+          <Suspense fallback={<div className="ai-launcher-anchor"><span className="ai-launcher" role="status">正在加载 AI 助手…</span></div>}>
             <SmartTransformDrawer
               ydoc={ydoc}
+              orgPath={docMeta.orgPath}
               docId={docMeta.id}
               docType={docMeta.docType}
               documentTitle={titleDraft}
@@ -1313,13 +1307,14 @@ function CollaborativeWorkspaceImpl({
               userId={user.id}
               userName={user.name}
               activeSheetSelection={activeSheetSelection}
-              prefillPrompt={aiPrefillPrompt}
-              onPrefillConsumed={() => setAiPrefillPrompt(null)}
               onDocumentTitleChanged={(nextTitle) => setTitleDraft(nextTitle)}
               onWorkspaceMutated={onDocMetaChanged}
               onOpenNewDoc={onDocDuplicated}
               onOpenMcpModal={() => setShowMcpModal(true)}
-              onClose={() => setActiveDrawer(null)}
+              onClose={() => {
+                setActiveDrawer(null);
+                requestAnimationFrame(() => aiLauncherRef.current?.focus({ preventScroll: true }));
+              }}
               onNotify={(msg, tone) => {
                 if (onNotify) onNotify(msg, tone);
                 else showToast(msg);

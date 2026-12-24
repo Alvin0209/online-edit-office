@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
+  AI_EXPERT_NAMES,
+  AI_EXPERTS_BY_DOC,
   type DocRole,
   type DocType,
   type PdfToolOperation,
@@ -18,25 +20,32 @@ import {
 import * as Y from 'yjs';
 import {
   AlertTriangle,
-  Bot,
+  ArrowUp,
+  Blocks,
+  ChevronRight,
+  FolderOpen,
+  ShieldCheck,
   Check,
   ChevronDown,
-  ChevronUp,
   Eraser,
   LayoutGrid,
   ListTree,
   Loader2,
   Lock,
   Plug,
-  RotateCcw,
+  Maximize2,
+  MessageSquareText,
+  Minimize2,
+  Trash2,
   Settings2,
   Sigma,
   Sparkles,
   Wand2,
   X,
-  Zap,
 } from 'lucide-react';
 import {
+  type AiExpertId,
+  type AiMcpTool,
   type AiProviderConfig,
   type AiProviderPreset,
   type AiProviderProtocol,
@@ -44,19 +53,31 @@ import {
   type SheetAgentTraceStep,
   api,
 } from '../api';
+import { DOC_TYPE_SHORT_LABELS, ROLE_LABELS } from '../i18n';
+import { IS_DEMO_MODE } from '../demo/localDemoBackend';
+import { EXPERTS, MCP_READ_TOOLS, readAssistantChoices } from './aiLibrary';
+import { ExpertLibrary, ExpertSelection } from './ExpertLibrary';
+import { ExpertAvatar } from './ExpertAvatar';
+import {
+  AssistantConversation,
+  type AssistantTurn,
+  modelHistory,
+  rememberConversation,
+  restoreConversation,
+} from './AssistantConversation';
+import './AiAssistant.css';
 
 interface SmartTransformDrawerProps {
   ydoc: Y.Doc;
   docId: string;
   docType: DocType;
   documentTitle: string;
+  orgPath: string[];
   docEpoch: number;
   role: DocRole;
   userId: string;
   userName?: string;
   activeSheetSelection?: { sheetId: string; sheetName: string; rangeA1: string } | null;
-  prefillPrompt?: string | null;
-  onPrefillConsumed?: () => void;
   onDocumentTitleChanged?: (newTitle: string) => void;
   onWorkspaceMutated?: () => void;
   onOpenNewDoc?: (newDocId: string) => void;
@@ -73,12 +94,8 @@ interface PendingProposal {
   affectedRanges?: string[];
   isHighRisk?: boolean;
   capturedEpoch: number;
-  apply: () => Promise<string> | string;
-}
-
-interface ChatHistoryEntry {
-  role: 'user' | 'assistant';
-  content: string;
+  appliedReply?: string;
+  apply: (backup: boolean) => Promise<string> | string;
 }
 
 const BYOK_STORAGE_KEY = 'online_office_ai_byok_config_v1';
@@ -141,29 +158,14 @@ const FALLBACK_PRESETS: AiProviderPreset[] = [
   },
 ];
 
-const QUICK_PROMPTS_BY_TYPE: Record<DocType, string[]> = {
-  sheet: [
-    '新建「经营可视化看板」工作表，用跨表活公式汇总核心指标，并插入柱状图、饼图与柱折组合图，最后自动适应列宽行高',
-    '根据当前表格数据插入一张专业柱状图和一张占比环形图，并开启数值标签',
-    '表头加粗标浅蓝居中、冻结表头行、给金额列加数据条条件格式，并自动适应列宽行高',
-    '全面排查当前工作簿的公式错误（#VALUE!/#REF!/#DIV/0!）并修复为规范的数值活公式',
-  ],
-  doc: [
-    '提炼全文核心要点，在文档开头插入执行摘要',
-    '在末尾补充一份标准里程碑行动计划表格',
-    '自动生成章节目录并清理全文多余空行',
-    '润色并扩充当前文档的总结与风险控制章节',
-  ],
-  slide: [
-    '新增一页「核心结论与下一步计划」总结幻灯片',
-    '为第 1 页补充专业演讲者备注与亮点卡片',
-    '基于现有幻灯片提炼 3 条管理层汇报要点并新增一页',
-  ],
-  pdf: [
-    '在第 1 页顶部添加一条中文审阅便利贴，提醒核对关键条款',
-    '总结当前已有的全部协同批注并列出待办事项',
-  ],
+const ROLE_ACCESS: Record<DocRole, string> = {
+  owner: '可编辑、评论和管理权限',
+  editor: '可编辑和评论',
+  commenter: '可查看和评论',
+  viewer: '仅可查看',
 };
+
+type AssistantView = 'chat' | 'experts' | 'tools' | 'settings' | 'history';
 
 function uint8ToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -221,25 +223,18 @@ function loadSavedByok(): SavedByokState {
   };
 }
 
-/**
- * Unified Full-Suite AI Copilot & Offline Smart Transform Drawer (v0.5.1):
- *  - Controls Excel (A1 ops + live Univer replay), Word, PPT, PDF, AND Workspace actions
- *    (rename document, move to org folder, create new doc, create snapshot, cross-doc reading).
- *  - Multi-turn chat memory, built-in domain Skill prompt, SSE reasoning trace, Dry-Run validation
- *    with self-correction, Schema-Only privacy toggle, optional auto-apply, and Ctrl+Z undo.
- */
+/** Shared, non-modal assistant. All writes use the existing workspace and Yjs operations. */
 export function SmartTransformDrawer({
   ydoc,
   docId,
   docType,
   documentTitle,
+  orgPath,
   docEpoch,
   role,
   userId,
   userName = '协作者',
   activeSheetSelection,
-  prefillPrompt,
-  onPrefillConsumed,
   onDocumentTitleChanged,
   onWorkspaceMutated,
   onOpenNewDoc,
@@ -250,40 +245,82 @@ export function SmartTransformDrawer({
   const canEdit = role === 'owner' || role === 'editor' || (docType === 'pdf' && role === 'commenter');
   const [aiStatus, setAiStatus] = useState<AiStatusResponse | null>(null);
   const [byok, setByok] = useState<SavedByokState>(() => loadSavedByok());
-  const [showModelConfig, setShowModelConfig] = useState<boolean>(() => !loadSavedByok().apiKey);
-  const [privacyMode, setPrivacyMode] = useState<'full' | 'schema_only'>('full');
+  const [view, setView] = useState<AssistantView>('chat');
+  const [expanded, setExpanded] = useState(false);
+  const suiteId = AI_EXPERTS_BY_DOC[docType][0];
+  const choiceKey = `online-office:assistant:${userId}:${docId}:${docEpoch}`;
+  const [initial] = useState(() => readAssistantChoices(choiceKey, docType));
+  const [selectedExperts, setSelectedExperts] = useState<AiExpertId[]>(initial.expertIds);
+  const expertIds: AiExpertId[] = selectedExperts.length ? selectedExperts : [suiteId];
+  const expertNames = expertIds.map((id) => AI_EXPERT_NAMES[id]).join('、');
+  const [selectedTools, setSelectedTools] = useState<AiMcpTool[]>(initial.tools);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const paneRef = useRef<HTMLElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const followLatest = useRef(true);
+  const controllerRef = useRef<AbortController | null>(null);
+  const [privacyMode, setPrivacyMode] = useState<'full' | 'schema_only'>(initial.headersOnly ? 'schema_only' : 'full');
   const [autoApply, setAutoApply] = useState(false);
   const [autoBackupOnHighRisk, setAutoBackupOnHighRisk] = useState(true);
   const [testingConn, setTestingConn] = useState(false);
   const [connBadge, setConnBadge] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [instruction, setInstruction] = useState('');
-  const [chatHistory, setChatHistory] = useState<ChatHistoryEntry[]>([]);
+  const conversationKey = `${choiceKey}:${role}`;
+  const [turns, setTurns] = useState<AssistantTurn[]>(() => restoreConversation(ydoc, conversationKey));
+  const providerKey = byok.useCustom
+    ? JSON.stringify([byok.protocol, byok.baseUrl.trim(), byok.model.trim()])
+    : `server:${aiStatus?.model}`;
+  const history = modelHistory(turns, providerKey);
   const [proposing, setProposing] = useState(false);
   const [applying, setApplying] = useState(false);
-  const [traceSteps, setTraceSteps] = useState<SheetAgentTraceStep[]>([]);
-  const [assistantReply, setAssistantReply] = useState<string | null>(null);
   const [proposal, setProposal] = useState<PendingProposal | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const presets = aiStatus?.presets && aiStatus.presets.length > 0 ? aiStatus.presets : FALLBACK_PRESETS;
 
-  // Reset conversation context when switching documents
-  useEffect(() => {
-    setChatHistory([]);
-    setTraceSteps([]);
-    setAssistantReply(null);
+  const busy = proposing || applying;
+  const canRun = canEdit && !IS_DEMO_MODE;
+  const enabledMcpTools = selectedTools.filter((id) =>
+    canRun && !(id === 'office_read_doc' && privacyMode === 'schema_only'),
+  );
+  const updateLastTurn = (patch: Partial<AssistantTurn>) => {
+    setTurns((prev) => prev.map((turn, i) => i === prev.length - 1 ? { ...turn, ...patch } : turn));
+  };
+  const excludePriorContext = () => {
+    setTurns((prev) => prev.map((turn) => ({ ...turn, excluded: true })));
+  };
+  const discardProposal = () => {
+    if (proposal?.source === 'llm') updateLastTurn({ status: 'discarded' });
     setProposal(null);
     setErrorMsg(null);
-  }, [docId]);
-
-  // Accept prefilled prompt from toolbar quick actions (e.g. Formula Error Audit -> AI 1-click fix)
+  };
   useEffect(() => {
-    if (prefillPrompt && prefillPrompt.trim()) {
-      setInstruction(prefillPrompt.trim());
-      onPrefillConsumed?.();
+    rememberConversation(ydoc, conversationKey, turns);
+  }, [ydoc, conversationKey, turns]);
+
+  // The workspace remounts for a different file, user, role or epoch.
+  useEffect(() => {
+    paneRef.current?.focus({ preventScroll: true });
+    return () => controllerRef.current?.abort();
+  }, []);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(choiceKey, JSON.stringify({
+        expertIds: selectedExperts, tools: selectedTools, headersOnly: privacyMode === 'schema_only',
+      }));
+    } catch {
+      // Storage is optional. Keep the current in-memory choices.
     }
-  }, [prefillPrompt, onPrefillConsumed]);
+  }, [choiceKey, selectedExperts, selectedTools, privacyMode]);
+
+  useEffect(() => {
+    const scroller = scrollRef.current;
+    if (scroller && view === 'chat' && (followLatest.current || errorMsg)) {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+  }, [view, turns, proposal, errorMsg, expanded]);
 
   useEffect(() => {
     try {
@@ -300,10 +337,13 @@ export function SmartTransformDrawer({
       .then((st) => {
         if (!cancelled) {
           setAiStatus(st);
-          if (st.enabled && !loadSavedByok().apiKey) {
-            setByok((prev) => ({ ...prev, useCustom: false }));
-            setShowModelConfig(false);
-          }
+          setByok((prev) => {
+            if (st.allowClientByok === false || (st.enabled && !prev.apiKey && prev.presetId !== 'ollama')) {
+              return { ...prev, useCustom: false };
+            }
+            if (!st.enabled && !prev.useCustom) return { ...prev, useCustom: true, presetId: 'deepseek' };
+            return prev;
+          });
         }
       })
       .catch(() => {
@@ -370,10 +410,10 @@ export function SmartTransformDrawer({
     pdfOps: PdfToolOperation[];
     isHighRisk: boolean;
     summary: string;
-  }): Promise<string> => {
+  }, backup = autoBackupOnHighRisk): Promise<string> => {
     const doneMessages: string[] = [];
 
-    if (plan.isHighRisk && autoBackupOnHighRisk) {
+    if (plan.isHighRisk && backup) {
       try {
         await api.createNamedSnapshot(userId, docId, 'AI 批量操作前自动备份', plan.summary);
       } catch {
@@ -457,14 +497,26 @@ export function SmartTransformDrawer({
   };
 
   // ==================== Unified Multi-Suite AI Agent Call ====================
-  const handleRunAgent = async () => {
-    const trimmed = instruction.trim();
-    if (!trimmed || proposing) return;
+  const handleRunAgent = async (question = instruction) => {
+    const trimmed = question.trim();
+    if (!trimmed || busy || proposal || !canRun) return;
+    if (!modelReady) {
+      setInstruction(trimmed);
+      setView('settings');
+      return;
+    }
+    const controller = new AbortController();
+    followLatest.current = true;
+    setView('chat');
+    controllerRef.current = controller;
     setProposing(true);
     setErrorMsg(null);
-    setProposal(null);
-    setAssistantReply(null);
-    setTraceSteps([]);
+    if (question === instruction) setInstruction('');
+    const steps: SheetAgentTraceStep[] = [];
+    setTurns((prev) => [...prev.slice(-29), {
+      question: trimmed, expert: expertNames, selection, status: 'running',
+      reply: '', steps: [], provider: providerKey,
+    }]);
 
     try {
       // Flush any buffered local Univer edits (32ms queue) before snapshotting
@@ -515,27 +567,29 @@ export function SmartTransformDrawer({
           docType,
           documentTitle,
           instruction: trimmed,
-          history: chatHistory.slice(-6),
-          activeSheetName: liveSheetName ?? activeSheetSelection?.sheetName,
-          selectedRangeA1: activeSheetSelection
-            ? `${liveSheetName ?? activeSheetSelection.sheetName}!${activeSheetSelection.rangeA1}`
-            : undefined,
+          expertIds,
+          enabledMcpTools,
+          history,
+          activeSheetName: liveSheetName,
+          selectedRangeA1: selection || undefined,
           privacyMode,
           provider: getEffectiveProviderOverride(),
           yjsStateV2Base64,
         },
         (step) => {
-          setTraceSteps((prev) => [...prev, step]);
+          if (controller.signal.aborted) return;
+          steps.push(step);
+          updateLastTurn({ steps: [...steps] });
         },
+        controller.signal,
       );
+      if (controller.signal.aborted) return;
 
-      setAssistantReply(res.assistantMessage);
-      setChatHistory((prev) => [
-        ...prev.slice(-8),
-        { role: 'user', content: trimmed },
-        { role: 'assistant', content: res.assistantMessage || res.summary },
-      ]);
-      setInstruction('');
+      updateLastTurn({
+        reply: res.assistantMessage || res.summary,
+        status: res.outcome === 'incomplete' ? 'incomplete' : 'answered',
+        changes: res.summaryLines,
+      });
 
       const sheetOps = res.operations ?? [];
       const wordOps = res.wordOperations ?? [];
@@ -551,6 +605,13 @@ export function SmartTransformDrawer({
 
       if (hasAnyChanges) {
         const diff = res.diffPreview;
+        const charts = sheetOps.filter((op) => op.op === 'add_chart');
+        const targets = new Set(charts.map((op) => op.sheetName));
+        const location = targets.size === 1 && charts[0]?.sheetName ? `在「${charts[0].sheetName}」` : '';
+        const chartNames = charts.map((chart) => `「${chart.title}」`).join('、');
+        const appliedReply = charts.length
+          ? `已${location}添加${charts.length > 1 ? ` ${charts.length} 张图表，分别为` : '图表'}${chartNames}。`
+          : '已应用预览中的变更。';
         const planData = {
           workspaceActions,
           sheetOps,
@@ -562,9 +623,12 @@ export function SmartTransformDrawer({
         };
 
         if (autoApply && !planData.isHighRisk) {
+          setApplying(true);
           const msg = await executeStagedPlan(planData);
+          updateLastTurn({ status: 'applied', reply: appliedReply });
           onNotify(msg, 'success');
         } else {
+          updateLastTurn({ status: 'pending' });
           const previewLines: string[] = [
             ...(res.summaryLines ?? diff?.summaryLines ?? []).map((l) => `• ${l}`),
             ...(diff?.cellDiffs ?? [])
@@ -573,19 +637,25 @@ export function SmartTransformDrawer({
           ];
           setProposal({
             source: 'llm',
-            title: `AI 执行计划（${res.model}）`,
+            title: '变更预览',
             summary: res.summary,
+            appliedReply,
             previewLines: previewLines.length > 0 ? previewLines : ['已规划结构化文档操作'],
             affectedRanges: diff?.affectedRanges,
             isHighRisk: planData.isHighRisk,
             capturedEpoch: docEpoch,
-            apply: () => executeStagedPlan(planData),
+            apply: (backup) => executeStagedPlan(planData, backup),
           });
         }
       }
     } catch (err) {
-      setErrorMsg((err as Error).message || 'AI 代理执行失败');
+      if (!controller.signal.aborted) {
+        updateLastTurn({ status: 'failed', reply: (err as Error).message || 'AI 助手请求失败' });
+      }
     } finally {
+      if (controller.signal.aborted) updateLastTurn({ status: 'stopped', reply: '已停止本次请求。' });
+      controllerRef.current = null;
+      setApplying(false);
       setProposing(false);
     }
   };
@@ -802,13 +872,15 @@ export function SmartTransformDrawer({
     }
     if (proposal.capturedEpoch !== docEpoch) {
       setErrorMsg('文档已发生版本回滚（纪元变更），请重新生成建议后再应用。');
+      if (proposal.source === 'llm') updateLastTurn({ status: 'discarded' });
       setProposal(null);
       return;
     }
     setApplying(true);
     setErrorMsg(null);
     try {
-      const msg = await proposal.apply();
+      const msg = await proposal.apply(autoBackupOnHighRisk);
+      if (proposal.source === 'llm') updateLastTurn({ status: 'applied', reply: proposal.appliedReply ?? msg });
       setProposal(null);
       onNotify(msg, 'success');
     } catch (err) {
@@ -818,462 +890,542 @@ export function SmartTransformDrawer({
     }
   };
 
-  const activeModelSummary = byok.useCustom
-    ? `${byok.model || '未填写模型'}（自定义 BYOK）`
-    : aiStatus?.enabled
-      ? `${aiStatus.model}（服务端默认）`
-      : '请配置第三方模型';
-
-  const suiteTitle =
-    docType === 'sheet'
-      ? 'AI 表格操盘手'
-      : docType === 'doc'
-        ? 'AI 文档助手'
-        : docType === 'slide'
-          ? 'AI 演示助手'
-          : 'AI 审阅助手';
-
-  const liveSheetName =
-    docType === 'sheet'
-      ? (() => {
-          try {
-            const snap = new UniverYjsModel(ydoc).toWorkbookSnapshot();
-            if (activeSheetSelection?.sheetId && snap.sheets[activeSheetSelection.sheetId]) {
-              return snap.sheets[activeSheetSelection.sheetId].name;
-            }
-            const activeSid =
-              snap.activeSheetId && snap.sheets[snap.activeSheetId]
-                ? snap.activeSheetId
-                : snap.sheetOrder[0];
-            return activeSid ? snap.sheets[activeSid]?.name : activeSheetSelection?.sheetName;
-          } catch {
-            return activeSheetSelection?.sheetName;
-          }
-        })()
-      : undefined;
-
-  const quickPrompts = QUICK_PROMPTS_BY_TYPE[docType] ?? QUICK_PROMPTS_BY_TYPE.sheet;
+  const modelReady = byok.useCustom
+    ? aiStatus?.allowClientByok !== false && Boolean(byok.baseUrl.trim() && byok.model.trim()) &&
+      (Boolean(byok.apiKey.trim()) || byok.presetId === 'ollama' || !presets.some((p) =>
+        p.requiresKey && p.baseUrl === byok.baseUrl.trim(),
+      ))
+    : Boolean(aiStatus?.enabled);
+  const modelName = IS_DEMO_MODE ? '离线演示' : modelReady
+    ? (byok.useCustom ? byok.model : aiStatus?.model)
+    : '配置模型';
+  const folderPath = orgPath?.length ? orgPath.join(' / ') : '未归类文档';
+  const permission = role === 'commenter' && docType === 'pdf' ? '可查看和添加批注' : ROLE_ACCESS[role];
+  const suiteName = DOC_TYPE_SHORT_LABELS[docType];
+  const liveSheetName = (() => {
+    if (docType !== 'sheet') return undefined;
+    const workbook = ydoc.getMap(YDOC_ROOTS.WORKBOOK);
+    const sheets = workbook.get('sheets') as Y.Map<Y.Map<unknown>> | undefined;
+    const order = workbook.get('sheetOrder') as Y.Array<string> | undefined;
+    const sid = activeSheetSelection?.sheetId ?? String(workbook.get('activeSheetId') ?? order?.get(0) ?? '');
+    const meta = sheets?.get(sid)?.get('meta') as Y.Map<string> | undefined;
+    return meta?.get('name') ?? activeSheetSelection?.sheetName;
+  })();
+  const selection = docType === 'sheet' && activeSheetSelection && liveSheetName
+    ? `${liveSheetName}!${activeSheetSelection.rangeA1}`
+    : '';
+  const switchView = (next: AssistantView) => {
+    if (!selectedExperts.length) setSelectedExperts([suiteId]);
+    followLatest.current = true;
+    setView(next);
+    if (next === 'chat') requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+  };
+  const clearConversation = () => {
+    setTurns([]);
+    setErrorMsg(null);
+    setInstruction('');
+    switchView('chat');
+  };
+  const locked = busy || Boolean(proposal);
+  const prompts = expertIds.length === 1
+    ? EXPERTS[expertIds[0]].prompts
+    : expertIds.map((id) => EXPERTS[id].prompts[0]);
+  const suggestions = canRun && (
+    <div className="assistant-suggestions" aria-label="常用指令">
+      {prompts.map(([label, prompt]) => (
+        <button key={prompt} type="button" disabled={locked} title={prompt}
+          onClick={() => {
+            setInstruction(prompt);
+            switchView('chat');
+          }}>
+          {label}<ChevronRight size={13} />
+        </button>
+      ))}
+    </div>
+  );
 
   return (
-    <aside className="side-drawer smart-transform-drawer" aria-label="AI 全家桶智能助手">
-      <div className="drawer-header">
-        <div className="drawer-title">
-          <Sparkles size={16} color="#7C3AED" />
-          <span>{suiteTitle}</span>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-          {chatHistory.length > 0 && (
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => {
-                setChatHistory([]);
-                setAssistantReply(null);
-                setTraceSteps([]);
-                setProposal(null);
-              }}
-              title="清空多轮对话记忆"
-            >
-              <RotateCcw size={14} />
-            </button>
-          )}
-          {onOpenMcpModal && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              style={{ fontSize: 11.5, padding: '3px 7px' }}
-              onClick={onOpenMcpModal}
-              title="管理 MCP 服务与 API 令牌"
-            >
-              <Plug size={13} /> MCP
-            </button>
-          )}
-          <button type="button" className="icon-btn" onClick={onClose} title="关闭抽屉">
-            <X size={16} />
+    <aside
+      className="ai-assistant"
+      data-expanded={expanded}
+      data-view={view}
+      ref={paneRef}
+      tabIndex={-1}
+      role="dialog"
+      aria-label="AI 助手"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (view !== 'chat') switchView('chat');
+          else if (!applying) onClose();
+        }
+      }}
+    >
+      <header className="assistant-header">
+        <span className="assistant-mark"><Sparkles size={18} /></span>
+        <strong>AI 助手</strong>
+        <div className="assistant-actions">
+          {canRun && <button type="button" className="assistant-model" onClick={() => switchView(view === 'settings' ? 'chat' : 'settings')}
+            aria-label="模型设置" title={`模型设置 · ${modelName}`} aria-expanded={view === 'settings'} disabled={locked}>
+            <Settings2 size={14} /><span>{modelName}</span><ChevronDown size={12} />
+          </button>}
+          <button type="button" className="icon-btn assistant-expand" onClick={() => setExpanded((val) => !val)}
+            aria-label={expanded ? '还原窗口' : '放大窗口'} title={expanded ? '还原窗口' : '放大窗口'}>
+            {expanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+          </button>
+          <button type="button" className="icon-btn" onClick={onClose} disabled={applying} aria-label="关闭 AI 助手" title="关闭 AI 助手">
+            <X size={18} />
           </button>
         </div>
+      </header>
+      <div className="assistant-context">
+        <div className="assistant-file">
+          <span className="suite-chip" data-suite={suiteId}>{suiteName}</span>
+          <strong title={documentTitle}>{documentTitle}</strong>
+          {selection && <span className="assistant-range" title={selection}>{selection}</span>}
+        </div>
+        <div className="assistant-meta">
+          <div className="assistant-location" title={`所在文件夹 · ${folderPath}`}>
+            <FolderOpen size={14} /><b dir="auto">{orgPath?.at(-1) || folderPath}</b>
+          </div>
+          <div className="assistant-access" title={permission}>
+            <ShieldCheck size={14} /><span>{ROLE_LABELS[role]}</span>
+            <small>{permission}</small>
+          </div>
+        </div>
       </div>
-
-      <div className="drawer-body smart-drawer-body">
-        {!canEdit && (
-          <div className="info-banner">当前为只读角色，仅编辑者与所有者可应用文档变更。</div>
+      <nav className="assistant-nav" aria-label="AI 助手功能">
+        <button type="button" aria-pressed={view === 'chat'} onClick={() => switchView('chat')}>
+          <MessageSquareText size={15} />对话
+        </button>
+        <button type="button" aria-pressed={view === 'experts'} disabled={locked} onClick={() => switchView('experts')}>
+          <Blocks size={15} />专家库{expertIds.length > 1 && <span className="assistant-count">{expertIds.length}</span>}
+        </button>
+        <button type="button" aria-pressed={view === 'tools'} disabled={locked} onClick={() => switchView('tools')}>
+          <Plug size={15} />MCP 库<span className="assistant-count">{enabledMcpTools.length}</span>
+        </button>
+        {canRun && (
+          <button type="button" className="assistant-history" aria-pressed={view === 'history'}
+            onClick={() => switchView(view === 'history' ? 'chat' : 'history')} title="查看下一次请求会携带的历史问答">
+            上下文<span className="assistant-count">{history.length / 2}</span>
+          </button>
+        )}
+      </nav>
+      <div className="assistant-scroll" key={view} ref={scrollRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          if (view === 'chat') followLatest.current = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
+        }}>
+        {view === 'history' && (
+          <>
+            <div className="assistant-section-title">
+              <strong>将发送的历史问答 · {history.length / 2} 轮</strong>
+              {turns.length > 0 && (
+                <button type="button" className="btn-link assistant-clear" onClick={clearConversation} disabled={locked}>
+                  <Trash2 size={13} />清空对话
+                </button>
+              )}
+            </div>
+            <p className="assistant-note">
+              下次提问会带上当前文件信息和最近 4 轮有效问答，每条最多 1500 字。更改读取范围后，之前的问答仅供回看。
+            </p>
+            {!history.length && <p className="assistant-note">暂无可发送的历史问答。</p>}
+            <div className="assistant-history-list">
+              {history.map((message, i) => (
+                <div key={i}>
+                  <strong>{message.role === 'user' ? '我' : 'AI 助手'}</strong>
+                  <div>{message.content}</div>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+        {view === 'chat' && !turns.length && !proposal && (
+          <div className="assistant-welcome">
+            <div className="expert-portraits">
+              {expertIds.slice(0, 4).map((id) => <ExpertAvatar id={id} key={id} />)}
+            </div>
+            <strong>{expertIds.length === 1 ? expertNames : `${expertIds.length} 位专家协作`}</strong>
+            <p>{expertIds.length === 1 ? EXPERTS[expertIds[0]].description : expertNames}</p>
+            {suggestions}
+          </div>
+        )}
+        {view === 'experts' && (
+          <ExpertLibrary docType={docType} selected={selectedExperts} onChange={setSelectedExperts}
+            headersOnly={docType === 'sheet' && privacyMode === 'schema_only'} />
         )}
 
-        {/* Multi-Model BYOK Third-Party AI Section */}
-        <section className="smart-section">
-          <div className="smart-section-head-row">
-            <div className="smart-section-title">
-              <Bot size={14} /> 第三方大模型接入（全文档 + 工作区控制）
+        {view === 'tools' && (
+          <>
+            <div className="assistant-section-title">
+              <strong>工作区读取工具</strong>
+              <button type="button" className="btn-link" disabled={!canRun || busy}
+                onClick={() => {
+                  setSelectedTools(enabledMcpTools.length ? [] : MCP_READ_TOOLS.map((t) => t.id));
+                  excludePriorContext();
+                }}>
+                {enabledMcpTools.length ? '全部关闭' : '全部开启'}
+              </button>
             </div>
-            <button
-              type="button"
-              className="btn-link ai-config-toggle"
-              onClick={() => setShowModelConfig((v) => !v)}
-            >
-              <Settings2 size={13} />
-              {showModelConfig ? '收起设置' : '模型设置'}
-              {showModelConfig ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-            </button>
-          </div>
-
-          <div className="smart-ai-status ok" style={{ marginBottom: 8 }}>
-            <span>当前引擎：{activeModelSummary}</span>
-            {connBadge && (
-              <span className={`ai-conn-pill ${connBadge.ok ? 'ok' : 'err'}`}>{connBadge.text}</span>
+            <p className="assistant-note">按需允许模型查找其他资料。关闭所有工具后，助手仍可处理当前文件。更改选择后，旧问答将不再发送给模型。</p>
+            <div className="assistant-experts">
+              {MCP_READ_TOOLS.map(({ id, name, description, icon: Icon }) => {
+                const restricted = privacyMode === 'schema_only' && id === 'office_read_doc';
+                return (
+                  <label className="expert-card tool-card" key={id} title={id}>
+                    <span className="expert-icon"><Icon size={19} /></span>
+                    <span className="expert-text">
+                      <strong>{name}</strong>
+                      <span>{restricted ? '仅传表头时，无法读取其他文件的正文。' : description}</span>
+                    </span>
+                    <input type="checkbox" role="switch" aria-label={name} disabled={busy || !canRun || restricted}
+                      checked={enabledMcpTools.includes(id)}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setSelectedTools((prev) => checked ? [...prev, id] : prev.filter((t) => t !== id));
+                        excludePriorContext();
+                      }} />
+                  </label>
+                );
+              })}
+            </div>
+            {onOpenMcpModal && (
+              <button className="assistant-mcp-link" type="button" onClick={onOpenMcpModal}>
+                <Plug size={14} />管理 MCP 服务、令牌与审计<ChevronRight size={15} />
+              </button>
             )}
-          </div>
+          </>
+        )}
 
-          {showModelConfig && (
-            <div className="ai-provider-panel">
-              <label className="ai-field">
-                <span>模型提供商预设</span>
-                <select
-                  className="text-input"
-                  value={byok.useCustom ? byok.presetId : '__server__'}
-                  onChange={(e) => handleSelectPreset(e.target.value)}
-                >
-                  {aiStatus?.enabled && (
-                    <option value="__server__">服务端默认（{aiStatus.model}）</option>
-                  )}
-                  {presets.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.label} — {p.defaultModel}
-                    </option>
-                  ))}
-                </select>
-              </label>
+        {view === 'settings' && (
+          <>
+            <div className="assistant-section-title">
+              <strong>模型设置</strong>
+              <button type="button" className="btn-link" onClick={() => switchView('chat')}>返回对话</button>
+            </div>
+            {aiStatus?.allowClientByok === false ? (
+              <p className="assistant-note">{aiStatus.enabled ? '管理员已指定服务端模型。' : '管理员尚未启用模型服务。'}</p>
+            ) : (
+              <div className="ai-provider-panel" onChange={() => setConnBadge(null)}>
+                <label className="ai-field">
+                  <span>模型提供商预设</span>
+                  <select
+                    className="text-input"
+                    value={byok.useCustom ? byok.presetId : '__server__'}
+                    onChange={(e) => handleSelectPreset(e.target.value)}
+                  >
+                    {aiStatus?.enabled && (
+                      <option value="__server__">服务端默认（{aiStatus.model}）</option>
+                    )}
+                    {presets.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label} — {p.defaultModel}
+                      </option>
+                    ))}
+                  </select>
+                </label>
 
-              {byok.useCustom && (
-                <>
-                  <div className="ai-field-row">
-                    <label className="ai-field" style={{ flex: 1 }}>
-                      <span>协议格式</span>
-                      <select
-                        className="text-input"
-                        value={byok.protocol}
-                        onChange={(e) =>
-                          setByok((prev) => ({
-                            ...prev,
-                            protocol: e.target.value as AiProviderProtocol,
-                          }))
-                        }
-                      >
-                        <option value="openai">OpenAI 兼容</option>
-                        <option value="anthropic">Anthropic Claude</option>
-                        <option value="gemini">Google Gemini 原生</option>
-                      </select>
-                    </label>
-                    <label className="ai-field" style={{ flex: 1.4 }}>
-                      <span>模型名称</span>
+                {byok.useCustom && (
+                  <>
+                    <div className="ai-field-row">
+                      <label className="ai-field" style={{ flex: 1 }}>
+                        <span>协议格式</span>
+                        <select
+                          className="text-input"
+                          value={byok.protocol}
+                          onChange={(e) =>
+                            setByok((prev) => ({
+                              ...prev,
+                              protocol: e.target.value as AiProviderProtocol,
+                            }))
+                          }
+                        >
+                          <option value="openai">OpenAI 兼容</option>
+                          <option value="anthropic">Anthropic Claude</option>
+                          <option value="gemini">Google Gemini 原生</option>
+                        </select>
+                      </label>
+                      <label className="ai-field" style={{ flex: 1.4 }}>
+                        <span>模型名称</span>
+                        <input
+                          type="text"
+                          className="text-input"
+                          value={byok.model}
+                          placeholder="deepseek-chat / qwen-plus"
+                          onChange={(e) => setByok((prev) => ({ ...prev, model: e.target.value }))}
+                        />
+                      </label>
+                    </div>
+
+                    <label className="ai-field">
+                      <span>Base URL</span>
                       <input
                         type="text"
                         className="text-input"
-                        value={byok.model}
-                        placeholder="deepseek-chat / qwen-plus"
-                        onChange={(e) => setByok((prev) => ({ ...prev, model: e.target.value }))}
+                        value={byok.baseUrl}
+                        placeholder="https://api.deepseek.com/v1"
+                        onChange={(e) => setByok((prev) => ({ ...prev, baseUrl: e.target.value }))}
                       />
                     </label>
+
+                    <label className="ai-field">
+                      <span>API Key（保存在此浏览器，本地 Ollama 可留空）</span>
+                      <input
+                        type="password"
+                        className="text-input"
+                        value={byok.apiKey}
+                        placeholder="sk-..."
+                        onChange={(e) => setByok((prev) => ({ ...prev, apiKey: e.target.value }))}
+                      />
+                    </label>
+                  </>
+                )}
+
+                <div style={{ display: 'flex', gap: 6, justifyContent: 'space-between', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={testingConn || !modelReady}
+                    onClick={() => void handleTestConnection()}
+                  >
+                    {testingConn ? <Loader2 size={13} className="spin-icon" /> : <Check size={13} />}
+                    测试连通
+                  </button>
+                  {byok.apiKey && (
+                    <button
+                      type="button"
+                      className="btn-link"
+                      style={{ fontSize: 11.5 }}
+                      onClick={() => setByok((prev) => ({ ...prev, apiKey: '' }))}
+                    >
+                      清空密钥
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+            {connBadge && (
+              <span role="status" className={`ai-conn-pill ${connBadge.ok ? 'ok' : 'err'}`}>{connBadge.text}</span>
+            )}
+          </>
+        )}
+        {view === 'chat' && (
+          <div className="assistant-results">
+            {turns.length > 0 && (
+              <AssistantConversation turns={turns} disabled={locked}
+                onRetry={(question) => void handleRunAgent(question)} />
+            )}
+            {errorMsg && (
+              <div className="error-banner" role="alert">
+                <AlertTriangle size={15} />
+                <span>{errorMsg}</span>
+              </div>
+            )}
+
+            {/* Structured Diff Preview Card -> Explicit Confirm Gate */}
+            {proposal && (
+              <div className="smart-proposal-card">
+                <div className="smart-proposal-head">
+                  <strong>{proposal.title}</strong>
+                  {proposal.source === 'offline' && <span className="badge">离线工具</span>}
+                </div>
+                {proposal.source === 'offline' && <p className="smart-proposal-summary">{proposal.summary}</p>}
+                {proposal.affectedRanges && proposal.affectedRanges.length > 0 && (
+                  <div className="ai-range-chips">
+                    {proposal.affectedRanges.slice(0, 6).map((r) => (
+                      <span key={r} className="badge subtle">
+                        {r}
+                      </span>
+                    ))}
                   </div>
-
-                  <label className="ai-field">
-                    <span>Base URL</span>
+                )}
+                <div className="smart-proposal-diff">
+                  {proposal.previewLines.map((line, i) => (
+                    <div key={i} className="smart-diff-line">
+                      {line}
+                    </div>
+                  ))}
+                </div>
+                {proposal.isHighRisk && (
+                  <label className="ai-backup-check">
                     <input
-                      type="text"
-                      className="text-input"
-                      value={byok.baseUrl}
-                      placeholder="https://api.deepseek.com/v1"
-                      onChange={(e) => setByok((prev) => ({ ...prev, baseUrl: e.target.value }))}
+                      type="checkbox"
+                      checked={autoBackupOnHighRisk}
+                      onChange={(e) => setAutoBackupOnHighRisk(e.target.checked)}
                     />
+                    <span>本次改动范围较大，应用前自动创建一个历史版本快照</span>
                   </label>
+                )}
+                <div className="smart-proposal-actions">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={applying}
+                    onClick={discardProposal}
+                  >
+                    放弃
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!canEdit || applying}
+                    onClick={() => void handleConfirmApply()}
+                  >
+                    {applying ? <Loader2 size={14} className="spin-icon" /> : <Check size={14} />}
+                    {applying ? '正在应用...' : '确认应用'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
-                  <label className="ai-field">
-                    <span>API Key（本地 Ollama 可留空；仅存于当前浏览器）</span>
-                    <input
-                      type="password"
-                      className="text-input"
-                      value={byok.apiKey}
-                      placeholder="sk-..."
-                      onChange={(e) => setByok((prev) => ({ ...prev, apiKey: e.target.value }))}
-                    />
-                  </label>
+        {(view === 'experts' || (view === 'chat' && !turns.length)) && docType !== 'pdf' && canEdit && !proposal && (
+          <details className="assistant-offline" open={IS_DEMO_MODE}>
+            <summary><Wand2 size={14} />离线工具<span>无需模型</span><ChevronDown size={14} /></summary>
+            <fieldset className="smart-action-list" disabled={locked} onClick={() => switchView('chat')}>
+              {docType === 'doc' && (
+                <>
+                  <button
+                    type="button"
+                    className="smart-action-btn"
+                    onClick={buildWordTocProposal}
+                  >
+                    <ListTree size={15} />
+                    <div>
+                      <strong>自动生成章节目录</strong>
+                      <span>扫描全部 H1-H3 标题并插入顶部导航目录</span>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    className="smart-action-btn"
+                    onClick={buildWordCleanupProposal}
+                  >
+                    <Eraser size={15} />
+                    <div>
+                      <strong>一键清理多余空行</strong>
+                      <span>压缩连续空白段落，保留全部样式与表格</span>
+                    </div>
+                  </button>
                 </>
               )}
 
-              <div style={{ display: 'flex', gap: 6, justifyContent: 'space-between', alignItems: 'center' }}>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  disabled={testingConn}
-                  onClick={() => void handleTestConnection()}
-                >
-                  {testingConn ? <Loader2 size={13} className="spin-icon" /> : <Check size={13} />}
-                  测试连通
-                </button>
-                {byok.apiKey && (
+              {docType === 'sheet' && (
+                <>
                   <button
                     type="button"
-                    className="btn-link"
-                    style={{ fontSize: 11.5 }}
-                    onClick={() => setByok((prev) => ({ ...prev, apiKey: '' }))}
+                    className="smart-action-btn"
+                    onClick={buildSheetTrimProposal}
                   >
-                    清空密钥
+                    <Eraser size={15} />
+                    <div>
+                      <strong>批量清洗单元格首尾空白</strong>
+                      <span>剔除复制粘贴带入的隐形空格，保留原样式</span>
+                    </div>
                   </button>
-                )}
-              </div>
-            </div>
-          )}
-
-          <div className="ai-sheet-context-bar">
-            {docType === 'sheet' ? (
-              <span className="badge">
-                {documentTitle} · {activeSheetSelection ? `${liveSheetName ?? activeSheetSelection.sheetName}!${activeSheetSelection.rangeA1}` : liveSheetName || '活动工作表'}
-              </span>
-            ) : (
-              <span className="badge">当前文件：{documentTitle}</span>
-            )}
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-              {docType === 'sheet' && (
-                <label className="ai-privacy-toggle" title="仅发送表头与数据类型，不发送任何原始业务数字">
-                  <input
-                    type="checkbox"
-                    checked={privacyMode === 'schema_only'}
-                    onChange={(e) => setPrivacyMode(e.target.checked ? 'schema_only' : 'full')}
-                  />
-                  <Lock size={11} />
-                  <span>仅传表头</span>
-                </label>
+                  <button
+                    type="button"
+                    className="smart-action-btn"
+                    onClick={buildSheetSummaryFormulaProposal}
+                  >
+                    <Sigma size={15} />
+                    <div>
+                      <strong>自动追加列 SUM 汇总公式行</strong>
+                      <span>识别所有数值列并在表尾生成动态求和公式</span>
+                    </div>
+                  </button>
+                </>
               )}
-              <label className="ai-privacy-toggle" title="开启后，非高危操作校验通过将直接自动生效（仍支持 Ctrl+Z 撤销）">
-                <input
-                  type="checkbox"
-                  checked={autoApply}
-                  onChange={(e) => setAutoApply(e.target.checked)}
-                />
-                <Zap size={11} />
-                <span>自动应用</span>
+
+              {docType === 'slide' && (
+                <button
+                  type="button"
+                  className="smart-action-btn"
+                  onClick={buildSlideAlignProposal}
+                >
+                  <LayoutGrid size={15} />
+                  <div>
+                    <strong>智能左对齐幻灯片元素</strong>
+                    <span>将第一页的内容元素沿网格左侧对齐</span>
+                  </div>
+                </button>
+              )}
+            </fieldset>
+          </details>
+        )}
+      </div>
+      {view === 'experts' ? (
+        <ExpertSelection selected={selectedExperts} defaultId={suiteId} onChange={setSelectedExperts}
+          onDone={() => switchView('chat')} />
+      ) : !canRun ? (
+        <div className="assistant-notice">
+          <Lock size={14} />
+          {IS_DEMO_MODE
+            ? '静态演示未连接 AI 服务，完整功能需要部署后端。'
+            : '当前文件权限不支持 AI 操作，请联系所有者申请编辑权限。'}
+        </div>
+      ) : view !== 'chat' ? (
+        <footer className="assistant-settings-footer">
+          <button className="btn btn-primary" type="button" onClick={() => switchView('chat')}>
+            {view === 'settings' ? '完成设置' : '返回对话'}
+          </button>
+        </footer>
+      ) : proposal ? null : (
+        <footer className="assistant-composer">
+          <div className="assistant-options">
+            <button className="assistant-current-expert" type="button" onClick={() => switchView('experts')}
+              title={expertNames} disabled={locked}>
+              <Sparkles size={13} />{expertIds.length === 1 ? expertNames : `${expertIds.length} 位专家协作`}<ChevronDown size={12} />
+            </button>
+            {docType === 'sheet' && (
+              <label title="仅向模型提供表头和表格结构，关闭跨文件正文读取，不再发送旧问答">
+                <input type="checkbox" checked={privacyMode === 'schema_only'} disabled={locked}
+                  onChange={(e) => {
+                    setPrivacyMode(e.target.checked ? 'schema_only' : 'full');
+                    excludePriorContext();
+                  }} />仅传表头
               </label>
-            </div>
+            )}
+            <label title="自动应用通过预演的低风险操作，其他操作会先请求确认">
+              <input type="checkbox" checked={autoApply} disabled={locked}
+                onChange={(e) => setAutoApply(e.target.checked)} />自动应用
+            </label>
           </div>
-
-          <div className="ai-quick-prompts">
-            {quickPrompts.map((q, idx) => (
-              <button
-                key={idx}
-                type="button"
-                className="ai-quick-chip"
-                disabled={proposing}
-                onClick={() => setInstruction(q)}
-              >
-                {q}
-              </button>
-            ))}
-          </div>
-
-          <div className="smart-ai-form">
+          <div className="assistant-prompt">
             <textarea
-              className="text-input"
-              rows={3}
-              disabled={!canEdit || proposing}
-              placeholder={
-                docType === 'sheet'
-                  ? '输入任意自然语言指令（支持改文件名、重命名/新建工作表、写公式、美化样式、冻结窗格、归档部门等）'
-                  : '输入自然语言指令（支持编辑正文/表格/PPT页面/PDF批注、重命名文件、归档部门或跨文档参考）'
-              }
+              ref={inputRef}
+              rows={2}
+              aria-label="输入任务"
+              disabled={locked}
+              placeholder={docType === 'pdf' ? '描述批注任务，或提供需要审阅的原文…' : turns.length ? '继续提问，或补充要求…' : '描述你想完成的工作…'}
               value={instruction}
               onKeyDown={(e) => {
-                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   void handleRunAgent();
                 }
               }}
               onChange={(e) => setInstruction(e.target.value)}
             />
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={!canEdit || proposing || !instruction.trim()}
-              onClick={() => void handleRunAgent()}
-            >
-              {proposing ? <Loader2 size={14} className="spin-icon" /> : <Sparkles size={14} />}
-              {proposing
-                ? 'AI 正在探查文档并干跑校验...'
-                : autoApply
-                  ? '执行 AI 指令并自动应用（Ctrl+Enter）'
-                  : '执行 AI 规划与 Dry-Run 预览（Ctrl+Enter）'}
-            </button>
-          </div>
-        </section>
-
-        {/* Live SSE Reasoning Trace */}
-        {traceSteps.length > 0 && (
-          <div className="ai-trace-box">
-            <div className="ai-trace-title">AI 推理与工具调用轨迹</div>
-            {traceSteps.map((s, idx) => (
-              <div key={idx} className={`ai-trace-step ${s.kind}`}>
-                <span className="ai-trace-dot" />
-                <span>{s.summary}</span>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {assistantReply && (
-          <div className="ai-reply-card">
-            <strong>AI 回复{chatHistory.length > 2 ? `（已记住 ${Math.floor(chatHistory.length / 2)} 轮对话）` : ''}：</strong>
-            <div className="ai-reply-body">{assistantReply}</div>
-          </div>
-        )}
-
-        {errorMsg && (
-          <div className="error-banner" role="alert">
-            <AlertTriangle size={15} />
-            <span>{errorMsg}</span>
-          </div>
-        )}
-
-        {/* Structured Diff Preview Card -> Explicit Confirm Gate */}
-        {proposal && (
-          <div className="smart-proposal-card">
-            <div className="smart-proposal-head">
-              <strong>{proposal.title}</strong>
-              <span className="badge">{proposal.source === 'llm' ? 'AI 规划' : '确定性变换'}</span>
-            </div>
-            <p className="smart-proposal-summary">{proposal.summary}</p>
-            {proposal.affectedRanges && proposal.affectedRanges.length > 0 && (
-              <div className="ai-range-chips">
-                {proposal.affectedRanges.slice(0, 6).map((r) => (
-                  <span key={r} className="badge subtle">
-                    {r}
-                  </span>
-                ))}
-              </div>
-            )}
-            <div className="smart-proposal-diff">
-              {proposal.previewLines.map((line, i) => (
-                <div key={i} className="smart-diff-line">
-                  {line}
-                </div>
-              ))}
-            </div>
-            {proposal.isHighRisk && (
-              <label className="ai-backup-check">
-                <input
-                  type="checkbox"
-                  checked={autoBackupOnHighRisk}
-                  onChange={(e) => setAutoBackupOnHighRisk(e.target.checked)}
-                />
-                <span>本次改动范围较大，应用前自动创建一个历史版本快照</span>
-              </label>
-            )}
-            <div className="smart-proposal-actions">
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                disabled={applying}
-                onClick={() => setProposal(null)}
-              >
-                放弃
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={!canEdit || applying}
-                onClick={() => void handleConfirmApply()}
-              >
-                {applying ? <Loader2 size={14} className="spin-icon" /> : <Check size={14} />}
-                {applying ? '正在应用...' : '确认应用（支持 Ctrl+Z 撤销）'}
+            <div>
+              <span>{applying ? '正在应用…' : proposing ? '正在处理…' : !modelReady ? '请先配置模型' : autoApply ? '低风险操作自动应用 · Ctrl + Enter' : '修改前预览 · Ctrl + Enter'}</span>
+              <button type="button" className="assistant-send"
+                aria-label={proposing ? '停止生成' : modelReady ? '发送指令' : '去配置模型'}
+                title={proposing ? '停止生成' : modelReady ? '发送指令 (Ctrl + Enter)' : '配置模型'}
+                disabled={applying || (!proposing && modelReady && !instruction.trim())}
+                onClick={() => {
+                  if (proposing) controllerRef.current?.abort();
+                  else if (!modelReady) switchView('settings');
+                  else void handleRunAgent();
+                }}>
+                {proposing ? <span className="assistant-stop" /> : !modelReady ? <Settings2 size={16} /> : <ArrowUp size={18} />}
               </button>
             </div>
           </div>
-        )}
-
-        {/* Tier 0: Zero-LLM Deterministic Offline Transforms */}
-        <section className="smart-section">
-          <div className="smart-section-title">
-            <Wand2 size={14} /> 离线确定性智能变换（无需大模型 · 即开即用）
-          </div>
-          <div className="smart-action-list">
-            {docType === 'doc' && (
-              <>
-                <button
-                  type="button"
-                  className="smart-action-btn"
-                  disabled={!canEdit}
-                  onClick={buildWordTocProposal}
-                >
-                  <ListTree size={15} />
-                  <div>
-                    <strong>自动生成章节目录</strong>
-                    <span>扫描全部 H1-H3 标题并插入顶部导航目录</span>
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  className="smart-action-btn"
-                  disabled={!canEdit}
-                  onClick={buildWordCleanupProposal}
-                >
-                  <Eraser size={15} />
-                  <div>
-                    <strong>一键清理多余空行</strong>
-                    <span>压缩连续空白段落，保留全部样式与表格</span>
-                  </div>
-                </button>
-              </>
-            )}
-
-            {docType === 'sheet' && (
-              <>
-                <button
-                  type="button"
-                  className="smart-action-btn"
-                  disabled={!canEdit}
-                  onClick={buildSheetTrimProposal}
-                >
-                  <Eraser size={15} />
-                  <div>
-                    <strong>批量清洗单元格首尾空白</strong>
-                    <span>剔除复制粘贴带入的隐形空格，保留原样式</span>
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  className="smart-action-btn"
-                  disabled={!canEdit}
-                  onClick={buildSheetSummaryFormulaProposal}
-                >
-                  <Sigma size={15} />
-                  <div>
-                    <strong>自动追加列 SUM 汇总公式行</strong>
-                    <span>识别所有数值列并在表尾生成动态求和公式</span>
-                  </div>
-                </button>
-              </>
-            )}
-
-            {docType === 'slide' && (
-              <button
-                type="button"
-                className="smart-action-btn"
-                disabled={!canEdit}
-                onClick={buildSlideAlignProposal}
-              >
-                <LayoutGrid size={15} />
-                <div>
-                  <strong>智能左对齐幻灯片元素</strong>
-                  <span>将当前页内容卡片按统一网格基准线对齐</span>
-                </div>
-              </button>
-            )}
-
-            {docType === 'pdf' && (
-              <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
-                上方 AI 助手可直接向 PDF 任意页添加中文审阅便利贴、高亮批注，或把文件重命名与归档至对应部门。
-              </p>
-            )}
-          </div>
-        </section>
-      </div>
+        </footer>
+      )}
     </aside>
   );
 }

@@ -1,4 +1,5 @@
 export * from './types.js';
+export * from './ai-experts.js';
 export * from './ydoc-contract.js';
 export * from './auth-validator.js';
 export * from './univer-bridge.js';

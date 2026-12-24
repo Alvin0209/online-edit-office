@@ -34,7 +34,6 @@ import {
   X,
   ZoomIn,
   ZoomOut,
-  Sparkles,
 } from 'lucide-react';
 import { api } from '../api';
 import { exportSlidesToPptxBlob } from '../exporters/pptxExporter';
@@ -52,7 +51,6 @@ interface SlideDeckPaneProps {
   userName: string;
   userColor: string;
   onPptReplaced?: (msg: string) => void;
-  onOpenSmartTransform?: () => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
@@ -180,7 +178,6 @@ function SlideDeckPaneImpl({
   userName,
   userColor,
   onPptReplaced,
-  onOpenSmartTransform,
   onNotify,
 }: SlideDeckPaneProps) {
   const model = useMemo(() => new SlidesYjsModel(ydoc), [ydoc]);
@@ -1186,15 +1183,6 @@ function SlideDeckPaneImpl({
         </div>
 
         <div className="toolbar-right-group">
-          {canEdit && onOpenSmartTransform && (
-            <button
-              className="btn btn-ghost btn-sm"
-              onClick={onOpenSmartTransform}
-              title="智能排版对齐（左对齐/水平居中/等距分布）或调用本地 AI 润色"
-            >
-              <Sparkles size={14} /> 智能助手
-            </button>
-          )}
           {!canEdit && (
             <span className="readonly-chip">
               {role === 'commenter' ? '评论者模式：幻灯片只读' : '只读预览模式'}
