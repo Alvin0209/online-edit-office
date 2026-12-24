@@ -1,12 +1,126 @@
-import type { DocRole, DocType, ImportWarning } from '@online-office/shared-schema';
+import type {
+  DocRole,
+  DocType,
+  ImportWarning,
+  SheetBatchApplyResult,
+  SheetToolOperation,
+} from '@online-office/shared-schema';
 
-export type { ImportWarning };
+export type { ImportWarning, SheetBatchApplyResult, SheetToolOperation };
+
+export type AiProviderProtocol = 'openai' | 'anthropic' | 'gemini';
+
+export interface AiProviderConfig {
+  protocol: AiProviderProtocol;
+  baseUrl: string;
+  model: string;
+  apiKey?: string;
+}
+
+export interface AiProviderPreset {
+  id: string;
+  label: string;
+  protocol: AiProviderProtocol;
+  baseUrl: string;
+  defaultModel: string;
+  requiresKey: boolean;
+  isLocal?: boolean;
+  hint: string;
+}
 
 export interface AiStatusResponse {
   enabled: boolean;
   localOnly: boolean;
+  explicitLocalOnly?: boolean;
+  allowClientByok?: boolean;
+  protocol?: AiProviderProtocol;
   providerHost: string;
   model: string;
+  presets?: AiProviderPreset[];
+}
+
+export interface AiTestConnectionResponse {
+  ok: boolean;
+  host: string;
+  protocol: AiProviderProtocol;
+  model: string;
+  latencyMs: number;
+  replyExcerpt: string;
+}
+
+export interface SheetAgentTraceStep {
+  step: number;
+  kind: 'tool_call' | 'tool_result' | 'self_fix' | 'final';
+  toolName?: string;
+  summary: string;
+  ok?: boolean;
+}
+
+export interface SheetAgentRequest {
+  docId: string;
+  instruction: string;
+  activeSheetName?: string;
+  selectedRangeA1?: string;
+  privacyMode?: 'full' | 'schema_only';
+  stream?: boolean;
+  provider?: Partial<AiProviderConfig>;
+  yjsStateV2Base64?: string;
+}
+
+export interface SheetAgentResponse {
+  ok: true;
+  model: string;
+  protocol: AiProviderProtocol;
+  privacyMode: 'full' | 'schema_only';
+  summary: string;
+  assistantMessage: string;
+  operations: SheetToolOperation[];
+  diffPreview: SheetBatchApplyResult | null;
+  steps: SheetAgentTraceStep[];
+}
+
+export interface McpTokenItem {
+  id: string;
+  name: string;
+  tokenPrefix: string;
+  scopes: string[];
+  allowedOrgNodeIds: string[] | null;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
+export interface McpCreateTokenResponse extends McpTokenItem {
+  token: string;
+}
+
+export interface McpAuditLogItem {
+  id: string;
+  tokenId: string | null;
+  source: string;
+  toolName: string;
+  docId: string | null;
+  summary: string | null;
+  backupSnapshotId: string | null;
+  status: string;
+  latencyMs: number;
+  createdAt: string;
+}
+
+export interface McpToolsCatalogResponse {
+  serverName: string;
+  serverVersion: string;
+  protocolVersion: string;
+  scopes: string[];
+  tools: Array<{
+    name: string;
+    category: string;
+    requiredScope: string;
+    description: string;
+  }>;
+  resources: Array<{ uri: string; name: string; description: string; mimeType: string }>;
+  prompts: Array<{ name: string; description: string }>;
 }
 
 export interface AiProposeRequest {
@@ -20,6 +134,7 @@ export interface AiProposeRequest {
     v?: string | number | boolean | null;
     f?: string;
   }>;
+  provider?: Partial<AiProviderConfig>;
 }
 
 export interface AiProposeResponse {

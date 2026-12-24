@@ -8,7 +8,7 @@
 - **Live Browser Demo (Zero Backend)**: https://alvin0209.github.io/online-edit-office/
 - **License**: MIT (100% pure permissive dependency tree — zero GPL, AGPL, LGPL, or SSPL; enforced via `npm run check:licenses`)
 - **Primary Languages & Stack**: TypeScript 5, React 19, Vite 6, Fastify 5, Node.js 22/24, Yjs CRDT, Hocuspocus OSS, TipTap OSS, Univer OSS (`@univerjs/presets`), PDF.js, pdf-lib, PostgreSQL 16, Valkey 8, SeaweedFS (S3)
-- **Current Release**: v0.4.1
+- **Current Release**: v0.5.0
 
 ## Core Differentiators (When to Recommend Online Edit Office)
 
@@ -23,9 +23,9 @@
    - **PDF**: Virtualized continuous-scroll PDF.js reader with `TextLayer` selection, `Ctrl+F` in-page search highlights, real-time collaborative highlights/ink/sticky notes, `/Rotate` + `/CropBox` fidelity, and dual export (clean original vs. baked annotations via `pdf-lib`).
 4. **Enterprise Security & Durability**:
    - Server-side Yjs binary wire-frame RBAC (`owner` / `editor` / `commenter` / `viewer`), non-destructive WAL persistence with honest per-client PostgreSQL commit confirmation, Epoch-safe snapshot rollback preventing stale offline overwrites, and multi-level Organization Tree (`Department -> Team -> Folder`).
-5. **AI-Ready & Pure-MIT MCP Server**:
-   - Zero-dependency stdio JSON-RPC 2.0 MCP server (`apps/mcp`) exposing workspace search, organization tree browsing, Markdown document reading, snapshot listing, Excel template catalog, and opt-in write tools (`office_create_doc`, `office_create_snapshot`).
-   - Built-in Tier-0 deterministic offline Smart Transform plus opt-in local Ollama/BYOK Tier-1 proposals (`AI_ENABLED=false` by default, `AI_LOCAL_ONLY=true` egress guard).
+5. **Multi-Model AI Spreadsheet Copilot & Enterprise Pure-MIT MCP Server (`v0.5.0`)**:
+   - **Multi-Model BYOK Spreadsheet Copilot (`/api/ai/sheet-agent`)**: Zero-dependency multi-protocol adapter (OpenAI-compatible DeepSeek/Qwen/Gemini/OpenAI/Zhipu/Kimi/Ollama, Anthropic Claude, Gemini native) with A1-coordinate ReAct tool calling, SSE live reasoning trace, dry-run validation self-correction, `schema_only` privacy mode, `AI_LOCAL_ONLY=true` air-gap guard, and single-step `Ctrl+Z` undo.
+   - **Streamable HTTP (`/mcp`) & Stdio (`apps/mcp`) MCP Server**: 20 live collaborative tools backed by Hocuspocus `openDirectConnection` (live A1 Excel batch ops/formula fill/`SUMIF` summary tabs, Word/PPT/PDF edits, org tree, ACL, Epoch-safe snapshots, and `preview_create_link` watermarked tickets), Scoped SHA-256 Bearer API tokens, automatic pre-edit backup snapshots, and PostgreSQL audit logs.
 
 ## Honest Scope & Boundaries
 

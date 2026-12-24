@@ -14,11 +14,20 @@ import type {
   AclEntry,
   AiProposeRequest,
   AiProposeResponse,
+  AiProviderConfig,
   AiStatusResponse,
+  AiTestConnectionResponse,
   CollabTokenResponse,
   DocListItem,
   ImportWarning,
+  McpAuditLogItem,
+  McpCreateTokenResponse,
+  McpTokenItem,
+  McpToolsCatalogResponse,
   OpenDocResponse,
+  SheetAgentRequest,
+  SheetAgentResponse,
+  SheetAgentTraceStep,
   SnapshotListItem,
   SnapshotPayloadResponse,
   WorkspaceStreamEvent,
@@ -1983,4 +1992,53 @@ export const demoApi = {
     });
     return { ok: true, newEpoch, versionNo: doc.latestVersionNo, snapshotId: newSnapId };
   },
+
+  testAiConnection: async (
+    _userId: string,
+    _provider?: Partial<AiProviderConfig>,
+  ): Promise<AiTestConnectionResponse> => {
+    throw new ApiError('纯前端 GitHub Pages 演示模式无法代理第三方模型请求，请本地/私有化部署后体验', 503);
+  },
+
+  runSheetAgentStream: async (
+    _userId: string,
+    _body: SheetAgentRequest,
+    _onStep?: (step: SheetAgentTraceStep) => void,
+  ): Promise<SheetAgentResponse> => {
+    throw new ApiError('纯前端 GitHub Pages 演示模式不支持服务端 AI 表格代理，请部署后端 API 后体验完整功能', 503);
+  },
+
+  getMcpToolsCatalog: async (_userId: string): Promise<McpToolsCatalogResponse> => ({
+    serverName: 'online-office-mcp',
+    serverVersion: '0.5.0',
+    protocolVersion: '2025-03-26',
+    scopes: ['read', 'sheet:write', 'doc:write', 'org:write', 'preview:sign', 'admin'],
+    tools: [
+      { name: 'sheet_get_overview', category: 'sheet', requiredScope: 'read', description: '读取表格结构、表头、数据类型与公式错误' },
+      { name: 'sheet_read_range', category: 'sheet', requiredScope: 'read', description: '按 A1 范围读取实时单元格值与公式' },
+      { name: 'sheet_write_range', category: 'sheet', requiredScope: 'sheet:write', description: '按 A1 坐标批量写入值与活公式并实时广播' },
+      { name: 'sheet_batch_ops', category: 'sheet', requiredScope: 'sheet:write', description: '单事务原子执行样式、插删行列、汇总新表等复合操作' },
+      { name: 'office_read_doc', category: 'suite', requiredScope: 'read', description: '读取 Word/Excel/PPT/PDF 实时最新内容' },
+      { name: 'preview_create_link', category: 'snapshot_preview', requiredScope: 'preview:sign', description: '签发防篡改水印 URL 预览票据与 iframe 代码' },
+    ],
+    resources: [
+      { uri: 'office://org/tree', name: 'Organization Hierarchy Tree', description: '组织架构树', mimeType: 'application/json' },
+    ],
+    prompts: [
+      { name: 'sheet_financial_audit', description: '财务表公式错误与异常值稽核' },
+    ],
+  }),
+
+  listMcpTokens: async (_userId: string): Promise<{ tokens: McpTokenItem[] }> => ({ tokens: [] }),
+
+  createMcpToken: async (
+    _userId: string,
+    _body: { name: string; scopes: string[]; expiresInDays?: number | null; allowedOrgNodeIds?: string[] | null },
+  ): Promise<McpCreateTokenResponse> => {
+    throw new ApiError('纯前端演示模式无法签发服务端持久化 API Token，请在私有化部署环境使用', 503);
+  },
+
+  revokeMcpToken: async (_userId: string, _tokenId: string) => ({ ok: true }),
+
+  listMcpAudit: async (_userId: string): Promise<{ logs: McpAuditLogItem[] }> => ({ logs: [] }),
 };

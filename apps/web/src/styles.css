@@ -5645,3 +5645,484 @@ textarea:focus-visible,
   border-color: #1f2937;
   color: #e2e8f0;
 }
+
+
+/* ============================================================================
+   Multi-Model AI Spreadsheet Copilot & Enterprise MCP Integration Modal
+   ============================================================================ */
+
+.smart-section-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.ai-config-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: #2563eb;
+}
+
+.ai-provider-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+
+.ai-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: #475569;
+}
+
+.ai-field-row {
+  display: flex;
+  gap: 8px;
+}
+
+.ai-conn-pill {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ai-conn-pill.ok {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.ai-conn-pill.err {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.ai-sheet-context-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.ai-privacy-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: #475569;
+  cursor: pointer;
+  user-select: none;
+}
+
+.ai-quick-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.ai-quick-chip {
+  text-align: left;
+  font-size: 11px;
+  line-height: 1.35;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+  color: #334155;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.ai-quick-chip:hover:not(:disabled) {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.ai-trace-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  font-size: 11.5px;
+}
+
+.ai-trace-title {
+  font-weight: 600;
+  color: #475569;
+  margin-bottom: 2px;
+}
+
+.ai-trace-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  color: #334155;
+  line-height: 1.4;
+}
+
+.ai-trace-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  margin-top: 5px;
+  flex-shrink: 0;
+  background: #3b82f6;
+}
+
+.ai-trace-step.self_fix .ai-trace-dot {
+  background: #f59e0b;
+}
+
+.ai-trace-step.final .ai-trace-dot {
+  background: #10b981;
+}
+
+.ai-reply-card {
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: #f5f3ff;
+  border: 1px solid #ddd6fe;
+  font-size: 12px;
+  color: #1e1b4b;
+}
+
+.ai-reply-body {
+  margin-top: 4px;
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+
+.ai-range-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.ai-backup-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: #92400e;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  padding: 6px 8px;
+  border-radius: 7px;
+  margin-bottom: 8px;
+  cursor: pointer;
+}
+
+/* MCP Integration Modal */
+.mcp-tabs {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid #e2e8f0;
+  padding-bottom: 8px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.mcp-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #475569;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.mcp-tab-btn.active {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.mcp-tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 62vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.mcp-create-card {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mcp-section-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.mcp-form-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.mcp-form-row > input {
+  flex: 1;
+}
+
+.mcp-expiry-select {
+  width: 132px;
+}
+
+.mcp-scope-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 8px;
+}
+
+.mcp-scope-chip {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.mcp-scope-chip.checked {
+  border-color: #60a5fa;
+  background: #eff6ff;
+}
+
+.mcp-scope-chip strong {
+  display: block;
+  font-size: 12px;
+  color: #0f172a;
+}
+
+.mcp-scope-chip span {
+  display: block;
+  font-size: 11px;
+  color: #64748b;
+  margin-top: 2px;
+}
+
+.mcp-secret-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #ecfdf5;
+  border: 1px solid #6ee7b7;
+  font-size: 12.5px;
+  color: #065f46;
+}
+
+.mcp-secret-code {
+  display: block;
+  margin-top: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  word-break: break-all;
+  color: #047857;
+}
+
+.mcp-token-list,
+.mcp-audit-list,
+.mcp-tool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mcp-token-row,
+.mcp-audit-row,
+.mcp-tool-item {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+}
+
+.mcp-token-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.mcp-token-row.revoked {
+  opacity: 0.6;
+}
+
+.mcp-token-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.mcp-token-scopes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+.mcp-snippet-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 10px;
+}
+
+.mcp-snippet-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+
+.mcp-snippet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+
+.mcp-code-block {
+  margin: 0;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: #0f172a;
+  color: #e2e8f0;
+  font-size: 11.5px;
+  overflow-x: auto;
+  line-height: 1.45;
+}
+
+.mcp-tool-item-head,
+.mcp-audit-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mcp-tool-item p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: #475569;
+}
+
+.mcp-audit-summary {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #334155;
+}
+
+.mcp-audit-backup {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: #047857;
+}
+
+.badge.ok {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.badge.danger {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.badge.subtle {
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.danger-text {
+  color: #dc2626 !important;
+}
+
+/* Dark theme harmonization */
+[data-theme="dark"] .ai-provider-panel,
+[data-theme="dark"] .ai-trace-box,
+[data-theme="dark"] .mcp-create-card,
+[data-theme="dark"] .mcp-snippet-box {
+  background: #1e293b;
+  border-color: #334155;
+}
+
+[data-theme="dark"] .ai-quick-chip,
+[data-theme="dark"] .mcp-scope-chip,
+[data-theme="dark"] .mcp-token-row,
+[data-theme="dark"] .mcp-audit-row,
+[data-theme="dark"] .mcp-tool-item {
+  background: #0f172a;
+  border-color: #334155;
+  color: #e2e8f0;
+}
+
+[data-theme="dark"] .mcp-scope-chip.checked {
+  background: rgba(37, 99, 235, 0.22);
+  border-color: #3b82f6;
+}
+
+[data-theme="dark"] .mcp-scope-chip strong,
+[data-theme="dark"] .mcp-section-head,
+[data-theme="dark"] .ai-trace-step,
+[data-theme="dark"] .mcp-audit-summary {
+  color: #f1f5f9;
+}
+
+[data-theme="dark"] .ai-field,
+[data-theme="dark"] .ai-privacy-toggle,
+[data-theme="dark"] .mcp-tool-item p {
+  color: #94a3b8;
+}
+
+[data-theme="dark"] .ai-reply-card {
+  background: rgba(124, 58, 237, 0.16);
+  border-color: rgba(167, 139, 250, 0.35);
+  color: #ede9fe;
+}

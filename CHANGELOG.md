@@ -4,6 +4,22 @@ All notable changes to **Online Edit Office** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-24
+
+### Added — Multi-Model AI Spreadsheet Copilot & Enterprise Streamable HTTP / Stdio MCP Server
+- **Live Y.Doc Collaborative Read/Write Primitives (`apps/collab/src/index.ts`, `apps/api/src/db.ts`)**:
+  - Added internal endpoints `GET /internal/docs/:docId/live-state` (reads active in-memory `Y.Doc` or replays snapshot + all uncompacted L1 WAL updates) and `POST /internal/docs/:docId/apply-update` using Hocuspocus `openDirectConnection()` with `validateUpdateForRole()` RBAC enforcement, live WebSocket/Valkey broadcast, and immediate L1 WAL flush.
+- **Shared A1 Spreadsheet & Multi-Suite Semantic Tool Engine (`packages/shared-schema/src/office-tools.ts`)**:
+  - Added deterministic A1 coordinate utilities (`parseA1Cell`, `parseA1Range`, `shiftFormulaReferences` respecting `$` locks and quoted strings), workbook introspection (`getSheetOverview`, `readSheetRange`, `querySheetCells` with formula error detection), and 19 atomic `SheetToolOperation` primitives (`write_range`, `fill_formula`, `clear_range`, `format_range`, `insert/delete_rows/cols`, `merge/unmerge_cells`, `set_column_width/row_height`, `set_freeze`, `create/rename/delete_sheet`, `sort_range`, `deduplicate_rows`, `create_summary_sheet` with live `SUMIF`/`COUNTIF`/`AVERAGEIF` formulas) plus isolated clone `dryRun` diff preview and structured Word/PPT/PDF CRDT mutation helpers.
+- **Multi-Model BYOK AI Spreadsheet Copilot (`apps/api/src/ai-routes.ts`, `apps/web/src/components/SmartTransformDrawer.tsx`, `UniverSheetPane.tsx`)**:
+  - Added zero-dependency multi-protocol LLM client supporting **OpenAI-compatible** (DeepSeek, Qwen DashScope, Google Gemini, OpenAI, Zhipu GLM, Moonshot Kimi, local Ollama/vLLM), **Anthropic Claude**, and **Gemini native** APIs with `POST /api/ai/test-connection` and `POST /api/ai/sheet-agent` (multi-turn ReAct Tool Calling, SSE live reasoning trace, dry-run validation self-correction, `schema_only` privacy redaction mode, and `AI_LOCAL_ONLY=true` air-gap guard).
+  - Upgraded `UniverSheetPane` to report live active sheet & A1 selection range to `SmartTransformDrawer` for context-aware natural-language spreadsheet editing with Diff preview, optional auto-backup snapshot, and single-step `Ctrl+Z` undo.
+- **Enterprise Streamable HTTP & Stdio MCP Server (`apps/api/src/mcp-routes.ts`, `apps/mcp/src/index.ts`, `infra/migrations/005_api_tokens_and_mcp_audit.sql`, `McpIntegrationModal.tsx`)**:
+  - Added migration `005` (`api_tokens` SHA-256 scoped Bearer tokens with optional org-folder allowlist & expiry + `mcp_audit_logs`).
+  - Exposed standard **MCP `2025-03-26` Streamable HTTP** (`POST/GET/DELETE /mcp`) with **20 live collaborative tools** (workspace/org/ACL governance, live Excel A1 read/write/transform/batch ops, Word/PPT/PDF collaborative edits, Epoch-safe snapshots, and `preview_create_link` watermarked ticket issuance), 3 MCP Resources, 3 MCP Prompts, and automatic pre-edit backup snapshots on high-risk writes.
+  - Upgraded `apps/mcp` (`stdio`) into a zero-dependency pure-MIT bridge to `/mcp` supporting `OFFICE_API_TOKEN`, and added the **MCP & Open API Token Modal** in the web workspace for token management, one-click Streamable HTTP / Stdio config copy, tool directory, and live audit logs.
+- **Regression & E2E Tests**: Added `packages/shared-schema/src/__tests__/office-tools.test.ts` and `apps/api/src/__tests__/ai-and-mcp.test.ts` (40/40 Vitest tests passing, 740/740 pure-permissive packages verified with 0 new dependencies).
+
 ## [0.4.1] - 2026-12-23
 
 ### Fixed — Four-Engine OOXML Rendering & Round-Trip Fidelity Audit

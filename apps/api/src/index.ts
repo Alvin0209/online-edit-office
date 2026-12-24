@@ -19,6 +19,7 @@ import { encodeYDocSnapshotZstd } from '@online-office/shared-schema/node';
 import { config } from './config.js';
 import { registerAiRoutes } from './ai-routes.js';
 import { registerHttpCompression } from './http-compression.js';
+import { registerMcpRoutes } from './mcp-routes.js';
 import { registerPreviewRoutes } from './preview-routes.js';
 import {
   detectDocTypeFromFileName,
@@ -31,9 +32,11 @@ import {
   createDocumentWithInitialSnapshot,
   downloadS3,
   duplicateDocument,
+  loadLiveYDoc,
   loadSnapshotBytes,
   pool,
   reconstructLatestYDoc,
+  recordMcpAuditLog,
   replaceDocDocumentFromFile,
   replacePptDocumentFromFile,
   replaceSheetDocumentFromFile,
@@ -251,8 +254,16 @@ async function requireDocRole(
 // Standalone stateless URL Preview module (/api/preview/*)
 registerPreviewRoutes(app);
 
-// Opt-in BYOK / Local Ollama AI Proposal routes (/api/ai/*)
-registerAiRoutes(app, { resolveCurrentUser, requireDocRole });
+// Opt-in BYOK / Local Ollama AI Proposal & Multi-Turn Spreadsheet Agent routes (/api/ai/*)
+registerAiRoutes(app, {
+  resolveCurrentUser,
+  requireDocRole,
+  loadLiveYDoc,
+  recordAudit: (entry) => recordMcpAuditLog(entry),
+});
+
+// Enterprise MCP Server (Streamable HTTP /mcp + Scoped API Tokens + Audit Logs)
+registerMcpRoutes(app, { resolveCurrentUser, requireDocRole });
 
 app.get('/health', async () => {
   await pool.query('SELECT 1');

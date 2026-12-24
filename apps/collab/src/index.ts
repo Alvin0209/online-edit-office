@@ -1,4 +1,5 @@
 import http from 'node:http';
+import * as Y from 'yjs';
 import {
   Server,
   type afterUnloadDocumentPayload,
@@ -42,7 +43,7 @@ const HOCUSPOCUS_MSG = {
 } as const;
 
 const REDIS_ORIGIN = '__hocuspocus__redis__origin__';
-const MAX_INTERNAL_BODY_BYTES = 1024 * 1024;
+const MAX_INTERNAL_BODY_BYTES = 16 * 1024 * 1024;
 
 const storage = new CollabStorage();
 const walManager = new WalCompactionManager(
@@ -457,6 +458,127 @@ const internalServer = http.createServer(async (req, res) => {
     const targetUserId = String(body.userId ?? '');
     const kicked = handleRevokeUser(docId, targetUserId);
     return sendJson(200, { ok: true, kicked });
+  }
+
+  // GET /internal/docs/:docId/live-state
+  const liveStateMatch = url.pathname.match(/^\/internal\/docs\/([^/]+)\/live-state$/);
+  if (req.method === 'GET' && liveStateMatch) {
+    const docId = decodeURIComponent(liveStateMatch[1]);
+    try {
+      const docRecord = await storage.getDocument(docId);
+      if (!docRecord) {
+        return sendJson(404, { ok: false, error: 'Document not found' });
+      }
+      const activeDoc = hocuspocus.documents.get(docId);
+      if (activeDoc) {
+        const bytes = Y.encodeStateAsUpdateV2(activeDoc);
+        return sendJson(200, {
+          ok: true,
+          docId,
+          docType: docRecord.doc_type,
+          docEpoch: docRecord.doc_epoch,
+          title: docRecord.title,
+          inMemory: true,
+          liveConnections: activeDoc.getConnectionsCount(),
+          yjsUpdateV2Base64: Buffer.from(bytes).toString('base64'),
+        });
+      }
+      const tempDoc = new Y.Doc();
+      try {
+        await storage.loadDocumentIntoYDoc(docId, tempDoc);
+        const bytes = Y.encodeStateAsUpdateV2(tempDoc);
+        return sendJson(200, {
+          ok: true,
+          docId,
+          docType: docRecord.doc_type,
+          docEpoch: docRecord.doc_epoch,
+          title: docRecord.title,
+          inMemory: false,
+          liveConnections: 0,
+          yjsUpdateV2Base64: Buffer.from(bytes).toString('base64'),
+        });
+      } finally {
+        tempDoc.destroy();
+      }
+    } catch (err) {
+      return sendJson(500, { ok: false, error: (err as Error).message });
+    }
+  }
+
+  // POST /internal/docs/:docId/apply-update
+  const applyUpdateMatch = url.pathname.match(/^\/internal\/docs\/([^/]+)\/apply-update$/);
+  if (req.method === 'POST' && applyUpdateMatch) {
+    const docId = decodeURIComponent(applyUpdateMatch[1]);
+    if (isDocFrozen(docId)) {
+      return sendJson(423, { ok: false, error: 'Document temporarily frozen for version restore' });
+    }
+    const yjsUpdateV2Base64 = typeof body.yjsUpdateV2Base64 === 'string' ? body.yjsUpdateV2Base64 : '';
+    const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
+    const userName = typeof body.userName === 'string' ? body.userName.trim() : 'AI Agent';
+    const origin = typeof body.origin === 'string' && body.origin.trim() ? body.origin.trim() : 'mcp-agent';
+    if (!yjsUpdateV2Base64 || !userId) {
+      return sendJson(400, { ok: false, error: 'Missing yjsUpdateV2Base64 or userId' });
+    }
+
+    try {
+      const docRecord = await storage.getDocument(docId);
+      if (!docRecord) {
+        return sendJson(404, { ok: false, error: 'Document not found' });
+      }
+      const liveRole = (await storage.getUserRole(docId, userId)) as DocRole | null;
+      if (!liveRole) {
+        return sendJson(403, { ok: false, error: 'Access revoked or missing ACL' });
+      }
+
+      const updateBytes = new Uint8Array(Buffer.from(yjsUpdateV2Base64, 'base64'));
+      if (updateBytes.byteLength === 0) {
+        return sendJson(400, { ok: false, error: 'Empty Yjs update payload' });
+      }
+
+      const ctx: ConnectionContext = {
+        userId,
+        userName,
+        avatarColor: '#7C3AED',
+        docId,
+        docType: docRecord.doc_type,
+        role: liveRole,
+        docEpoch: docRecord.doc_epoch,
+      };
+
+      const directConn = await hocuspocus.openDirectConnection(docId, ctx);
+      try {
+        const liveDoc = directConn.document;
+        if (!liveDoc) {
+          throw new Error('Failed to open direct collab connection');
+        }
+        if (liveRole === 'viewer' || liveRole === 'commenter') {
+          const verdict = validateUpdateForRole(liveDoc, updateBytes, liveRole, docRecord.doc_type, 'v2');
+          if (!verdict.allowed) {
+            return sendJson(403, {
+              ok: false,
+              error: verdict.reason ?? 'Forbidden CRDT write for role',
+            });
+          }
+        }
+        await directConn.transact((doc) => {
+          Y.applyUpdateV2(doc, updateBytes, origin);
+        }, origin);
+        await walManager.flushWal(docId);
+
+        const activeDoc = hocuspocus.documents.get(docId);
+        return sendJson(200, {
+          ok: true,
+          docId,
+          docEpoch: docRecord.doc_epoch,
+          bytesApplied: updateBytes.byteLength,
+          liveConnections: activeDoc ? activeDoc.getConnectionsCount() : 0,
+        });
+      } finally {
+        await directConn.disconnect();
+      }
+    } catch (err) {
+      return sendJson(500, { ok: false, error: (err as Error).message });
+    }
   }
 
   // POST /internal/docs/:docId/close-room (used when document is moved to trash/deleted)

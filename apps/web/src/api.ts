@@ -4,11 +4,20 @@ import {
   type AclEntry,
   type AiProposeRequest,
   type AiProposeResponse,
+  type AiProviderConfig,
   type AiStatusResponse,
+  type AiTestConnectionResponse,
   type CollabTokenResponse,
   type DocListItem,
+  type McpAuditLogItem,
+  type McpCreateTokenResponse,
+  type McpTokenItem,
+  type McpToolsCatalogResponse,
   type MoveConflictPayload,
   type OpenDocResponse,
+  type SheetAgentRequest,
+  type SheetAgentResponse,
+  type SheetAgentTraceStep,
   type SnapshotListItem,
   type SnapshotPayloadResponse,
   type WorkspaceStreamEvent,
@@ -385,6 +394,109 @@ const liveApi = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+
+  testAiConnection: (userId: string, provider?: Partial<AiProviderConfig>) =>
+    request<AiTestConnectionResponse>('/api/ai/test-connection', userId, {
+      method: 'POST',
+      body: JSON.stringify({ provider }),
+    }),
+
+  runSheetAgentStream: async (
+    userId: string,
+    body: SheetAgentRequest,
+    onStep?: (step: SheetAgentTraceStep) => void,
+  ): Promise<SheetAgentResponse> => {
+    const res = await fetch(`${API_BASE}/api/ai/sheet-agent`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-User-Id': userId,
+      },
+      body: JSON.stringify({ ...body, stream: true }),
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      let detail = text;
+      try {
+        const parsed = JSON.parse(text) as { message?: string };
+        if (parsed?.message) detail = parsed.message;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(detail || `AI 表格代理调用失败（HTTP ${res.status}）`, res.status);
+    }
+
+    const contentType = res.headers.get('content-type') ?? '';
+    if (!contentType.includes('text/event-stream') || !res.body) {
+      return (await res.json()) as SheetAgentResponse;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalResult: SheetAgentResponse | null = null;
+    let streamError: string | null = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split('\n\n');
+      buffer = blocks.pop() ?? '';
+      for (const block of blocks) {
+        let evName = 'message';
+        let dataLine = '';
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) evName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+        }
+        if (!dataLine) continue;
+        try {
+          const payload = JSON.parse(dataLine) as Record<string, unknown>;
+          if (evName === 'step' && onStep) {
+            onStep(payload as unknown as SheetAgentTraceStep);
+          } else if (evName === 'result') {
+            finalResult = payload as unknown as SheetAgentResponse;
+          } else if (evName === 'error') {
+            streamError = String(payload.message ?? 'AI 代理执行失败');
+          }
+        } catch {
+          // ignore malformed SSE chunk
+        }
+      }
+    }
+
+    if (streamError) {
+      throw new ApiError(streamError, 502);
+    }
+    if (!finalResult) {
+      throw new ApiError('AI 表格代理流意外中断，未返回结果', 502);
+    }
+    return finalResult;
+  },
+
+  getMcpToolsCatalog: (userId: string) =>
+    request<McpToolsCatalogResponse>('/api/mcp/tools', userId),
+
+  listMcpTokens: (userId: string) =>
+    request<{ tokens: McpTokenItem[] }>('/api/mcp/tokens', userId),
+
+  createMcpToken: (
+    userId: string,
+    body: { name: string; scopes: string[]; expiresInDays?: number | null; allowedOrgNodeIds?: string[] | null },
+  ) =>
+    request<McpCreateTokenResponse>('/api/mcp/tokens', userId, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  revokeMcpToken: (userId: string, tokenId: string) =>
+    request<{ ok: boolean }>(`/api/mcp/tokens/${tokenId}`, userId, {
+      method: 'DELETE',
+    }),
+
+  listMcpAudit: (userId: string) =>
+    request<{ logs: McpAuditLogItem[] }>('/api/mcp/audit', userId),
 
   listSnapshots: (userId: string, docId: string) =>
     request<{ snapshots: SnapshotListItem[] }>(`/api/docs/${docId}/snapshots`, userId),

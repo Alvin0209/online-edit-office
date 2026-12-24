@@ -9,7 +9,7 @@
 [简体中文](./README.md) · [English](./README.en.md) · [llms.txt](./llms.txt)
 
 [![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-16A34A.svg?style=flat-square&logo=githubpages&logoColor=white)](https://alvin0209.github.io/online-edit-office/)
-[![Release](https://img.shields.io/badge/Release-v0.4.1-0EA5E9.svg?style=flat-square)](https://github.com/Alvin0209/online-edit-office/releases)
+[![Release](https://img.shields.io/badge/Release-v0.5.0-0EA5E9.svg?style=flat-square)](https://github.com/Alvin0209/online-edit-office/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-permissive-license-matrix--acknowledgments)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -51,7 +51,7 @@ Teams self-hosting collaborative document platforms often get trapped between **
 | **LibreOffice / JVM Required** | **No (Pure Node.js + Browser-native engines)** | No (C++ server rendering cluster) | Yes (LibreOffice backend) | Yes (Java Spring Boot + LibreOffice) |
 | **Zero-DB `iframe` URL Preview** | **Built-in `/preview` microservice + HMAC anti-tamper watermark & download/print locks** | Requires Document Server callback | Requires WOPI host integration | Built-in URL preview |
 | **Sync & Security Architecture** | **Yjs CRDT + Server-side binary wire-frame RBAC + Epoch-safe rollback** | Server session sync | Server tile rendering | N/A |
-| **AI Agent / MCP Integration** | **Built-in zero-dependency pure-MIT stdio MCP server (`apps/mcp`)** | External plugins | External integration | None |
+| **AI Agent / MCP Integration** | **Built-in Multi-Model BYOK Spreadsheet Copilot + Streamable HTTP (`/mcp`) & Stdio MCP (20 live tools, Scoped Tokens & Audit Logs)** | External plugins | External integration | None |
 
 > **Honest Positioning**: If you require desktop-parity Word VBA macros or live Excel PivotTable refresh and can adopt AGPL or commercial licensing, ONLYOFFICE or Collabora remains strong. Choose **Online Edit Office** when you need **zero GPL/AGPL legal compliance**, **lightweight Node.js self-hosting without LibreOffice/JVM**, **one-line `iframe` intranet document preview with anti-tamper watermarks**, **full TypeScript customization**, or **built-in MCP AI agent tooling**.
 
@@ -402,11 +402,13 @@ online-edit-office/
 ### 3. Does Online Edit Office work in 100% air-gapped / intranet environments?
 **Yes.** All document engines, CRDT sync, PostgreSQL persistence, and SeaweedFS S3 storage run completely on-premise with zero external cloud calls. Tier-0 Smart Transforms are 100% deterministic offline, and Tier-1 AI proposals default to `AI_ENABLED=false` with `AI_LOCAL_ONLY=true` egress protection for local Ollama deployments.
 
-### 4. How do I connect AI coding agents (Claude, Cursor, Antigravity, etc.) via MCP?
-Online Edit Office includes a **zero-dependency pure-MIT stdio MCP server** in `apps/mcp`. Build it with `npm run build:mcp` and point your MCP client to `node apps/mcp/dist/index.js` for safe read-only workspace discovery (`office_list_org_tree`, `office_search_docs`, `office_read_doc`, `office_list_snapshots`, `office_list_excel_templates`) or opt-in write tools (`MCP_READ_ONLY=0`).
+### 4. How do I connect AI coding agents (Claude, Cursor, Antigravity, Dify, Coze, n8n) via MCP?
+Online Edit Office includes a **zero-dependency pure-MIT dual-transport MCP server** exposing **20 live collaborative tools** (backed by Hocuspocus `openDirectConnection`), 3 Resources, and 3 Prompts:
+- **Remote Streamable HTTP (`/mcp`, recommended)**: Open **MCP & Open API Tokens** in the workspace top-right menu to issue a scoped `oo_mcp_...` Bearer token and connect `http://your-host:4120/mcp` directly to Cursor, Dify, Coze, n8n, or custom agents.
+- **Local Stdio Bridge (`apps/mcp`)**: Build with `npm run build:mcp` and point Claude Desktop / Antigravity to `node apps/mcp/dist/index.js` with `OFFICE_API_URL` and `OFFICE_API_TOKEN` for live A1 spreadsheet operations, Word/PPT/PDF collaborative writes, watermarked URL preview tickets, automatic pre-edit backup snapshots, and full audit logging.
 
 ### 5. How is OOXML rendering and round-trip fidelity verified?
-We maintain automated Vitest OOXML round-trip tests (32/32 passing) and SHA-256-pinned fixture regression probes (`npm run test:office:fidelity`) covering Word nested tables/OMML math/multi-level lists/DrawingML textboxes/zero mark bleeding, Excel 60 built-in + custom `<dxf>` table styles/structured formulas/`SUBTOTAL` preservation/DataBar export, PowerPoint 9-level master inheritance/native `multiLvlStrCache` charts/true ellipses/stretch backgrounds, and PDF `/Rotate` + `/CropBox` + dual annotation export. Non-editable legacy features (e.g., VBA macros) display honest compatibility notices with one-click original source download.
+We maintain automated Vitest unit & OOXML round-trip tests (40/40 passing) and SHA-256-pinned fixture regression probes (`npm run test:office:fidelity`) covering Word nested tables/OMML math/multi-level lists/DrawingML textboxes/zero mark bleeding, Excel 60 built-in + custom `<dxf>` table styles/structured formulas/`SUBTOTAL` preservation/DataBar export, PowerPoint 9-level master inheritance/native `multiLvlStrCache` charts/true ellipses/stretch backgrounds, and PDF `/Rotate` + `/CropBox` + dual annotation export. Non-editable legacy features (e.g., VBA macros) display honest compatibility notices with one-click original source download.
 
 ---
 

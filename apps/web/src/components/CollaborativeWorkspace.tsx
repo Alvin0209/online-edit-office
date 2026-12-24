@@ -29,6 +29,7 @@ import {
   MessageSquare,
   MoreHorizontal,
   PanelLeft,
+  Plug,
   Save,
   Shield,
   Sparkles,
@@ -55,6 +56,9 @@ import {
   translateServerReason,
 } from '../i18n';
 const AclModal = lazy(() => import('./AclModal').then((m) => ({ default: m.AclModal })));
+const McpIntegrationModal = lazy(() =>
+  import('./McpIntegrationModal').then((m) => ({ default: m.McpIntegrationModal })),
+);
 const PerfTelemetryHud = lazy(() =>
   import('./PerfTelemetryHud').then((m) => ({ default: m.PerfTelemetryHud })),
 );
@@ -153,6 +157,12 @@ function CollaborativeWorkspaceImpl({
   const [pendingRestoreId, setPendingRestoreId] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [showAcl, setShowAcl] = useState(false);
+  const [showMcpModal, setShowMcpModal] = useState(false);
+  const [activeSheetSelection, setActiveSheetSelection] = useState<{
+    sheetId: string;
+    sheetName: string;
+    rangeA1: string;
+  } | null>(null);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -1098,7 +1108,19 @@ function CollaborativeWorkspaceImpl({
                   }}
                 >
                   <Sparkles size={14} />
-                  <span>智能助手与排版变换</span>
+                  <span>{docMeta.docType === 'sheet' ? 'AI 表格操盘手与智能变换' : '智能助手与排版变换'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="topbar-more-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    setShowMcpModal(true);
+                  }}
+                >
+                  <Plug size={14} />
+                  <span>MCP 服务与开放 API 令牌</span>
                 </button>
                 <button
                   type="button"
@@ -1234,6 +1256,7 @@ function CollaborativeWorkspaceImpl({
               onOpenTemplates={onOpenExcelTemplates}
               onSheetReplaced={(msg) => onEpochReloadRequired(msg)}
               onOpenSmartTransform={() => setActiveDrawer((prev) => (prev === 'smart' ? null : 'smart'))}
+              onSelectionChange={setActiveSheetSelection}
               onNotify={onNotify}
             />
           )}
@@ -1282,6 +1305,8 @@ function CollaborativeWorkspaceImpl({
               docEpoch={docMeta.docEpoch}
               role={role}
               userId={user.id}
+              activeSheetSelection={activeSheetSelection}
+              onOpenMcpModal={() => setShowMcpModal(true)}
               onClose={() => setActiveDrawer(null)}
               onNotify={(msg, tone) => {
                 if (onNotify) onNotify(msg, tone);
@@ -1410,6 +1435,18 @@ function CollaborativeWorkspaceImpl({
           currentUserId={user.id}
           isOwner={role === 'owner'}
           onClose={() => setShowAcl(false)}
+        />
+      )}
+
+      {showMcpModal && (
+        <McpIntegrationModal
+          userId={user.id}
+          userName={user.name}
+          onClose={() => setShowMcpModal(false)}
+          onNotify={(msg, tone) => {
+            if (onNotify) onNotify(msg, tone);
+            else showToast(msg);
+          }}
         />
       )}
 

@@ -57,6 +57,7 @@ interface UniverSheetPaneProps {
   onOpenTemplates?: () => void;
   onSheetReplaced?: (msg: string) => void;
   onOpenSmartTransform?: () => void;
+  onSelectionChange?: (sel: { sheetId: string; sheetName: string; rangeA1: string }) => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
@@ -390,6 +391,7 @@ function UniverSheetPaneImpl({
   onOpenTemplates,
   onSheetReplaced,
   onOpenSmartTransform,
+  onSelectionChange,
   onNotify,
 }: UniverSheetPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -794,18 +796,32 @@ function UniverSheetPaneImpl({
         const cmdId = command?.id;
         if (typeof cmdId !== 'string') return;
 
-        if (cmdId === 'sheet.operation.set-selections' && provider?.awareness) {
+        if (cmdId === 'sheet.operation.set-selections') {
           const sel = command?.params?.selections?.[0]?.range;
           if (sel && typeof sel.startRow === 'number' && typeof sel.startColumn === 'number') {
-            const ref = `${colIndexToLetters(sel.startColumn)}${sel.startRow + 1}`;
-            provider.awareness.setLocalStateField('sheetCursor', {
-              sheetId: command?.params?.subUnitId ?? 'sheet_01',
-              row: sel.startRow,
-              col: sel.startColumn,
-              ref,
-              userName,
-              userColor,
-            });
+            const startRef = `${colIndexToLetters(sel.startColumn)}${sel.startRow + 1}`;
+            const endRow = typeof sel.endRow === 'number' ? sel.endRow : sel.startRow;
+            const endCol = typeof sel.endColumn === 'number' ? sel.endColumn : sel.startColumn;
+            const rangeA1 =
+              endRow === sel.startRow && endCol === sel.startColumn
+                ? startRef
+                : `${startRef}:${colIndexToLetters(endCol)}${endRow + 1}`;
+            const sheetId = String(command?.params?.subUnitId ?? 'sheet_01');
+            if (provider?.awareness) {
+              provider.awareness.setLocalStateField('sheetCursor', {
+                sheetId,
+                row: sel.startRow,
+                col: sel.startColumn,
+                ref: startRef,
+                userName,
+                userColor,
+              });
+            }
+            if (onSelectionChange) {
+              const snap = model.toWorkbookSnapshot();
+              const sheetName = snap.sheets[sheetId]?.name ?? sheetId;
+              onSelectionChange({ sheetId, sheetName, rangeA1 });
+            }
           }
           return;
         }

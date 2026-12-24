@@ -1069,3 +1069,339 @@ export async function replaceSheetDocumentFromFile(params: {
     typeLabel: 'Excel',
   });
 }
+
+export interface LiveYDocResult {
+  ydoc: Y.Doc;
+  docId: string;
+  docType: DocType;
+  docEpoch: number;
+  title: string;
+  inMemory: boolean;
+  liveConnections: number;
+  baseAssetId: string | null;
+}
+
+/**
+ * Loads the authoritative real-time Y.Doc state:
+ * 1) Queries apps/collab `/internal/docs/:docId/live-state` so active in-memory rooms and
+ *    uncompacted WAL edits are always included;
+ * 2) Falls back cleanly to PostgreSQL snapshot + WAL reconstruction when collab is offline.
+ */
+export async function loadLiveYDoc(docId: string): Promise<LiveYDocResult> {
+  const docMetaRes = await pool.query<{
+    doc_type: DocType;
+    title: string;
+    doc_epoch: number;
+    base_asset_id: string | null;
+  }>(
+    `SELECT doc_type, title, doc_epoch, base_asset_id
+       FROM documents
+      WHERE id = $1 AND deleted_at IS NULL`,
+    [docId],
+  );
+  const meta = docMetaRes.rows[0];
+  if (!meta) {
+    throw Object.assign(new Error('文档不存在或已被删除'), { statusCode: 404 });
+  }
+
+  try {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (config.collabInternalSecret) {
+      headers['x-internal-secret'] = config.collabInternalSecret;
+    }
+    const res = await fetch(
+      `${config.collabInternalUrl}/internal/docs/${encodeURIComponent(docId)}/live-state`,
+      {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    if (res.ok) {
+      const data = (await res.json()) as {
+        ok?: boolean;
+        docEpoch?: number;
+        inMemory?: boolean;
+        liveConnections?: number;
+        yjsUpdateV2Base64?: string;
+      };
+      if (data.ok && typeof data.yjsUpdateV2Base64 === 'string') {
+        const ydoc = new Y.Doc();
+        const bytes = Buffer.from(data.yjsUpdateV2Base64, 'base64');
+        if (bytes.byteLength > 0) {
+          Y.applyUpdateV2(ydoc, new Uint8Array(bytes));
+        }
+        return {
+          ydoc,
+          docId,
+          docType: meta.doc_type,
+          docEpoch: Number(data.docEpoch ?? meta.doc_epoch),
+          title: meta.title,
+          inMemory: Boolean(data.inMemory),
+          liveConnections: Number(data.liveConnections ?? 0),
+          baseAssetId: meta.base_asset_id,
+        };
+      }
+    }
+  } catch (err) {
+    console.warn(`[api->collab] live-state fallback to PG for doc=${docId}:`, (err as Error).message);
+  }
+
+  const reconstructed = await reconstructLatestYDoc(docId);
+  return {
+    ydoc: reconstructed.ydoc,
+    docId,
+    docType: reconstructed.docType,
+    docEpoch: reconstructed.docEpoch,
+    title: reconstructed.title,
+    inMemory: false,
+    liveConnections: 0,
+    baseAssetId: reconstructed.baseAssetId,
+  };
+}
+
+/**
+ * Applies a Yjs V2 delta update to the authoritative live collaborative document.
+ * Broadcasts in real time to all connected browser sessions via Hocuspocus + Valkey and
+ * flushes L1 WAL. Falls back to direct WAL insert when collab is unreachable (offline mode).
+ */
+export async function applyLiveYDocUpdate(params: {
+  docId: string;
+  yjsUpdateV2: Uint8Array;
+  userId: string;
+  userName?: string;
+  origin?: string;
+}): Promise<{ appliedVia: 'collab' | 'pg_wal'; docEpoch: number; liveConnections: number }> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (config.collabInternalSecret) {
+    headers['x-internal-secret'] = config.collabInternalSecret;
+  }
+
+  try {
+    const res = await fetch(
+      `${config.collabInternalUrl}/internal/docs/${encodeURIComponent(params.docId)}/apply-update`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          yjsUpdateV2Base64: Buffer.from(params.yjsUpdateV2).toString('base64'),
+          userId: params.userId,
+          userName: params.userName ?? 'AI Agent',
+          origin: params.origin ?? 'mcp-agent',
+        }),
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      docEpoch?: number;
+      liveConnections?: number;
+    };
+    if (!res.ok) {
+      throw Object.assign(new Error(data.error || `Collab apply failed (HTTP ${res.status})`), {
+        statusCode: res.status,
+      });
+    }
+    return {
+      appliedVia: 'collab',
+      docEpoch: Number(data.docEpoch ?? 1),
+      liveConnections: Number(data.liveConnections ?? 0),
+    };
+  } catch (err) {
+    const statusCode = (err as { statusCode?: number }).statusCode;
+    if (statusCode && statusCode >= 400 && statusCode < 500) {
+      throw err;
+    }
+    console.warn(
+      `[api->collab] apply-update fallback to direct PG WAL for doc=${params.docId}:`,
+      (err as Error).message,
+    );
+  }
+
+  // Fallback: persist V2 update directly into L1 WAL table when collab node is offline
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const docRes = await client.query<{ doc_epoch: number }>(
+      `SELECT doc_epoch FROM documents WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+      [params.docId],
+    );
+    const row = docRes.rows[0];
+    if (!row) {
+      throw Object.assign(new Error('文档不存在或已被删除'), { statusCode: 404 });
+    }
+    const updateBuf = Buffer.from(params.yjsUpdateV2);
+    const ins = await client.query<{ seq: string }>(
+      `INSERT INTO doc_yjs_updates (doc_id, doc_epoch, yjs_update, encoding, byte_size, author_id)
+       VALUES ($1, $2, $3, 'yjs-v2', $4, $5)
+       RETURNING seq::text`,
+      [params.docId, row.doc_epoch, updateBuf, updateBuf.byteLength, params.userId],
+    );
+    await client.query(
+      `UPDATE documents
+          SET latest_update_seq = GREATEST(latest_update_seq, $2::bigint),
+              updated_by = $3,
+              updated_at = now()
+        WHERE id = $1`,
+      [params.docId, ins.rows[0].seq, params.userId],
+    );
+    await client.query('COMMIT');
+    return { appliedVia: 'pg_wal', docEpoch: row.doc_epoch, liveConnections: 0 };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Flushes live collab WAL and creates a pinned named milestone snapshot checkpoint.
+ * Shared by manual snapshots, MCP `office_create_snapshot`, and auto-backup safety nets.
+ */
+export async function createNamedSnapshot(params: {
+  docId: string;
+  userId: string;
+  label?: string;
+  description?: string | null;
+}): Promise<{ id: string; versionNo: number; label: string; yjsByteSize: number }> {
+  await callCollabInternal(`/internal/docs/${params.docId}/flush`, { freeze: false });
+
+  const reconstructed = await reconstructLatestYDoc(params.docId);
+  const encoded = encodeYDocSnapshotZstd(reconstructed.ydoc);
+  const excerpt = extractPlainTextExcerpt(reconstructed.ydoc, 500);
+  const manifest = extractAssetManifest(reconstructed.ydoc);
+  reconstructed.ydoc.destroy();
+
+  const snapshotId = crypto.randomUUID();
+  const label =
+    (params.label ?? '').trim() || `自动快照（${new Date().toLocaleTimeString('zh-CN')}）`;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const docRes = await client.query<{
+      latest_version_no: number;
+      head_snapshot_id: string | null;
+      doc_epoch: number;
+      latest_update_seq: string;
+    }>(
+      `SELECT latest_version_no, head_snapshot_id, doc_epoch, latest_update_seq::text
+         FROM documents WHERE id = $1 FOR UPDATE`,
+      [params.docId],
+    );
+    const docRow = docRes.rows[0];
+    if (!docRow) {
+      throw Object.assign(new Error('文档不存在或已被删除'), { statusCode: 404 });
+    }
+    if (docRow.doc_epoch !== reconstructed.docEpoch) {
+      throw Object.assign(new Error('文档在保存快照期间已发生版本回滚，请重试'), { statusCode: 409 });
+    }
+    const nextVersionNo = docRow.latest_version_no + 1;
+    const exactCompactedSeq = reconstructed.replayedMaxSeq;
+
+    let inlinePayload: Buffer | null = null;
+    let objectKey: string | null = null;
+    if (encoded.compressed.byteLength <= config.snapshotInlineMaxBytes) {
+      inlinePayload = encoded.compressed;
+    } else {
+      objectKey = `snapshots/${params.docId}/e${docRow.doc_epoch}_v${nextVersionNo}_${snapshotId}.yjs.zst`;
+      await uploadS3(objectKey, encoded.compressed, 'application/octet-stream');
+    }
+
+    await client.query(
+      `INSERT INTO doc_snapshots (
+         id, doc_id, doc_epoch, version_no, parent_snapshot_id,
+         snapshot_kind, label, description, doc_type,
+         compacted_up_to_seq, yjs_encoding, yjs_state_inline, yjs_state_object_key,
+         yjs_state_vector, yjs_byte_size, yjs_sha256, plain_text_excerpt,
+         asset_manifest, author_ids, created_by, ops_count, is_pinned
+       ) VALUES (
+         $1, $2, $3, $4, $5,
+         'named_version', $6, $7, $8,
+         $9, 'yjs-v2-zstd', $10, $11,
+         $12, $13, $14, $15,
+         $16::jsonb, $17::uuid[], $18, 0, TRUE
+       )`,
+      [
+        snapshotId,
+        params.docId,
+        docRow.doc_epoch,
+        nextVersionNo,
+        docRow.head_snapshot_id,
+        label,
+        params.description ?? null,
+        reconstructed.docType,
+        exactCompactedSeq,
+        inlinePayload,
+        objectKey,
+        encoded.stateVector,
+        encoded.compressed.byteLength,
+        encoded.sha256,
+        excerpt,
+        JSON.stringify(manifest),
+        [params.userId],
+        params.userId,
+      ],
+    );
+
+    await client.query(
+      `UPDATE documents
+          SET head_snapshot_id = $2, latest_version_no = $3, updated_at = now()
+        WHERE id = $1`,
+      [params.docId, snapshotId, nextVersionNo],
+    );
+    await client.query(
+      `UPDATE doc_yjs_updates
+          SET compacted_snapshot_id = $3
+        WHERE doc_id = $1 AND doc_epoch = $2 AND seq <= $4 AND compacted_snapshot_id IS NULL`,
+      [params.docId, docRow.doc_epoch, snapshotId, exactCompactedSeq],
+    );
+    await client.query('COMMIT');
+    return {
+      id: snapshotId,
+      versionNo: nextVersionNo,
+      label,
+      yjsByteSize: encoded.compressed.byteLength,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function recordMcpAuditLog(entry: {
+  tokenId?: string | null;
+  userId: string;
+  source: 'mcp_http' | 'mcp_stdio' | 'ai_agent';
+  toolName: string;
+  docId?: string | null;
+  summary?: string | null;
+  backupSnapshotId?: string | null;
+  status: 'ok' | 'denied' | 'error';
+  latencyMs: number;
+}): Promise<void> {
+  try {
+    await pool.query(
+      `INSERT INTO mcp_audit_logs
+         (token_id, user_id, source, tool_name, doc_id, summary, backup_snapshot_id, status, latency_ms)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        entry.tokenId ?? null,
+        entry.userId,
+        entry.source,
+        entry.toolName,
+        entry.docId ?? null,
+        entry.summary ? entry.summary.slice(0, 600) : null,
+        entry.backupSnapshotId ?? null,
+        entry.status,
+        Math.max(0, Math.round(entry.latencyMs)),
+      ],
+    );
+  } catch (err) {
+    console.warn('[api:audit] failed to write mcp_audit_logs:', (err as Error).message);
+  }
+}
