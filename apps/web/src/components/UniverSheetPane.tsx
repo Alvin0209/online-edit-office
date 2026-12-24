@@ -945,17 +945,18 @@ function UniverSheetPaneImpl({
           return;
         }
 
-        // Persist user's native Excel canvas drag / resize of embedded charts back to Y.Doc!
+        // Persist user's native Excel canvas drag / resize / Delete-key of embedded charts back to Y.Doc!
         if (
-          (cmdId === 'sheet.mutation.set-drawing-apply' || cmdId === 'sheet.command.set-sheet-drawing') &&
+          (cmdId === 'sheet.command.set-sheet-image' ||
+            cmdId === 'sheet.mutation.set-drawing-apply') &&
           canEditRef.current &&
           !isRemoteSyncing
         ) {
           try {
             const rawDrawings: any[] = Array.isArray(command?.params?.drawings)
               ? command.params.drawings
-              : Array.isArray(command?.params?.op)
-                ? command.params.op
+              : Array.isArray(command?.params?.objects)
+                ? command.params.objects
                 : [];
             if (rawDrawings.length > 0) {
               const allCharts = model.listCharts();
@@ -969,30 +970,48 @@ function UniverSheetPaneImpl({
                 if (st?.from && st?.to) {
                   const nextAnchorRow = Math.max(0, Math.floor(Number(st.from.row ?? existing.anchorRow ?? 1)));
                   const nextAnchorCol = Math.max(0, Math.floor(Number(st.from.column ?? existing.anchorCol ?? 6)));
-                  const nextRowSpan = Math.max(6, Math.min(30, Math.floor(Number(st.to.row ?? nextAnchorRow + 12)) - nextAnchorRow + 1));
-                  const nextColSpan = Math.max(3, Math.min(16, Math.floor(Number(st.to.column ?? nextAnchorCol + 4)) - nextAnchorCol + 1));
+                  const nextRowOffset = Math.max(0, Math.round(Number(st.from.rowOffset ?? 0)));
+                  const nextColOffset = Math.max(0, Math.round(Number(st.from.columnOffset ?? 0)));
+                  const nextRowSpan = Math.max(
+                    6,
+                    Math.min(30, Math.floor(Number(st.to.row ?? nextAnchorRow + 12)) - nextAnchorRow + 1),
+                  );
+                  const nextColSpan = Math.max(
+                    3,
+                    Math.min(16, Math.floor(Number(st.to.column ?? nextAnchorCol + 4)) - nextAnchorCol + 1),
+                  );
                   const nextW = tr?.width ? Math.max(240, Math.round(Number(tr.width))) : existing.w;
                   const nextH = tr?.height ? Math.max(180, Math.round(Number(tr.height))) : existing.h;
+                  const nextX = tr?.left !== undefined ? Math.max(0, Math.round(Number(tr.left))) : existing.x;
+                  const nextY = tr?.top !== undefined ? Math.max(0, Math.round(Number(tr.top))) : existing.y;
                   const changed =
                     nextAnchorRow !== existing.anchorRow ||
                     nextAnchorCol !== existing.anchorCol ||
+                    nextRowOffset !== (existing.anchorRowOffset ?? 0) ||
+                    nextColOffset !== (existing.anchorColOffset ?? 0) ||
                     nextRowSpan !== existing.rowSpan ||
                     nextColSpan !== existing.colSpan ||
-                    Math.abs(nextW - existing.w) > 3 ||
-                    Math.abs(nextH - existing.h) > 3;
+                    Math.abs(nextW - existing.w) > 1 ||
+                    Math.abs(nextH - existing.h) > 1 ||
+                    Math.abs(nextX - existing.x) > 1 ||
+                    Math.abs(nextY - existing.y) > 1;
                   if (changed) {
-                    // Update mounted anchor signature first so our sync effect keeps Univer's live node intact
                     const mounted = mountedFloatDomsRef.current.get(did);
                     if (mounted) {
-                      mounted.anchorSig = `${nextAnchorRow}:${nextAnchorCol}:${nextColSpan}:${nextRowSpan}:${canEditRef.current}`;
+                      mounted.anchorSig = `${nextAnchorRow}:${nextAnchorCol}:${nextRowOffset}:${nextColOffset}:${nextColSpan}:${nextRowSpan}:${nextW}:${nextH}:${canEditRef.current}`;
                     }
                     model.upsertChart(
                       {
                         ...existing,
                         anchorRow: nextAnchorRow,
                         anchorCol: nextAnchorCol,
+                        anchorRowOffset: nextRowOffset,
+                        anchorColOffset: nextColOffset,
                         colSpan: nextColSpan,
                         rowSpan: nextRowSpan,
+                        customSized: true,
+                        x: nextX,
+                        y: nextY,
                         w: nextW,
                         h: nextH,
                       },
@@ -1004,6 +1023,30 @@ function UniverSheetPaneImpl({
             }
           } catch {
             // ignore non-chart drawing updates
+          }
+          return;
+        }
+
+        if (
+          cmdId === 'sheet.command.remove-sheet-image' &&
+          canEditRef.current &&
+          !isRemoteSyncing
+        ) {
+          try {
+            const rawDrawings: any[] = Array.isArray(command?.params?.drawings) ? command.params.drawings : [];
+            const allCharts = model.listCharts();
+            let removedAny = false;
+            for (const d of rawDrawings) {
+              const did = d?.drawingId;
+              if (did && allCharts.some((c) => c.id === did)) {
+                mountedFloatDomsRef.current.delete(did);
+                model.deleteChart(did, 'local-smart-transform');
+                removedAny = true;
+              }
+            }
+            if (removedAny) setWbSnapVersion((v) => v + 1);
+          } catch {
+            // ignore
           }
           return;
         }
@@ -2053,7 +2096,9 @@ function UniverSheetPaneImpl({
           rowSpan = smart.rowSpan;
         }
         placedSoFar.push({ ...ch, anchorRow, anchorCol, colSpan, rowSpan });
-        const anchorSig = `${anchorRow}:${anchorCol}:${colSpan}:${rowSpan}:${canEdit}`;
+        const rowOff = ch.anchorRowOffset ?? 0;
+        const colOff = ch.anchorColOffset ?? 0;
+        const anchorSig = `${anchorRow}:${anchorCol}:${rowOff}:${colOff}:${colSpan}:${rowSpan}:${ch.w}:${ch.h}:${canEdit}`;
         desiredMap.set(ch.id, { chart: ch, anchorRow, anchorCol, colSpan, rowSpan, anchorSig });
       }
 
@@ -2070,7 +2115,8 @@ function UniverSheetPaneImpl({
         }
       }
 
-      // Mount newly added or re-anchored charts directly onto Univer grid cells via addFloatDomToRange!
+      // Mount newly added or re-anchored charts directly via addFloatDomToPosition (InsertSheetDrawingCommand)
+      // so charts get FULL native Univer drag-to-move, 8-handle resize, blue selection frame, 1:1 scroll & zoom!
       for (const [id, item] of desiredMap.entries()) {
         if (mounted.has(id)) continue;
         try {
@@ -2079,18 +2125,71 @@ function UniverSheetPaneImpl({
           const maxCols = typeof rawSheet?.getColumnCount === 'function' ? rawSheet.getColumnCount() : 26;
           const safeRow = Math.min(Math.max(0, item.anchorRow), Math.max(0, maxRows - item.rowSpan - 1));
           const safeCol = Math.min(Math.max(0, item.anchorCol), Math.max(0, maxCols - item.colSpan - 1));
-          const fRange = fSheet.getRange?.(safeRow, safeCol, item.rowSpan, item.colSpan);
-          if (!fRange || typeof fSheet.addFloatDomToRange !== 'function') continue;
-          const disposable = fSheet.addFloatDomToRange(
-            fRange,
-            {
-              componentKey: 'OnlineOfficeSheetChart',
-              allowTransform: canEdit,
-              data: { chartId: id },
-            },
-            {},
-            id,
-          );
+
+          // Compute exact sheet-space pixel rect from cell grid coordinates (+ exact sub-cell offset & resized dimensions)!
+          let initPosition: { startX: number; startY: number; endX: number; endY: number } | null = null;
+          try {
+            const topLeft = fSheet.getRange?.(safeRow, safeCol, 1, 1)?.getCell?.();
+            if (topLeft && Number.isFinite(topLeft.startX) && Number.isFinite(topLeft.startY)) {
+              const startX = topLeft.startX + (item.chart.anchorColOffset ?? 0);
+              const startY = topLeft.startY + (item.chart.anchorRowOffset ?? 0);
+              if (item.chart.customSized && item.chart.w >= 240 && item.chart.h >= 180) {
+                initPosition = {
+                  startX,
+                  startY,
+                  endX: startX + item.chart.w,
+                  endY: startY + item.chart.h,
+                };
+              } else {
+                const botRight = fSheet.getRange?.(
+                  safeRow + item.rowSpan - 1,
+                  safeCol + item.colSpan - 1,
+                  1,
+                  1,
+                )?.getCell?.();
+                if (
+                  botRight &&
+                  Number.isFinite(botRight.endX) &&
+                  Number.isFinite(botRight.endY) &&
+                  botRight.endX > startX + 120 &&
+                  botRight.endY > startY + 120
+                ) {
+                  initPosition = {
+                    startX,
+                    startY,
+                    endX: botRight.endX,
+                    endY: botRight.endY,
+                  };
+                }
+              }
+            }
+          } catch {
+            // fallback below if getCell isn't ready yet
+          }
+
+          if (!initPosition) {
+            const estX = 46 + safeCol * 116;
+            const estY = 20 + safeRow * 26;
+            initPosition = {
+              startX: estX,
+              startY: estY,
+              endX: estX + Math.max(360, item.chart.w || item.colSpan * 100),
+              endY: estY + Math.max(240, item.chart.h || item.rowSpan * 25),
+            };
+          }
+
+          const disposable =
+            typeof fSheet.addFloatDomToPosition === 'function'
+              ? fSheet.addFloatDomToPosition(
+                  {
+                    componentKey: 'OnlineOfficeSheetChart',
+                    allowTransform: canEdit,
+                    initPosition,
+                    data: { chartId: id },
+                  },
+                  id,
+                )
+              : null;
           if (disposable && typeof disposable.dispose === 'function') {
             mounted.set(id, {
               sheetId: effectiveActiveSheetId,

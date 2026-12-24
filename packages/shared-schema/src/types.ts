@@ -183,9 +183,14 @@ export interface SheetChartConfig {
   /** 0-based Excel top-left cell anchor (embedded inside worksheet grid, scrolls & zooms 1:1 with cells) */
   anchorRow?: number;
   anchorCol?: number;
+  /** Sub-cell pixel offset from top-left of anchor cell (preserves exact dragged position) */
+  anchorRowOffset?: number;
+  anchorColOffset?: number;
   /** Number of columns/rows spanned inside the worksheet grid */
   colSpan?: number;
   rowSpan?: number;
+  /** True when user explicitly dragged/resized on canvas so exact w/h are preserved on reload */
+  customSized?: boolean;
   /** Legacy fallback pixel dimensions/offsets (kept for backward compatibility & .xlsx export sizing) */
   x: number;
   y: number;
