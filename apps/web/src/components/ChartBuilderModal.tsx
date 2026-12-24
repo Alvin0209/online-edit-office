@@ -1,9 +1,12 @@
 import { useMemo, useState } from 'react';
-import type {
-  SheetChartConfig,
-  SheetChartPalette,
-  SheetChartType,
-  WorkbookSnapshotView,
+import {
+  type SheetChartConfig,
+  type SheetChartPalette,
+  type SheetChartType,
+  type WorkbookSnapshotView,
+  computeSmartChartAnchor,
+  formatA1Cell,
+  parseA1Cell,
 } from '@online-office/shared-schema';
 import { Check } from 'lucide-react';
 import { ModalShell } from './ModalShell';
@@ -81,6 +84,11 @@ export function ChartBuilderModal({
   const [title, setTitle] = useState(editingChart?.title ?? `${activeSheet?.name || '数据'}可视化分析`);
   const [subtitle, setSubtitle] = useState(editingChart?.subtitle ?? '');
   const [dataRange, setDataRange] = useState(smartDefaultRange);
+  const [anchorCell, setAnchorCell] = useState(
+    editingChart?.anchorRow !== undefined && editingChart?.anchorCol !== undefined
+      ? formatA1Cell(editingChart.anchorRow, editingChart.anchorCol)
+      : '',
+  );
   const [palette, setPalette] = useState<SheetChartPalette>(editingChart?.palette ?? 'business');
   const [legendPosition, setLegendPosition] = useState<'top' | 'bottom' | 'right'>(
     editingChart?.legendPosition ?? 'bottom',
@@ -133,7 +141,34 @@ export function ChartBuilderModal({
   );
 
   const handleSubmit = () => {
-    const existingCount = (wb.charts ?? []).filter((c) => c.sheetId === activeSheetId).length;
+    const existingOnSheet = (wb.charts ?? []).filter(
+      (c) => c.sheetId === activeSheetId && c.id !== editingChart?.id,
+    );
+    let preferredAnchor: { anchorRow?: number; anchorCol?: number; colSpan?: number; rowSpan?: number } | undefined;
+    if (anchorCell.trim()) {
+      try {
+        const parsed = parseA1Cell(anchorCell.trim());
+        preferredAnchor = {
+          anchorRow: parsed.row,
+          anchorCol: parsed.col,
+          colSpan: editingChart?.colSpan,
+          rowSpan: editingChart?.rowSpan,
+        };
+      } catch {
+        // fallback to smart placement
+      }
+    } else if (editingChart?.anchorRow !== undefined && editingChart?.anchorCol !== undefined) {
+      preferredAnchor = {
+        anchorRow: editingChart.anchorRow,
+        anchorCol: editingChart.anchorCol,
+        colSpan: editingChart.colSpan,
+        rowSpan: editingChart.rowSpan,
+      };
+    }
+    const smart = activeSheet
+      ? computeSmartChartAnchor(activeSheet, existingOnSheet, preferredAnchor)
+      : { anchorRow: 1, anchorCol: 6, colSpan: 5, rowSpan: 13, w: 500, h: 325 };
+
     onSave({
       ...(editingChart ? { id: editingChart.id } : {}),
       sheetId: editingChart?.sheetId ?? activeSheetId,
@@ -143,10 +178,14 @@ export function ChartBuilderModal({
       ...(dataRange.trim() ? { dataRange: dataRange.trim() } : {}),
       ...(editingChart?.categoriesRange && !dataRange.trim() ? { categoriesRange: editingChart.categoriesRange } : {}),
       ...(editingChart?.series && !dataRange.trim() ? { series: editingChart.series } : {}),
-      x: editingChart?.x ?? 48 + (existingCount % 2) * 510,
-      y: editingChart?.y ?? 56 + Math.floor(existingCount / 2) * 330,
-      w: editingChart?.w ?? 490,
-      h: editingChart?.h ?? 310,
+      anchorRow: smart.anchorRow,
+      anchorCol: smart.anchorCol,
+      colSpan: editingChart?.colSpan ?? smart.colSpan,
+      rowSpan: editingChart?.rowSpan ?? smart.rowSpan,
+      x: editingChart?.x ?? smart.anchorCol * 116,
+      y: editingChart?.y ?? smart.anchorRow * 26,
+      w: editingChart?.w ?? smart.w,
+      h: editingChart?.h ?? smart.h,
       showLegend,
       legendPosition,
       showDataLabels,
@@ -182,8 +221,8 @@ export function ChartBuilderModal({
           </div>
           <div className="chart-type-hint">{CHART_TYPE_META[chartType].desc}</div>
 
-          <div className="chart-builder-section-label">2. 数据源与标题</div>
-          <div className="chart-form-row">
+          <div className="chart-builder-section-label">2. 数据源、标题与嵌入位置</div>
+          <div className="chart-form-two">
             <label>
               <span>数据区域（A1 坐标，支持跨表如 &apos;利润表&apos;!A4:D10）</span>
               <input
@@ -191,6 +230,15 @@ export function ChartBuilderModal({
                 value={dataRange}
                 onChange={(e) => setDataRange(e.target.value)}
                 placeholder="例如 A1:D8 或 '利润表'!A4:C15"
+              />
+            </label>
+            <label>
+              <span>嵌入单元格锚点（留空自动避开数据区）</span>
+              <input
+                className="input"
+                value={anchorCell}
+                onChange={(e) => setAnchorCell(e.target.value)}
+                placeholder="自动放在空白列，如 I2"
               />
             </label>
           </div>

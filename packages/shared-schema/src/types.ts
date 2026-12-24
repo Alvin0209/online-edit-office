@@ -180,6 +180,13 @@ export interface SheetChartConfig {
   categoriesRange?: string;
   /** Optional explicit series ranges (supports multi-axis combo & cross-sheet series) */
   series?: SheetChartSeriesSpec[];
+  /** 0-based Excel top-left cell anchor (embedded inside worksheet grid, scrolls & zooms 1:1 with cells) */
+  anchorRow?: number;
+  anchorCol?: number;
+  /** Number of columns/rows spanned inside the worksheet grid */
+  colSpan?: number;
+  rowSpan?: number;
+  /** Legacy fallback pixel dimensions/offsets (kept for backward compatibility & .xlsx export sizing) */
   x: number;
   y: number;
   w: number;

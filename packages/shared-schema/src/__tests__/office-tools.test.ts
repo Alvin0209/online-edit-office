@@ -348,8 +348,9 @@ describe('office-tools: LLM alias normalization, no-op guards & multi-suite batc
       expect(res.operationsApplied).toBe(9);
       const wb = new UniverYjsModel(ydoc).toWorkbookSnapshot();
       expect(wb.charts?.length).toBe(2);
-      // 2 charts must be auto-arranged without identical coordinates
-      expect(wb.charts![0].x).not.toBe(wb.charts![1].x);
+      // 2 charts must be auto-anchored to non-overlapping Excel grid cells beside the data table
+      expect(wb.charts![0].anchorCol).toBeGreaterThanOrEqual(5);
+      expect(wb.charts![1].anchorRow).toBeGreaterThan(wb.charts![0].anchorRow!);
 
       const boardSheet = wb.sheets[wb.sheetOrder[1]];
       expect(boardSheet.columnData?.[0]?.w).toBeGreaterThanOrEqual(76);

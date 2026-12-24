@@ -791,6 +791,11 @@ export type SheetToolOperation =
       dataRange?: string;
       categoriesRange?: string;
       series?: SheetChartSeriesSpec[];
+      anchorCell?: string;
+      anchorRow?: number;
+      anchorCol?: number;
+      colSpan?: number;
+      rowSpan?: number;
       x?: number;
       y?: number;
       w?: number;
@@ -813,6 +818,11 @@ export type SheetToolOperation =
       dataRange?: string;
       categoriesRange?: string;
       series?: SheetChartSeriesSpec[];
+      anchorCell?: string;
+      anchorRow?: number;
+      anchorCol?: number;
+      colSpan?: number;
+      rowSpan?: number;
       x?: number;
       y?: number;
       w?: number;
@@ -1185,6 +1195,57 @@ export function computeSheetAutoFit(
   return { colUpdates, rowUpdates };
 }
 
+/**
+ * Computes a clean, non-overlapping Excel cell anchor (anchorRow, anchorCol, colSpan, rowSpan)
+ * so charts are embedded right inside empty worksheet cells beside or below the data table
+ * (never floating on top of frozen headers or data cells!).
+ */
+export function computeSmartChartAnchor(
+  sheet: SheetSnapshotView,
+  existingChartsOnSheet: SheetChartConfig[],
+  preferred?: { anchorRow?: number; anchorCol?: number; colSpan?: number; rowSpan?: number },
+): { anchorRow: number; anchorCol: number; colSpan: number; rowSpan: number; w: number; h: number } {
+  const colSpan = Math.max(3, Math.min(12, Math.round(preferred?.colSpan ?? 5)));
+  const rowSpan = Math.max(8, Math.min(26, Math.round(preferred?.rowSpan ?? 13)));
+  const w = colSpan * 100;
+  const h = rowSpan * 25;
+
+  if (preferred?.anchorRow !== undefined && preferred?.anchorCol !== undefined) {
+    return {
+      anchorRow: Math.max(0, Math.floor(preferred.anchorRow)),
+      anchorCol: Math.max(0, Math.floor(preferred.anchorCol)),
+      colSpan,
+      rowSpan,
+      w,
+      h,
+    };
+  }
+
+  const bounds = getSheetBounds(sheet);
+  const frozenRows = sheet.freeze?.ySplit ?? 0;
+  const usedCols = Math.max(1, bounds.usedCols);
+  const usedRows = Math.max(1, bounds.usedRows);
+  const idx = existingChartsOnSheet.length;
+
+  // Standard tables (<= 10 columns): dock charts neatly in empty columns immediately to the right of data!
+  // Start below frozen header rows so the chart never sits under frozen row panes.
+  if (usedCols <= 10) {
+    const baseCol = Math.max(usedCols + 1, 5);
+    const baseRow = Math.max(frozenRows, 1);
+    const stackIdx = idx % 3;
+    const panelColIdx = Math.floor(idx / 3);
+    const anchorCol = baseCol + panelColIdx * (colSpan + 1);
+    const anchorRow = baseRow + stackIdx * (rowSpan + 1);
+    return { anchorRow, anchorCol, colSpan, rowSpan, w, h };
+  }
+
+  // Wide tables (> 10 columns): arrange charts cleanly in a 2-column dashboard below the table!
+  const baseRow = Math.max(frozenRows, usedRows + 2);
+  const anchorCol = (idx % 2) * (colSpan + 1);
+  const anchorRow = baseRow + Math.floor(idx / 2) * (rowSpan + 1);
+  return { anchorRow, anchorCol, colSpan, rowSpan, w, h };
+}
+
 const MAX_CELLS_PER_BATCH = 5_000;
 const MAX_OPS_PER_BATCH = 80;
 
@@ -1443,6 +1504,20 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
       if (!dataRange && (!series || series.length === 0)) {
         throw new Error('add_chart 需要提供 "dataRange"（如 "A4:D12"）或 "series"（包含 valuesRange 的系列数组）');
       }
+      const anchorCell = str('anchorCell', 'positionCell', 'cell');
+      let anchorRow = num('anchorRow');
+      let anchorCol = num('anchorCol');
+      if (anchorCell && anchorRow === undefined && anchorCol === undefined) {
+        try {
+          const p = parseA1Cell(anchorCell);
+          anchorRow = p.row;
+          anchorCol = p.col;
+        } catch {
+          // ignore invalid anchor hint and use smart placement
+        }
+      }
+      const colSpan = num('colSpan');
+      const rowSpan = num('rowSpan');
       const x = num('x');
       const y = num('y');
       const w = num('w', 'width');
@@ -1466,6 +1541,11 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
         ...(dataRange ? { dataRange } : {}),
         ...(categoriesRange ? { categoriesRange } : {}),
         ...(series ? { series } : {}),
+        ...(anchorCell ? { anchorCell } : {}),
+        ...(anchorRow !== undefined ? { anchorRow } : {}),
+        ...(anchorCol !== undefined ? { anchorCol } : {}),
+        ...(colSpan !== undefined ? { colSpan } : {}),
+        ...(rowSpan !== undefined ? { rowSpan } : {}),
         ...(x !== undefined ? { x } : {}),
         ...(y !== undefined ? { y } : {}),
         ...(w !== undefined ? { w } : {}),
@@ -1491,6 +1571,20 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
       const dataRange = str('dataRange', 'range');
       const categoriesRange = str('categoriesRange', 'xRange');
       const series = normalizeChartSeriesList(r.series);
+      const anchorCell = str('anchorCell', 'positionCell', 'cell');
+      let anchorRow = num('anchorRow');
+      let anchorCol = num('anchorCol');
+      if (anchorCell && anchorRow === undefined && anchorCol === undefined) {
+        try {
+          const p = parseA1Cell(anchorCell);
+          anchorRow = p.row;
+          anchorCol = p.col;
+        } catch {
+          // ignore
+        }
+      }
+      const colSpan = num('colSpan');
+      const rowSpan = num('rowSpan');
       const x = num('x');
       const y = num('y');
       const w = num('w', 'width');
@@ -1516,6 +1610,11 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
         ...(dataRange ? { dataRange } : {}),
         ...(categoriesRange ? { categoriesRange } : {}),
         ...(series ? { series } : {}),
+        ...(anchorCell ? { anchorCell } : {}),
+        ...(anchorRow !== undefined ? { anchorRow } : {}),
+        ...(anchorCol !== undefined ? { anchorCol } : {}),
+        ...(colSpan !== undefined ? { colSpan } : {}),
+        ...(rowSpan !== undefined ? { rowSpan } : {}),
         ...(x !== undefined ? { x } : {}),
         ...(y !== undefined ? { y } : {}),
         ...(w !== undefined ? { w } : {}),
@@ -2242,12 +2341,14 @@ function executeSheetOpsInternal(
             for (const s of op.series) parseA1Range(s.valuesRange);
           }
           const existingOnSheet = (wb.charts ?? []).filter((c) => c.sheetId === sheet.id);
-          const idx = existingOnSheet.length;
-          const defaultW = op.w ? Math.max(280, Math.min(960, Math.round(op.w))) : 480;
-          const defaultH = op.h ? Math.max(220, Math.min(680, Math.round(op.h))) : 300;
-          // Auto-arrange multiple charts cleanly in a 2-column dashboard grid
-          const defaultX = op.x !== undefined ? Math.max(16, Math.round(op.x)) : 48 + (idx % 2) * (defaultW + 24);
-          const defaultY = op.y !== undefined ? Math.max(16, Math.round(op.y)) : 48 + Math.floor(idx / 2) * (defaultH + 24);
+          const smart = computeSmartChartAnchor(sheet, existingOnSheet, {
+            anchorRow: op.anchorRow,
+            anchorCol: op.anchorCol,
+            colSpan: op.colSpan,
+            rowSpan: op.rowSpan,
+          });
+          const defaultW = op.w ? Math.max(280, Math.min(960, Math.round(op.w))) : smart.w;
+          const defaultH = op.h ? Math.max(220, Math.min(680, Math.round(op.h))) : smart.h;
 
           const created = model.upsertChart(
             {
@@ -2258,8 +2359,12 @@ function executeSheetOpsInternal(
               ...(op.dataRange ? { dataRange: op.dataRange } : {}),
               ...(op.categoriesRange ? { categoriesRange: op.categoriesRange } : {}),
               ...(op.series ? { series: op.series } : {}),
-              x: defaultX,
-              y: defaultY,
+              anchorRow: smart.anchorRow,
+              anchorCol: smart.anchorCol,
+              colSpan: smart.colSpan,
+              rowSpan: smart.rowSpan,
+              x: op.x !== undefined ? Math.max(16, Math.round(op.x)) : smart.anchorCol * 116,
+              y: op.y !== undefined ? Math.max(16, Math.round(op.y)) : smart.anchorRow * 26,
               w: defaultW,
               h: defaultH,
               showLegend: op.showLegend !== false,
@@ -2282,8 +2387,9 @@ function executeSheetOpsInternal(
             combo: '柱折组合图',
             scatter: '散点图',
           };
+          const anchorLabel = formatA1Cell(smart.anchorRow, smart.anchorCol);
           summaryLines.push(
-            `在「${sheet.name}」插入${chartTypeLabels[created.chartType]}「${created.title}」（数据源 ${created.dataRange ?? created.series?.map((s) => s.valuesRange).join(', ')}）`,
+            `在「${sheet.name}」单元格 ${anchorLabel} 区域嵌入${chartTypeLabels[created.chartType]}「${created.title}」（数据源 ${created.dataRange ?? created.series?.map((s) => s.valuesRange).join(', ')}）`,
           );
           break;
         }
@@ -2314,6 +2420,10 @@ function executeSheetOpsInternal(
             ...(op.dataRange !== undefined ? { dataRange: op.dataRange } : {}),
             ...(op.categoriesRange !== undefined ? { categoriesRange: op.categoriesRange } : {}),
             ...(op.series !== undefined ? { series: op.series } : {}),
+            ...(op.anchorRow !== undefined ? { anchorRow: Math.max(0, Math.floor(op.anchorRow)) } : {}),
+            ...(op.anchorCol !== undefined ? { anchorCol: Math.max(0, Math.floor(op.anchorCol)) } : {}),
+            ...(op.colSpan !== undefined ? { colSpan: Math.max(3, Math.min(12, Math.round(op.colSpan))) } : {}),
+            ...(op.rowSpan !== undefined ? { rowSpan: Math.max(8, Math.min(26, Math.round(op.rowSpan))) } : {}),
             ...(op.x !== undefined ? { x: Math.max(0, Math.round(op.x)) } : {}),
             ...(op.y !== undefined ? { y: Math.max(0, Math.round(op.y)) } : {}),
             ...(op.w !== undefined ? { w: Math.max(260, Math.min(1000, Math.round(op.w))) } : {}),

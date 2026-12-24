@@ -29,6 +29,7 @@ import {
   UniverYjsModel,
   YDOC_ROOTS,
   computeSheetAutoFit,
+  computeSmartChartAnchor,
   formatA1Cell,
 } from '@online-office/shared-schema';
 import * as Y from 'yjs';
@@ -54,7 +55,8 @@ import { api } from '../api';
 import { fileToBase64, stripExtension } from '../fileUploadUtils';
 import {
   type LiveCellReader,
-  SheetChartOverlay,
+  SheetChartHostBridge,
+  createUniverEmbeddedChartComponent,
   renderSheetChartToPngBase64,
 } from './SheetChartEngine';
 import { ChartBuilderModal } from './ChartBuilderModal';
@@ -430,6 +432,20 @@ function UniverSheetPaneImpl({
   const unitIdRef = useRef<string>('wb_1');
   const canEditRef = useRef(canEdit);
   const docTitleRef = useRef(docTitle);
+  const mountedFloatDomsRef = useRef<
+    Map<string, { sheetId: string; anchorSig: string; dispose: () => void }>
+  >(new Map());
+  const chartBridgeRef = useRef<SheetChartHostBridge | null>(null);
+  if (!chartBridgeRef.current) {
+    chartBridgeRef.current = new SheetChartHostBridge({
+      wb: new UniverYjsModel(ydoc).toWorkbookSnapshot(),
+      canEdit,
+      version: 0,
+      onUpdateChart: () => {},
+      onEditChart: () => {},
+      onDeleteChart: () => {},
+    });
+  }
   const [ready, setReady] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [importingSheet, setImportingSheet] = useState(false);
@@ -702,6 +718,13 @@ function UniverSheetPaneImpl({
       initialActiveSheetId ??
       model.toWorkbookSnapshot().sheetOrder[0] ??
       'sheet_01';
+    // Register our reactive embedded chart component natively inside Univer's FloatDom canvas engine
+    try {
+      const EmbeddedChartComp = createUniverEmbeddedChartComponent(chartBridgeRef.current!);
+      (univerAPI as any).registerComponent?.('OnlineOfficeSheetChart', EmbeddedChartComp);
+    } catch (regErr) {
+      console.warn('[univer-chart] registerComponent warning:', regErr);
+    }
     setActiveSheetId(resolvedActiveSid);
     univerApiRef.current = univerAPI;
     unitIdRef.current = unitId;
@@ -919,6 +942,69 @@ function UniverSheetPaneImpl({
           cmdId === 'formula.mutation.set-formula-calculation-notification'
         ) {
           scheduleFormulaRefreshAndScan();
+          return;
+        }
+
+        // Persist user's native Excel canvas drag / resize of embedded charts back to Y.Doc!
+        if (
+          (cmdId === 'sheet.mutation.set-drawing-apply' || cmdId === 'sheet.command.set-sheet-drawing') &&
+          canEditRef.current &&
+          !isRemoteSyncing
+        ) {
+          try {
+            const rawDrawings: any[] = Array.isArray(command?.params?.drawings)
+              ? command.params.drawings
+              : Array.isArray(command?.params?.op)
+                ? command.params.op
+                : [];
+            if (rawDrawings.length > 0) {
+              const allCharts = model.listCharts();
+              for (const d of rawDrawings) {
+                const did = d?.drawingId;
+                if (!did) continue;
+                const existing = allCharts.find((c) => c.id === did);
+                if (!existing) continue;
+                const st = d.sheetTransform ?? d.axisAlignSheetTransform;
+                const tr = d.transform;
+                if (st?.from && st?.to) {
+                  const nextAnchorRow = Math.max(0, Math.floor(Number(st.from.row ?? existing.anchorRow ?? 1)));
+                  const nextAnchorCol = Math.max(0, Math.floor(Number(st.from.column ?? existing.anchorCol ?? 6)));
+                  const nextRowSpan = Math.max(6, Math.min(30, Math.floor(Number(st.to.row ?? nextAnchorRow + 12)) - nextAnchorRow + 1));
+                  const nextColSpan = Math.max(3, Math.min(16, Math.floor(Number(st.to.column ?? nextAnchorCol + 4)) - nextAnchorCol + 1));
+                  const nextW = tr?.width ? Math.max(240, Math.round(Number(tr.width))) : existing.w;
+                  const nextH = tr?.height ? Math.max(180, Math.round(Number(tr.height))) : existing.h;
+                  const changed =
+                    nextAnchorRow !== existing.anchorRow ||
+                    nextAnchorCol !== existing.anchorCol ||
+                    nextRowSpan !== existing.rowSpan ||
+                    nextColSpan !== existing.colSpan ||
+                    Math.abs(nextW - existing.w) > 3 ||
+                    Math.abs(nextH - existing.h) > 3;
+                  if (changed) {
+                    // Update mounted anchor signature first so our sync effect keeps Univer's live node intact
+                    const mounted = mountedFloatDomsRef.current.get(did);
+                    if (mounted) {
+                      mounted.anchorSig = `${nextAnchorRow}:${nextAnchorCol}:${nextColSpan}:${nextRowSpan}:${canEditRef.current}`;
+                    }
+                    model.upsertChart(
+                      {
+                        ...existing,
+                        anchorRow: nextAnchorRow,
+                        anchorCol: nextAnchorCol,
+                        colSpan: nextColSpan,
+                        rowSpan: nextRowSpan,
+                        w: nextW,
+                        h: nextH,
+                      },
+                      'local-univer',
+                    );
+                  }
+                }
+              }
+            }
+          } catch {
+            // ignore non-chart drawing updates
+          }
           return;
         }
 
@@ -1813,6 +1899,14 @@ function UniverSheetPaneImpl({
 
     return () => {
       disposed = true;
+      for (const entry of mountedFloatDomsRef.current.values()) {
+        try {
+          entry.dispose();
+        } catch {
+          // ignore
+        }
+      }
+      mountedFloatDomsRef.current.clear();
       univerApiRef.current = null;
       flushOutboundRef.current = null;
       if (formulaScanTimer) clearTimeout(formulaScanTimer);
@@ -1887,6 +1981,131 @@ function UniverSheetPaneImpl({
     },
     [canEdit, ydoc, onNotify],
   );
+
+  const handleOpenEditChart = useCallback((ch: SheetChartConfig) => {
+    setEditingChart(ch);
+    setChartModalOpen(true);
+  }, []);
+
+  // Keep reactive bridge in sync so Univer-mounted embedded charts refresh smoothly in place
+  useEffect(() => {
+    chartBridgeRef.current?.publish({
+      wb: liveWbSnapshot,
+      liveReader: liveCellReader,
+      canEdit,
+      version: wbSnapVersion,
+      onUpdateChart: handleSaveChart,
+      onEditChart: handleOpenEditChart,
+      onDeleteChart: handleDeleteChart,
+    });
+  }, [
+    liveWbSnapshot,
+    liveCellReader,
+    canEdit,
+    wbSnapVersion,
+    handleSaveChart,
+    handleOpenEditChart,
+    handleDeleteChart,
+  ]);
+
+  // Mount / sync charts NATIVELY inside Univer's worksheet canvas grid (scrolls, zooms, clips under frozen headers 1:1!)
+  useEffect(() => {
+    if (!ready) return;
+    const apiInst = univerApiRef.current;
+    if (!apiInst) return;
+
+    const raf = requestAnimationFrame(() => {
+      const mounted = mountedFloatDomsRef.current;
+      const wbApi = apiInst.getActiveWorkbook?.();
+      const fSheet = wbApi?.getSheetBySheetId?.(effectiveActiveSheetId);
+
+      if (!chartsVisible || !fSheet || activeSheetCharts.length === 0) {
+        for (const [id, entry] of Array.from(mounted.entries())) {
+          try {
+            entry.dispose();
+          } catch {
+            // ignore
+          }
+          mounted.delete(id);
+        }
+        return;
+      }
+
+      const activeSheetSnap = liveWbSnapshot.sheets[effectiveActiveSheetId];
+      const desiredMap = new Map<
+        string,
+        { chart: SheetChartConfig; anchorRow: number; anchorCol: number; colSpan: number; rowSpan: number; anchorSig: string }
+      >();
+      const placedSoFar: SheetChartConfig[] = [];
+
+      for (const ch of activeSheetCharts) {
+        let anchorRow = ch.anchorRow;
+        let anchorCol = ch.anchorCol;
+        let colSpan = ch.colSpan ?? 5;
+        let rowSpan = ch.rowSpan ?? 13;
+        if (anchorRow === undefined || anchorCol === undefined) {
+          const smart = activeSheetSnap
+            ? computeSmartChartAnchor(activeSheetSnap, placedSoFar)
+            : { anchorRow: 1 + placedSoFar.length * 14, anchorCol: 6, colSpan: 5, rowSpan: 13 };
+          anchorRow = smart.anchorRow;
+          anchorCol = smart.anchorCol;
+          colSpan = smart.colSpan;
+          rowSpan = smart.rowSpan;
+        }
+        placedSoFar.push({ ...ch, anchorRow, anchorCol, colSpan, rowSpan });
+        const anchorSig = `${anchorRow}:${anchorCol}:${colSpan}:${rowSpan}:${canEdit}`;
+        desiredMap.set(ch.id, { chart: ch, anchorRow, anchorCol, colSpan, rowSpan, anchorSig });
+      }
+
+      // Remove charts no longer on this sheet or whose cell anchor changed
+      for (const [id, entry] of Array.from(mounted.entries())) {
+        const wanted = desiredMap.get(id);
+        if (!wanted || entry.sheetId !== effectiveActiveSheetId || entry.anchorSig !== wanted.anchorSig) {
+          try {
+            entry.dispose();
+          } catch {
+            // ignore
+          }
+          mounted.delete(id);
+        }
+      }
+
+      // Mount newly added or re-anchored charts directly onto Univer grid cells via addFloatDomToRange!
+      for (const [id, item] of desiredMap.entries()) {
+        if (mounted.has(id)) continue;
+        try {
+          const rawSheet = fSheet.getSheet?.();
+          const maxRows = typeof rawSheet?.getRowCount === 'function' ? rawSheet.getRowCount() : 120;
+          const maxCols = typeof rawSheet?.getColumnCount === 'function' ? rawSheet.getColumnCount() : 26;
+          const safeRow = Math.min(Math.max(0, item.anchorRow), Math.max(0, maxRows - item.rowSpan - 1));
+          const safeCol = Math.min(Math.max(0, item.anchorCol), Math.max(0, maxCols - item.colSpan - 1));
+          const fRange = fSheet.getRange?.(safeRow, safeCol, item.rowSpan, item.colSpan);
+          if (!fRange || typeof fSheet.addFloatDomToRange !== 'function') continue;
+          const disposable = fSheet.addFloatDomToRange(
+            fRange,
+            {
+              componentKey: 'OnlineOfficeSheetChart',
+              allowTransform: canEdit,
+              data: { chartId: id },
+            },
+            {},
+            id,
+          );
+          if (disposable && typeof disposable.dispose === 'function') {
+            mounted.set(id, {
+              sheetId: effectiveActiveSheetId,
+              anchorSig: item.anchorSig,
+              dispose: disposable.dispose,
+            });
+          }
+        } catch (err) {
+          console.warn('[univer-chart] mount embedded chart warning:', err);
+        }
+      }
+    });
+
+    return () => cancelAnimationFrame(raf);
+  }, [ready, effectiveActiveSheetId, activeSheetCharts, chartsVisible, canEdit, liveWbSnapshot]);
 
   const handleAutoFitActiveSheet = () => {
     if (!canEdit) return;
@@ -2185,22 +2404,23 @@ function UniverSheetPaneImpl({
           }
         }
 
-        // Export interactive Sheet Charts as crisp 2x Retina PNG images anchored cleanly in Excel!
+        // Export interactive Sheet Charts as crisp 2x Retina PNG images anchored at exact Excel cells!
         const sheetCharts = (snap.charts ?? []).filter((ch) => ch.sheetId === sid);
         if (sheetCharts.length > 0) {
-          const usedRowsArr = Object.keys(sheetView.cellData).map(Number).filter(Number.isFinite);
-          const baseRowAnchor = usedRowsArr.length > 0 ? Math.max(...usedRowsArr) + 2 : 2;
+          const placedExport: SheetChartConfig[] = [];
           for (let ci = 0; ci < sheetCharts.length; ci++) {
             const ch = sheetCharts[ci];
             const base64 = await renderSheetChartToPngBase64(snap, ch, liveCellReader);
             if (!base64) continue;
             try {
               const imgId = wb.addImage({ base64, extension: 'png' });
-              const colOffset = (ci % 2) * 7;
-              const rowOffset = baseRowAnchor + Math.floor(ci / 2) * 16;
+              const fallbackAnchor = computeSmartChartAnchor(sheetView, placedExport);
+              const colAnchor = ch.anchorCol ?? fallbackAnchor.anchorCol;
+              const rowAnchor = ch.anchorRow ?? fallbackAnchor.anchorRow;
+              placedExport.push({ ...ch, anchorCol: colAnchor, anchorRow: rowAnchor });
               ws.addImage(imgId, {
-                tl: { col: colOffset, row: rowOffset },
-                ext: { width: Math.max(360, ch.w || 480), height: Math.max(240, ch.h || 300) },
+                tl: { col: colAnchor, row: rowAnchor },
+                ext: { width: Math.max(360, ch.w || 500), height: Math.max(240, ch.h || 325) },
               } as any);
             } catch {
               // ignore non-critical chart embed failure
@@ -2618,20 +2838,6 @@ function UniverSheetPaneImpl({
 
       <div className="univer-stage-wrapper">
         <div className="univer-canvas-host" ref={containerRef} />
-        <SheetChartOverlay
-          charts={activeSheetCharts}
-          wb={liveWbSnapshot}
-          liveReader={liveCellReader}
-          dataVersion={wbSnapVersion}
-          visible={chartsVisible}
-          canEdit={canEdit}
-          onUpdateChart={handleSaveChart}
-          onEditChart={(ch) => {
-            setEditingChart(ch);
-            setChartModalOpen(true);
-          }}
-          onDeleteChart={handleDeleteChart}
-        />
       </div>
 
       {chartModalOpen && (

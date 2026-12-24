@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   type SheetChartConfig,
   type SheetChartPalette,
@@ -175,16 +175,20 @@ export function resolveChartDataset(
         if (!seriesName) seriesName = cells[0].raw.trim();
         values = cells.slice(1).map((c) => toNumericCell(c.raw) ?? 0);
       }
+      const numericCells = cells.filter((c) => toNumericCell(c.raw) !== null);
+      const pctCells = numericCells.filter((c) => Boolean(c.numFmt?.includes('%')));
+      const maxAbs = values.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
       const isPercent =
-        cells.some((c) => Boolean(c.numFmt?.includes('%'))) ||
-        Boolean(seriesName && /(率|占比|比例|%|增长|同比|环比)/.test(seriesName));
+        maxAbs <= 10 &&
+        ((numericCells.length > 0 && pctCells.length / numericCells.length >= 0.6) ||
+          Boolean(seriesName && /(率|占比|比例|%|增长|同比|环比)/.test(seriesName) && maxAbs <= 5));
       const isLastCombo = chart.chartType === 'combo' && idx === chart.series!.length - 1 && chart.series!.length >= 2;
       return {
         name: seriesName || `系列 ${idx + 1}`,
         color: spec.color || colors[idx % colors.length],
         values,
-        seriesType: spec.seriesType ?? (isLastCombo ? 'line' : chart.chartType === 'line' || chart.chartType === 'area' ? 'line' : 'column'),
-        yAxis: spec.yAxis ?? (isLastCombo ? 'right' : 'left'),
+        seriesType: spec.seriesType ?? (isLastCombo || (chart.chartType === 'combo' && isPercent) ? 'line' : chart.chartType === 'line' || chart.chartType === 'area' ? 'line' : 'column'),
+        yAxis: spec.yAxis ?? (isLastCombo || (chart.chartType === 'combo' && isPercent) ? 'right' : 'left'),
         isPercent,
       };
     });
@@ -265,7 +269,8 @@ export function resolveChartDataset(
 
     const categories: string[] = [];
     const seriesValues: number[][] = Array.from({ length: colCount - 1 }, () => []);
-    const seriesFmtPct: boolean[] = Array.from({ length: colCount - 1 }, () => false);
+    const seriesPctCount: number[] = Array.from({ length: colCount - 1 }, () => 0);
+    const seriesNumCount: number[] = Array.from({ length: colCount - 1 }, () => 0);
 
     for (let r = dataStart; r < rowCount; r++) {
       const catRaw = matrix[r][0].raw;
@@ -280,9 +285,12 @@ export function resolveChartDataset(
           rowHasAnyVal = true;
         }
         const n = toNumericCell(cell.raw);
-        if (n !== null) rowHasNumeric = true;
+        if (n !== null) {
+          rowHasNumeric = true;
+          seriesNumCount[c - 1]++;
+          if (cell.numFmt?.includes('%')) seriesPctCount[c - 1]++;
+        }
         nums.push(n ?? 0);
-        if (cell.numFmt?.includes('%')) seriesFmtPct[c - 1] = true;
       }
       if (!catLabel && !rowHasAnyVal) continue;
       // Skip section divider banners (text in col 0, nothing in value columns)
@@ -294,13 +302,21 @@ export function resolveChartDataset(
     }
 
     const series: ResolvedChartSeries[] = seriesHeaders.map((name, idx) => {
+      const vals = seriesValues[idx];
+      const maxAbs = vals.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+      const pctRatio = seriesNumCount[idx] > 0 ? seriesPctCount[idx] / seriesNumCount[idx] : 0;
+      // Never format large currency/amount series (e.g. 5,800,000) as percentages even if 1 summary row had a % format!
       const isPercent =
-        seriesFmtPct[idx] || /(率|占比|比例|%|增长|同比|环比)/.test(name);
-      const isComboSecondary = chart.chartType === 'combo' && idx === seriesHeaders.length - 1 && seriesHeaders.length >= 2;
+        maxAbs <= 10 &&
+        (pctRatio >= 0.6 || (/(率|占比|比例|%|增长|同比|环比)/.test(name) && maxAbs <= 5));
+      const isComboSecondary =
+        chart.chartType === 'combo' &&
+        seriesHeaders.length >= 2 &&
+        (isPercent || idx === seriesHeaders.length - 1);
       return {
         name,
         color: colors[idx % colors.length],
-        values: seriesValues[idx],
+        values: vals,
         seriesType: isComboSecondary
           ? 'line'
           : chart.chartType === 'line' || chart.chartType === 'area'
@@ -945,15 +961,17 @@ export const SheetChartSvg = memo(function SheetChartSvg({
                       const by = Math.min(zeroY, yVal);
                       const bh = Math.max(v === 0 ? 0 : 1.5, Math.abs(yVal - zeroY));
                       const bx = groupStart + sIdx * (barW + gap);
+                      const canShowLabel = chart.showDataLabels && Math.abs(v) > 0 && barW >= 16;
+                      const staggerOffset = colSeries.length > 1 && barW < 34 && sIdx % 2 === 1 ? 10 : 0;
                       return (
                         <g key={sIdx}>
                           <rect x={bx} y={by} width={barW} height={bh} rx={3} fill={s.color} />
-                          {chart.showDataLabels && Math.abs(v) > 0 && (
+                          {canShowLabel && (
                             <text
                               x={bx + barW / 2}
-                              y={v >= 0 ? by - 4 : by + bh + 11}
+                              y={v >= 0 ? Math.max(innerPlotTop + 9, by - 4 - staggerOffset) : by + bh + 11 + staggerOffset}
                               textAnchor="middle"
-                              fontSize={9}
+                              fontSize={barW < 28 ? 8 : 9}
                               fontWeight={600}
                               fill="#334155"
                             >
@@ -1395,6 +1413,193 @@ const FloatingChartCard = memo(function FloatingChartCard({
     </div>
   );
 });
+
+export interface SheetChartHostSnapshot {
+  wb: WorkbookSnapshotView;
+  liveReader?: LiveCellReader;
+  canEdit: boolean;
+  version: number;
+  onUpdateChart: (updated: SheetChartConfig) => void;
+  onEditChart: (chart: SheetChartConfig) => void;
+  onDeleteChart: (chartId: string) => void;
+}
+
+/**
+ * Lightweight reactive external store connecting UniverSheetPane to Univer's native
+ * FloatDom chart components so mounted embedded charts refresh live on cell/formula edits
+ * without ever unmounting or losing Univer selection handles!
+ */
+export class SheetChartHostBridge {
+  private snapshot: SheetChartHostSnapshot;
+  private listeners = new Set<() => void>();
+
+  constructor(initial: SheetChartHostSnapshot) {
+    this.snapshot = initial;
+  }
+
+  getSnapshot = (): SheetChartHostSnapshot => this.snapshot;
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  publish(next: SheetChartHostSnapshot): void {
+    this.snapshot = next;
+    for (const fn of this.listeners) {
+      fn();
+    }
+  }
+}
+
+export function createUniverEmbeddedChartComponent(bridge: SheetChartHostBridge) {
+  return memo(function UniverEmbeddedChartNode(props: { data?: { chartId?: string } }) {
+    const chartId = props?.data?.chartId;
+    const host = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot);
+    const wrapRef = useRef<HTMLDivElement | null>(null);
+    const svgRef = useRef<SVGSVGElement | null>(null);
+    const [box, setBox] = useState<{ w: number; h: number }>({ w: 480, h: 310 });
+
+    const chart = useMemo(
+      () => (host.wb.charts ?? []).find((c) => c.id === chartId),
+      [host.wb, chartId],
+    );
+
+    useEffect(() => {
+      const el = wrapRef.current;
+      if (!el) return;
+      const updateSize = () => {
+        const r = el.getBoundingClientRect();
+        // Use clientWidth/clientHeight (pre-transform logical px inside Univer scaled FloatDom!)
+        const w = Math.max(240, Math.round(el.clientWidth || r.width || 480));
+        const h = Math.max(180, Math.round(el.clientHeight || r.height || 310));
+        setBox((prev) => (Math.abs(prev.w - w) <= 1 && Math.abs(prev.h - h) <= 1 ? prev : { w, h }));
+      };
+      updateSize();
+      if (typeof ResizeObserver === 'undefined') return;
+      const ro = new ResizeObserver(updateSize);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }, []);
+
+    const dataset = useMemo(
+      () => (chart ? resolveChartDataset(host.wb, chart, host.liveReader) : { categories: [], series: [], hasNonZeroData: false }),
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [chart, host.wb, host.liveReader, host.version],
+    );
+
+    if (!chart) return null;
+
+    const stopDragBubble = (e: React.PointerEvent | React.MouseEvent) => {
+      e.stopPropagation();
+    };
+
+    const handleDownloadPng = async (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (!svgRef.current) return;
+      const base64 = await svgElementToPngBase64(svgRef.current, 2);
+      if (!base64) return;
+      const a = document.createElement('a');
+      a.href = `data:image/png;base64,${base64}`;
+      a.download = `${chart.title || 'chart'}.png`;
+      a.click();
+    };
+
+    const svgWidth = Math.max(220, box.w - 2);
+    const svgHeight = Math.max(140, box.h - 32);
+
+    return (
+      <div
+        ref={wrapRef}
+        className="sheet-embedded-chart-card"
+        data-chart-id={chart.id}
+        data-embedded-excel-chart="true"
+      >
+        <div className="sheet-embedded-chart-bar">
+          <div className="sheet-floating-chart-title">
+            <ChartTypeIcon type={chart.chartType} size={13} />
+            <span>{CHART_TYPE_META[chart.chartType]?.label ?? '图表'}</span>
+            {chart.dataRange && <code>{chart.dataRange}</code>}
+          </div>
+          <div
+            className="sheet-floating-chart-actions"
+            onPointerDown={stopDragBubble}
+            onMouseDown={stopDragBubble}
+          >
+            {host.canEdit && (
+              <div className="sheet-chart-quick-types" title="一键切换图表类型">
+                {QUICK_SWITCH_TYPES.map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    className={chart.chartType === t ? 'active' : ''}
+                    onPointerDown={stopDragBubble}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      host.onUpdateChart({ ...chart, chartType: t });
+                    }}
+                    title={`切换为${CHART_TYPE_META[t].label}`}
+                  >
+                    {CHART_TYPE_META[t].shortLabel}
+                  </button>
+                ))}
+              </div>
+            )}
+            <button
+              type="button"
+              className="chart-icon-btn"
+              onPointerDown={stopDragBubble}
+              onClick={(e) => void handleDownloadPng(e)}
+              title="导出高清 PNG 图片"
+            >
+              <Download size={12} />
+            </button>
+            {host.canEdit && (
+              <>
+                <button
+                  type="button"
+                  className="chart-icon-btn"
+                  onPointerDown={stopDragBubble}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    host.onEditChart(chart);
+                  }}
+                  title="编辑图表配置与数据源"
+                >
+                  <Edit3 size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="chart-icon-btn danger"
+                  onPointerDown={stopDragBubble}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    host.onDeleteChart(chart.id);
+                  }}
+                  title="删除图表（支持 Ctrl+Z 撤销）"
+                >
+                  <Trash2 size={12} />
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+        <div className="sheet-floating-chart-body">
+          <SheetChartSvg
+            chart={chart}
+            dataset={dataset}
+            width={svgWidth}
+            height={svgHeight}
+            interactive
+            svgRef={svgRef}
+          />
+        </div>
+      </div>
+    );
+  });
+}
 
 export interface SheetChartOverlayProps {
   charts: SheetChartConfig[];

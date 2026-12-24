@@ -4,6 +4,18 @@ All notable changes to **Online Edit Office** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-24
+
+### Upgraded — Native Excel Grid-Embedded Charts (1:1 Cell Anchor, Scroll/Zoom/Clip Lockstep & Y-Axis Polish)
+- **Native Univer Grid Embedding (`UniverSheetPane.tsx`, `SheetChartEngine.tsx`, `ChartBuilderModal.tsx`)**:
+  - Replaced viewport-floating chart overlay with **native Univer FloatDom cell-anchored embedding** (`fWorksheet.addFloatDomToRange` + `univerAPI.registerComponent('OnlineOfficeSheetChart')` + reactive `SheetChartHostBridge` store & `ResizeObserver`).
+  - Charts now anchor directly inside Excel grid cells (`anchorRow`, `anchorCol`, `colSpan`, `rowSpan`), scroll in **exact 1:1 pixel lockstep** with worksheet cells, zoom natively with sheet zoom (`50%`–`200%`), clip cleanly underneath frozen rows & headers, and persist native canvas drag/resize directly back to `Y.Doc` and `.xlsx` export anchors.
+- **Smart Non-Overlapping Cell Placement (`packages/shared-schema/src/office-tools.ts`)**:
+  - Added `computeSmartChartAnchor()` (plus optional `anchorCell` in `add_chart` / `update_chart` / `ChartBuilderModal`) so new charts automatically dock in empty columns beside the data table (or neatly below wide tables) without covering data cells or frozen headers, and auto-migrates existing legacy charts into clean grid anchors.
+- **Chart Visual Polish (`SheetChartEngine.tsx`)**:
+  - Fixed mixed-column percentage Y-axis misclassification (`200000000.0%` → `200.00万`), smart-routed dual-axis combo `%` series to the right Y-axis, and staggered adjacent grouped-bar data labels to eliminate horizontal label collisions.
+- **Verified**: `43/43` Vitest tests, `740/740` pure-permissive license check, and live Chromium E2E scroll-lockstep proof (`deltaTop = -360px` exact match on `wheel(0, 360)` with 0 console/network errors).
+
 ## [0.6.0] - 2026-12-24
 
 ### Added & Fixed — WPS-Grade Interactive Excel Chart Engine, Instant Live New-Sheet Sync & Zero-`#VALUE!` AI Guardrails
