@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { HocuspocusProvider } from '@hocuspocus/provider';
 import { createUniver, defaultTheme, LocaleType, mergeLocales } from '@univerjs/presets';
 import { CalculationMode, UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
@@ -23,15 +23,41 @@ import {
   type DocRole,
   type MergeRegion,
   type SheetCellData,
+  type SheetChartConfig,
   type SheetColumnData,
   type SheetRowData,
   UniverYjsModel,
   YDOC_ROOTS,
+  computeSheetAutoFit,
+  formatA1Cell,
 } from '@online-office/shared-schema';
 import * as Y from 'yjs';
-import { AlertTriangle, Download, LayoutTemplate, Plus, Redo2, RefreshCw, Sparkles, Undo2, Upload } from 'lucide-react';
+import {
+  AlertTriangle,
+  BarChart3,
+  Download,
+  Eye,
+  EyeOff,
+  Filter,
+  LayoutTemplate,
+  Maximize2,
+  Pin,
+  Plus,
+  Redo2,
+  RefreshCw,
+  ShieldAlert,
+  Sparkles,
+  Undo2,
+  Upload,
+} from 'lucide-react';
 import { api } from '../api';
 import { fileToBase64, stripExtension } from '../fileUploadUtils';
+import {
+  type LiveCellReader,
+  SheetChartOverlay,
+  renderSheetChartToPngBase64,
+} from './SheetChartEngine';
+import { ChartBuilderModal } from './ChartBuilderModal';
 
 interface PeerCellCursor {
   clientId: number;
@@ -57,6 +83,7 @@ interface UniverSheetPaneProps {
   onOpenTemplates?: () => void;
   onSheetReplaced?: (msg: string) => void;
   onOpenSmartTransform?: () => void;
+  onAskAiWithPrompt?: (prompt: string) => void;
   onSelectionChange?: (sel: { sheetId: string; sheetName: string; rangeA1: string }) => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
@@ -391,6 +418,7 @@ function UniverSheetPaneImpl({
   onOpenTemplates,
   onSheetReplaced,
   onOpenSmartTransform,
+  onAskAiWithPrompt,
   onSelectionChange,
   onNotify,
 }: UniverSheetPaneProps) {
@@ -408,6 +436,22 @@ function UniverSheetPaneImpl({
   const [workerError, setWorkerError] = useState<string | null>(null);
   const [mountNonce, setMountNonce] = useState(0);
   const [peerCursors, setPeerCursors] = useState<PeerCellCursor[]>([]);
+  const [activeSheetId, setActiveSheetId] = useState<string>(() => {
+    try {
+      const snap = new UniverYjsModel(ydoc).toWorkbookSnapshot();
+      return snap.activeSheetId || snap.sheetOrder[0] || 'sheet_01';
+    } catch {
+      return 'sheet_01';
+    }
+  });
+  const [selectionRangeA1, setSelectionRangeA1] = useState<string>('A1');
+  const [wbSnapVersion, setWbSnapVersion] = useState(0);
+  const [chartsVisible, setChartsVisible] = useState(true);
+  const [chartModalOpen, setChartModalOpen] = useState(false);
+  const [editingChart, setEditingChart] = useState<SheetChartConfig | null>(null);
+  const [formulaErrors, setFormulaErrors] = useState<
+    Array<{ sheetId: string; sheetName: string; ref: string; value: string; formula?: string }>
+  >([]);
   const [bootUnlocked, setBootUnlocked] = useState(
     () => dataReady || ydoc.getMap(YDOC_ROOTS.WORKBOOK).has('sheets'),
   );
@@ -653,9 +697,16 @@ function UniverSheetPaneImpl({
         // ignore hidden sheet
       }
     }
+    const resolvedActiveSid =
+      workbook?.getActiveSheet?.()?.getSheetId?.() ??
+      initialActiveSheetId ??
+      model.toWorkbookSnapshot().sheetOrder[0] ??
+      'sheet_01';
+    setActiveSheetId(resolvedActiveSid);
     univerApiRef.current = univerAPI;
     unitIdRef.current = unitId;
     setReady(true);
+    setWbSnapVersion((v) => v + 1);
 
     // 2. Coalesced Outbound Queue: Local Univer Edits -> Y.Doc
     const pendingCellQueue = new Map<
@@ -695,6 +746,9 @@ function UniverSheetPaneImpl({
         }
       }
       pendingCellQueue.clear();
+      if (!disposed) {
+        setWbSnapVersion((v) => v + 1);
+      }
     };
     flushOutboundRef.current = flushOutboundQueue;
 
@@ -789,12 +843,84 @@ function UniverSheetPaneImpl({
       }
     };
 
+    const FORMULA_ERR_RE = /^#(REF!|NAME\?|VALUE!|DIV\/0!|N\/A|NUM!|NULL!|CALC!|SPILL!)$/i;
+    let formulaScanTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scanLiveFormulaErrors = () => {
+      if (disposed) return;
+      try {
+        const snap = model.toWorkbookSnapshot();
+        const found: Array<{ sheetId: string; sheetName: string; ref: string; value: string; formula?: string }> = [];
+        for (const sid of snap.sheetOrder) {
+          const sh = snap.sheets[sid];
+          if (!sh) continue;
+          const liveWs = getCoreWorksheet(sid);
+          for (const [rKey, cols] of Object.entries(sh.cellData)) {
+            const r = Number(rKey);
+            for (const [cKey, cell] of Object.entries(cols)) {
+              const c = Number(cKey);
+              const liveVal = liveWs?.getCell?.(r, c)?.v ?? cell.v;
+              if (typeof liveVal === 'string' && FORMULA_ERR_RE.test(liveVal.trim())) {
+                found.push({
+                  sheetId: sid,
+                  sheetName: sh.name,
+                  ref: formatA1Cell(r, c),
+                  value: liveVal.trim(),
+                  ...(cell.f ? { formula: cell.f } : {}),
+                });
+                if (found.length >= 40) break;
+              }
+            }
+            if (found.length >= 40) break;
+          }
+          if (found.length >= 40) break;
+        }
+        setFormulaErrors(found);
+      } catch {
+        // ignore transient errors during sheet disposal
+      }
+    };
+
+    const scheduleFormulaRefreshAndScan = () => {
+      if (formulaScanTimer) clearTimeout(formulaScanTimer);
+      formulaScanTimer = setTimeout(() => {
+        formulaScanTimer = null;
+        if (disposed) return;
+        setWbSnapVersion((v) => v + 1);
+        scanLiveFormulaErrors();
+      }, 220);
+    };
+
+    // Initial scan once formula engine warms up
+    scheduleFormulaRefreshAndScan();
+
     const cmdDisposable = univerAPI.addEvent(
       univerAPI.Event.CommandExecuted,
       (command: any) => {
         if (disposed) return;
         const cmdId = command?.id;
         if (typeof cmdId !== 'string') return;
+
+        if (cmdId === 'sheet.operation.set-worksheet-active') {
+          const nextSid = String(command?.params?.subUnitId ?? '');
+          if (nextSid) {
+            setActiveSheetId(nextSid);
+            if (onSelectionChange) {
+              const snap = model.toWorkbookSnapshot();
+              const sheetName = snap.sheets[nextSid]?.name ?? nextSid;
+              onSelectionChange({ sheetId: nextSid, sheetName, rangeA1: 'A1' });
+            }
+          }
+          return;
+        }
+
+        if (
+          cmdId === 'formula.mutation.set-formula-calculation-result' ||
+          cmdId === 'formula.mutation.set-formula-calculation-notification'
+        ) {
+          scheduleFormulaRefreshAndScan();
+          return;
+        }
 
         if (cmdId === 'sheet.operation.set-selections') {
           const sel = command?.params?.selections?.[0]?.range;
@@ -807,6 +933,8 @@ function UniverSheetPaneImpl({
                 ? startRef
                 : `${startRef}:${colIndexToLetters(endCol)}${endRow + 1}`;
             const sheetId = String(command?.params?.subUnitId ?? 'sheet_01');
+            setActiveSheetId(sheetId);
+            setSelectionRangeA1(rangeA1);
             if (provider?.awareness) {
               provider.awareness.setLocalStateField('sheetCursor', {
                 sheetId,
@@ -1059,6 +1187,10 @@ function UniverSheetPaneImpl({
     let rafId: number | null = null;
     const pendingRemoteKeys = new Map<string, Set<string>>();
     let needsFullStructuralSync = false;
+    let pendingLocalAiTrigger = false;
+    const appliedFilterSignatures = new Map<string, string>();
+    const appliedCfSignatures = new Map<string, string>();
+    const appliedNoteSignatures = new Map<string, string>();
 
     const syncStylesIntoUniver = (styles?: Record<string, Record<string, unknown>>) => {
       if (!styles) return;
@@ -1099,6 +1231,8 @@ function UniverSheetPaneImpl({
 
       const doFullSync = needsFullStructuralSync;
       needsFullStructuralSync = false;
+      const wasLocalAi = pendingLocalAiTrigger;
+      pendingLocalAiTrigger = false;
       const batchKeys = new Map<string, string[]>();
       pendingRemoteKeys.forEach((set, sid) => {
         if (set.size > 0) batchKeys.set(sid, Array.from(set));
@@ -1106,6 +1240,7 @@ function UniverSheetPaneImpl({
       pendingRemoteKeys.clear();
 
       isRemoteSyncing = true;
+      let wroteAnyFormula = false;
       try {
         const snapForStyles = workbookRoot.get('styles');
         if (snapForStyles && typeof snapForStyles === 'object') {
@@ -1159,6 +1294,7 @@ function UniverSheetPaneImpl({
                   appliedCells.set(appKey, sig);
                   if (!deltaMatrix[r]) deltaMatrix[r] = {};
                   deltaMatrix[r][c] = formatCellForUniverMutation(cell);
+                  if (cell.f) wroteAnyFormula = true;
                 }
                 changeCount++;
               }
@@ -1172,18 +1308,49 @@ function UniverSheetPaneImpl({
               });
             }
           }
+          if (wroteAnyFormula && !disposed) {
+            try {
+              await univerAPI.executeCommand(
+                'formula.mutation.set-trigger-formula-calculation-start',
+                { commands: [], forceCalculation: true },
+                { onlyLocal: true },
+              );
+            } catch {
+              // ignore
+            }
+          }
+          if (!disposed) {
+            setWbSnapVersion((v) => v + 1);
+            scheduleFormulaRefreshAndScan();
+          }
           return;
         }
 
-        // Structural fallback (row/col insert/delete, merges, styles, sheet list, or Undo/Redo)
+        // Structural fallback (row/col insert/delete, merges, styles, sheet list, charts, resources, or Undo/Redo)
         rebuildAllAxisCaches();
         const snap = model.toWorkbookSnapshot();
         syncStylesIntoUniver(snap.styles);
 
         const activeWb = univerAPI.getActiveWorkbook?.();
+        const prevActiveSid: string | undefined = activeWb?.getActiveSheet?.()?.getSheetId?.();
         const remoteSheetSet = new Set(snap.sheetOrder);
+        const newlyInsertedSids: string[] = [];
 
-        // 1. Insert any newly added sheets and sync tab renames
+        // Parse sheet-scoped plugin resources for live replay (AutoFilter / CF / Notes)
+        const resourceMap = new Map<string, Record<string, any>>();
+        for (const res of snap.resources ?? []) {
+          try {
+            const parsed = JSON.parse(res.data);
+            if (parsed && typeof parsed === 'object') resourceMap.set(res.name, parsed);
+          } catch {
+            // ignore malformed plugin payload
+          }
+        }
+        const filterRes = resourceMap.get('SHEET_FILTER_PLUGIN') ?? {};
+        const cfRes = resourceMap.get('SHEET_CONDITIONAL_FORMATTING_PLUGIN') ?? {};
+        const noteRes = resourceMap.get('SHEET_NOTE_PLUGIN') ?? {};
+
+        // 1. Insert any newly added sheets via FWorkbook.insertSheet (runs mergeWorksheetSnapshotWithDefault + SheetBar refresh!)
         for (const sid of snap.sheetOrder) {
           if (disposed) break;
           const sheetView = snap.sheets[sid];
@@ -1192,19 +1359,40 @@ function UniverSheetPaneImpl({
           const existingSheet = activeWb?.getSheetBySheetId?.(sid);
           if (activeWb && !existingSheet) {
             try {
-              await univerAPI.executeCommand('sheet.mutation.insert-sheet', {
-                unitId,
-                index: snap.sheetOrder.indexOf(sid),
-                sheet: {
-                  id: sid,
-                  name: sheetView.name,
-                  rowCount: Math.max(120, sheetView.rowCount),
-                  columnCount: Math.max(26, sheetView.columnCount),
-                  cellData: {},
-                },
-              });
-            } catch {
-              // ignore if sheet already exists
+              const targetIdx = snap.sheetOrder.indexOf(sid);
+              if (typeof activeWb.insertSheet === 'function') {
+                activeWb.insertSheet(sheetView.name, {
+                  index: targetIdx,
+                  sheet: {
+                    id: sid,
+                    name: sheetView.name,
+                    rowCount: Math.max(120, sheetView.rowCount),
+                    columnCount: Math.max(26, sheetView.columnCount),
+                    defaultColumnWidth: sheetView.defaultColumnWidth ?? 116,
+                    defaultRowHeight: sheetView.defaultRowHeight ?? 26,
+                    mergeData: [],
+                    cellData: {},
+                  },
+                });
+              } else {
+                await univerAPI.executeCommand('sheet.command.insert-sheet', {
+                  unitId,
+                  index: targetIdx,
+                  sheet: {
+                    id: sid,
+                    name: sheetView.name,
+                    rowCount: Math.max(120, sheetView.rowCount),
+                    columnCount: Math.max(26, sheetView.columnCount),
+                    defaultColumnWidth: sheetView.defaultColumnWidth ?? 116,
+                    defaultRowHeight: sheetView.defaultRowHeight ?? 26,
+                    mergeData: [],
+                    cellData: {},
+                  },
+                });
+              }
+              newlyInsertedSids.push(sid);
+            } catch (insErr) {
+              console.warn('[univer-bridge] insertSheet replay warning:', insErr);
             }
           } else if (existingSheet) {
             const currentName =
@@ -1352,6 +1540,7 @@ function UniverSheetPaneImpl({
                 appliedCells.set(key, sig);
                 if (!deltaMatrix[r]) deltaMatrix[r] = {};
                 deltaMatrix[r][c] = formatCellForUniverMutation(cell);
+                if (cell.f) wroteAnyFormula = true;
                 changeCount++;
               }
             }
@@ -1377,6 +1566,102 @@ function UniverSheetPaneImpl({
               cellValue: deltaMatrix,
             });
           }
+
+          // 5b. Live replay AutoFilter, Conditional Formatting & Cell Notes via Univer Facade
+          const fSheet = activeWb?.getSheetBySheetId?.(sid);
+          if (fSheet) {
+            const nextFilterSig = JSON.stringify(filterRes[sid]?.ref ?? null);
+            if (appliedFilterSignatures.get(sid) !== nextFilterSig) {
+              appliedFilterSignatures.set(sid, nextFilterSig);
+              try {
+                const existingFilter = fSheet.getFilter?.();
+                if (existingFilter) existingFilter.remove?.();
+                const ref = filterRes[sid]?.ref;
+                if (ref && typeof fSheet.getRange === 'function') {
+                  const rCount = Math.max(1, Number(ref.endRow) - Number(ref.startRow) + 1);
+                  const cCount = Math.max(1, Number(ref.endColumn) - Number(ref.startColumn) + 1);
+                  fSheet.getRange(Number(ref.startRow), Number(ref.startColumn), rCount, cCount)?.createFilter?.();
+                }
+              } catch {
+                // ignore filter replay race
+              }
+            }
+
+            const nextCfSig = JSON.stringify(cfRes[sid] ?? []);
+            if (appliedCfSignatures.get(sid) !== nextCfSig && Array.isArray(cfRes[sid]) && cfRes[sid].length > 0) {
+              appliedCfSignatures.set(sid, nextCfSig);
+              try {
+                fSheet.clearConditionalFormatRules?.();
+                for (const item of cfRes[sid]) {
+                  const ranges = Array.isArray(item?.ranges) ? item.ranges : [];
+                  const rule = item?.rule;
+                  if (!rule || ranges.length === 0 || typeof fSheet.newConditionalFormattingRule !== 'function') continue;
+                  const builder = fSheet.newConditionalFormattingRule() as any;
+                  const gridRanges = ranges.map((rg: any) =>
+                    fSheet.getRange(
+                      Number(rg.startRow),
+                      Number(rg.startColumn),
+                      Math.max(1, Number(rg.endRow) - Number(rg.startRow) + 1),
+                      Math.max(1, Number(rg.endColumn) - Number(rg.startColumn) + 1),
+                    )?.getRange?.(),
+                  ).filter(Boolean);
+                  if (gridRanges.length === 0) continue;
+                  builder.setRanges?.(gridRanges);
+                  if (rule.type === 'dataBar') {
+                    builder.setDataBar?.({
+                      min: rule.config?.min ?? { type: 'min' },
+                      max: rule.config?.max ?? { type: 'max' },
+                      isGradient: true,
+                      positiveColor: rule.config?.positiveColor ?? '#3B82F6',
+                      nativeColor: rule.config?.nativeColor ?? '#EF4444',
+                    });
+                  } else if (rule.type === 'colorScale' && Array.isArray(rule.config)) {
+                    builder.setColorScale?.(rule.config);
+                  } else if (rule.type === 'highlightCell') {
+                    if (rule.subType === 'text') {
+                      builder.whenTextContains?.(String(rule.value ?? ''));
+                    } else if (rule.operator === 'greaterThan') {
+                      builder.whenNumberGreaterThan?.(Number(rule.value ?? 0));
+                    } else if (rule.operator === 'lessThan') {
+                      builder.whenNumberLessThan?.(Number(rule.value ?? 0));
+                    } else if (rule.operator === 'between' && Array.isArray(rule.value)) {
+                      builder.whenNumberBetween?.(Number(rule.value[0] ?? 0), Number(rule.value[1] ?? 100));
+                    } else {
+                      builder.whenNumberEqualTo?.(Number(rule.value ?? 0));
+                    }
+                    if (rule.style?.bg?.rgb) builder.setBackground?.(rule.style.bg.rgb);
+                    if (rule.style?.cl?.rgb) builder.setFontColor?.(rule.style.cl.rgb);
+                    if (rule.style?.bl) builder.setBold?.(true);
+                  }
+                  const built = builder.build?.();
+                  if (built) fSheet.addConditionalFormattingRule?.(built);
+                }
+              } catch {
+                // ignore CF replay race
+              }
+            }
+
+            const nextNoteSig = JSON.stringify(noteRes[sid] ?? {});
+            if (appliedNoteSignatures.get(sid) !== nextNoteSig && noteRes[sid] && typeof noteRes[sid] === 'object') {
+              appliedNoteSignatures.set(sid, nextNoteSig);
+              try {
+                for (const [rKey, cols] of Object.entries(noteRes[sid])) {
+                  for (const [cKey, nObj] of Object.entries(cols as Record<string, any>)) {
+                    if (typeof nObj?.note === 'string' && nObj.note) {
+                      fSheet.getRange?.(Number(rKey), Number(cKey), 1, 1)?.createOrUpdateNote?.({
+                        note: nObj.note,
+                        width: nObj.width ?? 220,
+                        height: nObj.height ?? 96,
+                        show: false,
+                      });
+                    }
+                  }
+                }
+              } catch {
+                // ignore note replay race
+              }
+            }
+          }
         }
 
         // 6. Remove deleted sheets from local Univer instance
@@ -1396,6 +1681,53 @@ function UniverSheetPaneImpl({
             }
           }
         }
+
+        // 7. Activate newly AI-created sheet immediately so user sees the new tab & data without switching files!
+        if (activeWb && newlyInsertedSids.length > 0) {
+          const targetSid = wasLocalAi
+            ? newlyInsertedSids[newlyInsertedSids.length - 1]
+            : prevActiveSid && remoteSheetSet.has(prevActiveSid)
+              ? prevActiveSid
+              : newlyInsertedSids[newlyInsertedSids.length - 1];
+          try {
+            activeWb.setActiveSheet?.(targetSid);
+            setActiveSheetId(targetSid);
+            if (onSelectionChange && snap.sheets[targetSid]) {
+              onSelectionChange({
+                sheetId: targetSid,
+                sheetName: snap.sheets[targetSid].name,
+                rangeA1: 'A1',
+              });
+            }
+          } catch {
+            // ignore activation race
+          }
+        } else if (activeWb && prevActiveSid && !remoteSheetSet.has(prevActiveSid) && snap.sheetOrder[0]) {
+          try {
+            activeWb.setActiveSheet?.(snap.sheetOrder[0]);
+            setActiveSheetId(snap.sheetOrder[0]);
+          } catch {
+            // ignore
+          }
+        }
+
+        // 8. Force immediate formula recalculation when AI/remote inserted sheets or wrote formulas
+        if ((wroteAnyFormula || newlyInsertedSids.length > 0) && !disposed) {
+          try {
+            await univerAPI.executeCommand(
+              'formula.mutation.set-trigger-formula-calculation-start',
+              { commands: [], forceCalculation: true },
+              { onlyLocal: true },
+            );
+          } catch {
+            // ignore
+          }
+        }
+
+        if (!disposed) {
+          setWbSnapVersion((v) => v + 1);
+          scheduleFormulaRefreshAndScan();
+        }
       } catch (err) {
         if (!disposed) {
           console.warn('[univer-bridge] remote delta replay warning:', err);
@@ -1407,6 +1739,9 @@ function UniverSheetPaneImpl({
 
     const handleDeepChange = (events: Y.YEvent<any>[], tx: Y.Transaction) => {
       if (disposed || tx.origin === 'local-univer') return;
+      if (tx.origin === 'local-smart-transform') {
+        pendingLocalAiTrigger = true;
+      }
       for (const ev of events) {
         if (
           ev instanceof Y.YMapEvent &&
@@ -1435,17 +1770,55 @@ function UniverSheetPaneImpl({
 
     workbookRoot.observeDeep(handleDeepChange);
 
+    // Bridge live Univer evaluated formula values & errors to SmartTransformDrawer before calling AI
+    const onCollectLiveEval = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        evaluatedCells?: Array<{ sheetId: string; row: number; col: number; v: string | number | boolean }>;
+        formulaErrors?: Array<{ sheetName: string; ref: string; value: string; formula?: string }>;
+      }>).detail;
+      if (!detail || disposed) return;
+      flushOutboundQueue();
+      const snap = model.toWorkbookSnapshot();
+      const evaluatedCells: Array<{ sheetId: string; row: number; col: number; v: string | number | boolean }> = [];
+      const errs: Array<{ sheetName: string; ref: string; value: string; formula?: string }> = [];
+      for (const sid of snap.sheetOrder) {
+        const sh = snap.sheets[sid];
+        if (!sh) continue;
+        const liveWs = getCoreWorksheet(sid);
+        if (!liveWs) continue;
+        for (const [rKey, cols] of Object.entries(sh.cellData)) {
+          const r = Number(rKey);
+          for (const [cKey, cell] of Object.entries(cols)) {
+            if (!cell.f) continue;
+            const c = Number(cKey);
+            const liveVal = liveWs.getCell?.(r, c)?.v;
+            if (typeof liveVal === 'number' || typeof liveVal === 'string' || typeof liveVal === 'boolean') {
+              evaluatedCells.push({ sheetId: sid, row: r, col: c, v: liveVal });
+              if (typeof liveVal === 'string' && FORMULA_ERR_RE.test(liveVal.trim())) {
+                errs.push({ sheetName: sh.name, ref: formatA1Cell(r, c), value: liveVal.trim(), formula: cell.f });
+              }
+            }
+          }
+        }
+      }
+      detail.evaluatedCells = evaluatedCells;
+      detail.formulaErrors = errs;
+    };
+
     const onBeforeUnload = () => flushOutboundQueue();
     const onGlobalFlush = () => flushOutboundQueue();
     window.addEventListener('beforeunload', onBeforeUnload);
     window.addEventListener('office:flush-pending', onGlobalFlush);
+    window.addEventListener('office:collect-sheet-live-eval', onCollectLiveEval);
 
     return () => {
       disposed = true;
       univerApiRef.current = null;
       flushOutboundRef.current = null;
+      if (formulaScanTimer) clearTimeout(formulaScanTimer);
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('office:flush-pending', onGlobalFlush);
+      window.removeEventListener('office:collect-sheet-live-eval', onCollectLiveEval);
       flushOutboundQueue();
       if (rafId !== null) cancelAnimationFrame(rafId);
       workbookRoot.unobserveDeep(handleDeepChange);
@@ -1471,12 +1844,138 @@ function UniverSheetPaneImpl({
     };
   }, [ydoc, bootUnlocked, mountNonce]);
 
+  const liveWbSnapshot = useMemo(
+    () => new UniverYjsModel(ydoc).toWorkbookSnapshot(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [ydoc, wbSnapVersion],
+  );
+
+  const liveCellReader = useCallback<LiveCellReader>((sheetId, row, col) => {
+    const rawWs = univerApiRef.current?.getActiveWorkbook?.()?.getSheetBySheetId?.(sheetId)?.getSheet?.();
+    return rawWs?.getCell?.(row, col)?.v;
+  }, []);
+
+  const effectiveActiveSheetId =
+    liveWbSnapshot.sheets[activeSheetId] ? activeSheetId : liveWbSnapshot.sheetOrder[0] ?? 'sheet_01';
+
+  const activeSheetCharts = useMemo(
+    () => (liveWbSnapshot.charts ?? []).filter((ch) => ch.sheetId === effectiveActiveSheetId),
+    [liveWbSnapshot, effectiveActiveSheetId],
+  );
+
+  const handleSaveChart = useCallback(
+    (chartDraft: Omit<SheetChartConfig, 'id'> & { id?: string }) => {
+      if (!canEdit) return;
+      flushOutboundRef.current?.();
+      const model = new UniverYjsModel(ydoc);
+      const saved = model.upsertChart(chartDraft, 'local-smart-transform');
+      setChartsVisible(true);
+      setWbSnapVersion((v) => v + 1);
+      onNotify?.(`已${chartDraft.id ? '更新' : '插入'}图表「${saved.title}」（实时联动公式，支持 Ctrl+Z 撤销）`, 'success');
+    },
+    [canEdit, ydoc, onNotify],
+  );
+
+  const handleDeleteChart = useCallback(
+    (chartId: string) => {
+      if (!canEdit) return;
+      const model = new UniverYjsModel(ydoc);
+      if (model.deleteChart(chartId, 'local-smart-transform')) {
+        setWbSnapVersion((v) => v + 1);
+        onNotify?.('已删除图表（可按 Ctrl+Z 撤销）', 'info');
+      }
+    },
+    [canEdit, ydoc, onNotify],
+  );
+
+  const handleAutoFitActiveSheet = () => {
+    if (!canEdit) return;
+    flushOutboundRef.current?.();
+    const model = new UniverYjsModel(ydoc);
+    const snap = model.toWorkbookSnapshot();
+    const sh = snap.sheets[effectiveActiveSheetId];
+    if (!sh) return;
+    const fit = computeSheetAutoFit(sh, snap.styles, { columns: true, rows: true });
+    ydoc.transact(() => {
+      if (fit.colUpdates.length > 0) model.setColumnData(sh.id, fit.colUpdates, 'local-smart-transform');
+      if (fit.rowUpdates.length > 0) model.setRowData(sh.id, fit.rowUpdates, 'local-smart-transform');
+    }, 'local-smart-transform');
+    onNotify?.(`已自适应优化「${sh.name}」列宽（${fit.colUpdates.length} 列）与行高（${fit.rowUpdates.length} 行）`, 'success');
+  };
+
+  const handleToggleFreezeHeader = () => {
+    if (!canEdit) return;
+    flushOutboundRef.current?.();
+    const model = new UniverYjsModel(ydoc);
+    const snap = model.toWorkbookSnapshot();
+    const sh = snap.sheets[effectiveActiveSheetId];
+    if (!sh) return;
+    const currentlyFrozen = Boolean(sh.freeze && (sh.freeze.ySplit > 0 || sh.freeze.xSplit > 0));
+    model.setFreeze(
+      sh.id,
+      currentlyFrozen ? null : { xSplit: 0, ySplit: 1, startRow: 1, startColumn: 0 },
+      'local-smart-transform',
+    );
+    onNotify?.(currentlyFrozen ? `已取消「${sh.name}」冻结窗格` : `已冻结「${sh.name}」首行表头`, 'info');
+  };
+
+  const handleToggleAutoFilter = () => {
+    if (!canEdit) return;
+    flushOutboundRef.current?.();
+    const model = new UniverYjsModel(ydoc);
+    const snap = model.toWorkbookSnapshot();
+    const sh = snap.sheets[effectiveActiveSheetId];
+    if (!sh) return;
+    const filterEntry = (snap.resources ?? []).find((r) => r.name === 'SHEET_FILTER_PLUGIN');
+    let parsed: Record<string, any> = {};
+    if (filterEntry) {
+      try {
+        parsed = JSON.parse(filterEntry.data);
+      } catch {
+        parsed = {};
+      }
+    }
+    if (parsed[sh.id]?.ref) {
+      model.upsertPluginResource(
+        'SHEET_FILTER_PLUGIN',
+        (cur) => {
+          const next = { ...cur };
+          delete next[sh.id];
+          return next;
+        },
+        'local-smart-transform',
+      );
+      onNotify?.(`已关闭「${sh.name}」自动筛选`, 'info');
+      return;
+    }
+    const rows = Object.keys(sh.cellData).map(Number).filter(Number.isFinite);
+    if (rows.length === 0) {
+      onNotify?.('当前工作表暂无数据，无法启用自动筛选', 'warning');
+      return;
+    }
+    const startRow = Math.min(...rows);
+    const endRow = Math.max(...rows);
+    let maxCol = 0;
+    for (const r of rows) {
+      for (const c of Object.keys(sh.cellData[r] ?? {}).map(Number)) {
+        if (Number.isFinite(c) && c > maxCol) maxCol = c;
+      }
+    }
+    const ref = { startRow, endRow, startColumn: 0, endColumn: maxCol };
+    model.upsertPluginResource(
+      'SHEET_FILTER_PLUGIN',
+      (cur) => ({ ...cur, [sh.id]: { ref, filterColumns: [], cachedFilteredOut: [] } }),
+      'local-smart-transform',
+    );
+    onNotify?.(`已为「${sh.name}」数据区启用表头自动筛选`, 'success');
+  };
+
   const handleInsertSampleRow = () => {
     if (!canEdit) return;
     flushOutboundRef.current?.();
     const model = new UniverYjsModel(ydoc);
     const snap = model.toWorkbookSnapshot();
-    const targetSheetId = snap.sheetOrder[0] ?? 'sheet_01';
+    const targetSheetId = snap.sheets[effectiveActiveSheetId] ? effectiveActiveSheetId : snap.sheetOrder[0] ?? 'sheet_01';
     const sheet = snap.sheets[targetSheetId];
     const existingRows = sheet ? Object.keys(sheet.cellData).map(Number) : [];
     const nextRow = existingRows.length > 0 ? Math.max(...existingRows) + 1 : 0;
@@ -1682,6 +2181,29 @@ function UniverSheetPaneImpl({
               }
             } catch {
               // ignore non-critical image anchor failure
+            }
+          }
+        }
+
+        // Export interactive Sheet Charts as crisp 2x Retina PNG images anchored cleanly in Excel!
+        const sheetCharts = (snap.charts ?? []).filter((ch) => ch.sheetId === sid);
+        if (sheetCharts.length > 0) {
+          const usedRowsArr = Object.keys(sheetView.cellData).map(Number).filter(Number.isFinite);
+          const baseRowAnchor = usedRowsArr.length > 0 ? Math.max(...usedRowsArr) + 2 : 2;
+          for (let ci = 0; ci < sheetCharts.length; ci++) {
+            const ch = sheetCharts[ci];
+            const base64 = await renderSheetChartToPngBase64(snap, ch, liveCellReader);
+            if (!base64) continue;
+            try {
+              const imgId = wb.addImage({ base64, extension: 'png' });
+              const colOffset = (ci % 2) * 7;
+              const rowOffset = baseRowAnchor + Math.floor(ci / 2) * 16;
+              ws.addImage(imgId, {
+                tl: { col: colOffset, row: rowOffset },
+                ext: { width: Math.max(360, ch.w || 480), height: Math.max(240, ch.h || 300) },
+              } as any);
+            } catch {
+              // ignore non-critical chart embed failure
             }
           }
         }
@@ -1920,20 +2442,71 @@ function UniverSheetPaneImpl({
             <div className="toolbar-divider" />
             <button
               className="btn btn-ghost btn-sm"
-              onClick={handleInsertSampleRow}
+              onClick={() => {
+                setEditingChart(null);
+                setChartModalOpen(true);
+              }}
+              title="插入柱状图 / 折线图 / 饼图 / 环形图 / 柱折组合图 / 散点图（实时联动公式）"
             >
-              <Plus size={14} /> 追加公式行
+              <BarChart3 size={14} /> 插入图表{activeSheetCharts.length > 0 ? ` (${activeSheetCharts.length})` : ''}
+            </button>
+            {activeSheetCharts.length > 0 && (
+              <button
+                className={`btn btn-ghost btn-sm${chartsVisible ? ' active-chip' : ''}`}
+                onClick={() => setChartsVisible((v) => !v)}
+                title={chartsVisible ? '暂时隐藏图表浮层方便编辑底层单元格' : '显示当前工作表的全部图表'}
+              >
+                {chartsVisible ? <Eye size={14} /> : <EyeOff size={14} />}
+                {chartsVisible ? '显隐图表' : `显示图表(${activeSheetCharts.length})`}
+              </button>
+            )}
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={handleAutoFitActiveSheet}
+              title="一键按中英文内容自适应调整当前表列宽与换行行高（支持 Ctrl+Z）"
+            >
+              <Maximize2 size={14} /> 自适应宽/高
+            </button>
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={handleToggleFreezeHeader}
+              title="一键冻结 / 取消冻结首行表头"
+            >
+              <Pin size={14} /> 冻结首行
+            </button>
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={handleToggleAutoFilter}
+              title="为当前数据区开启 / 关闭表头自动筛选"
+            >
+              <Filter size={14} /> 自动筛选
+            </button>
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={handleInsertSampleRow}
+              title="快速追加一行带 SUM 活公式的示例数据"
+            >
+              <Plus size={14} /> 追加行
             </button>
             {onOpenSmartTransform && (
               <button
                 className="btn btn-ghost btn-sm"
                 onClick={onOpenSmartTransform}
-                title="智能清洗数据、一键补齐汇总公式或调用本地 AI 建议"
+                title="智能分析、自动建表/写活公式/画图表或一键诊断公式错误"
               >
-                <Sparkles size={14} /> 智能助手
+                <Sparkles size={14} /> AI 助手
               </button>
             )}
           </>
+        )}
+        {!canEdit && activeSheetCharts.length > 0 && (
+          <button
+            className="btn btn-ghost btn-sm"
+            onClick={() => setChartsVisible((v) => !v)}
+          >
+            {chartsVisible ? <Eye size={14} /> : <EyeOff size={14} />}
+            {chartsVisible ? `图表 (${activeSheetCharts.length})` : `显示图表 (${activeSheetCharts.length})`}
+          </button>
         )}
         {onOpenTemplates && (
           <button
@@ -1944,10 +2517,30 @@ function UniverSheetPaneImpl({
             <LayoutTemplate size={14} /> 模板库
           </button>
         )}
-        <span className={`sheet-status-chip ${ready ? 'ready' : ''}`}>
-          <span className="sheet-status-dot" />
-          {ready ? '公式引擎与实时协同已就绪' : '正在初始化表格引擎…'}
-        </span>
+        {formulaErrors.length > 0 ? (
+          <button
+            type="button"
+            className="sheet-formula-error-chip"
+            onClick={() => {
+              const sample = formulaErrors
+                .slice(0, 6)
+                .map((e) => `${e.sheetName}!${e.ref}=${e.value}${e.formula ? `(${e.formula})` : ''}`)
+                .join('，');
+              const prompt = `检测到当前工作簿存在 ${formulaErrors.length} 处公式错误（例如：${sample}）。请检查根因（特别排查 IFERROR 返回文本 "-" 参与减法导致 #VALUE! 或除零/引用错误），并将所有错误公式修复为规范的数值活公式与数字格式。`;
+              if (onAskAiWithPrompt) onAskAiWithPrompt(prompt);
+              else onOpenSmartTransform?.();
+            }}
+            title="点击让 AI 自动诊断并一键修复公式错误"
+          >
+            <ShieldAlert size={13} />
+            发现 {formulaErrors.length} 处公式错误 · AI 一键修复
+          </button>
+        ) : (
+          <span className={`sheet-status-chip ${ready ? 'ready' : ''}`}>
+            <span className="sheet-status-dot" />
+            {ready ? '公式引擎与协同已就绪' : '正在初始化表格引擎…'}
+          </span>
+        )}
 
         {peerCursors.length > 0 && (
           <div className="sheet-peer-cursors" title="点击跳转到协作者当前编辑的单元格">
@@ -2023,7 +2616,38 @@ function UniverSheetPaneImpl({
         </div>
       )}
 
-      <div className="univer-canvas-host" ref={containerRef} />
+      <div className="univer-stage-wrapper">
+        <div className="univer-canvas-host" ref={containerRef} />
+        <SheetChartOverlay
+          charts={activeSheetCharts}
+          wb={liveWbSnapshot}
+          liveReader={liveCellReader}
+          dataVersion={wbSnapVersion}
+          visible={chartsVisible}
+          canEdit={canEdit}
+          onUpdateChart={handleSaveChart}
+          onEditChart={(ch) => {
+            setEditingChart(ch);
+            setChartModalOpen(true);
+          }}
+          onDeleteChart={handleDeleteChart}
+        />
+      </div>
+
+      {chartModalOpen && (
+        <ChartBuilderModal
+          wb={liveWbSnapshot}
+          activeSheetId={effectiveActiveSheetId}
+          defaultRangeA1={selectionRangeA1}
+          editingChart={editingChart}
+          liveReader={liveCellReader}
+          onSave={handleSaveChart}
+          onClose={() => {
+            setChartModalOpen(false);
+            setEditingChart(null);
+          }}
+        />
+      )}
     </div>
   );
 }

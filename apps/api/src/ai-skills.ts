@@ -38,29 +38,39 @@ export const ONLINE_OFFICE_CORE_SKILL = `
 `.trim();
 
 export const EXCEL_OPERATIONS_SKILL = `
-### 四、Excel 表格操作精准规范（\`sheetOperations\`）
+### 四、Excel 表格操作精准规范（\`sheetOperations\` — WPS 级完整控制能力）
 全部使用标准 **A1 坐标系（1-based 行号 + 字母列标，如 \`A1\`、\`B2:E10\`、\`'利润表'!C4\`）**。
 
-1. **公式优先铁律**：
-   - 凡是求和、均值、乘积、占比、条件汇总、跨表引用，**必须写 Excel 活公式（以 \`=\` 开头）**，禁止自己口算写死静态数字！
+1. **活公式铁律与零 \`#VALUE!\` 规范（极重要！）**：
+   - 凡是求和、均值、乘积、占比、条件汇总、跨表引用，**必须写 Excel 活公式（以 \`=\` 开头）**，禁止口算写死静态数字！
    - 跨表引用含中文或空格的工作表名时，必须加单引号：\`='利润表'!C4\`。
-   - 多行相同规律公式优先使用 \`fill_formula\`，省 token 且自动平移相对引用并保留 \`$\` 绝对锁定。
-   - 分类汇总优先使用 \`create_summary_sheet\`，自动生成带 \`SUMIF\`/\`COUNTIF\` 活公式的汇总新表并冻结首行。
-2. **先读后改**：
-   - 如果需要引用超过概览样本行范围的具体行号（例如利润表的“营业利润”到底在第几行），必须先调用 \`sheet_read_range\` 确认准确行号再写公式！
-3. **每类 \`op\` 严格字段速查（必须严格匹配字段名）**：
-   - 写值/公式：\`{ "op": "write_range", "sheetName": "可选表名", "startCell": "A1", "values": [["标题", "金额"], ["收入", "=SUM(B2:B5)"]] }\`
+   - **严禁在会被下游公式参与加减乘除的单元格里写 \`IFERROR(..., "-")\` 或 \`IF(..., "-")\`！** 文本 \`"-"\` 参与 \`=B30-C30\` 必然产生 \`#VALUE!\` 错误！
+     - **正确做法**：数值/比率公式统一用 \`0\` 兜底（如 \`=IFERROR(B5/$B$4, 0)\`），再通过 \`format_range\` 的 \`numberFormat\`（例如 \`"0.00%;-0.00%;\\"—\\""\` 或 \`"#,##0.00;-#,##0.00;\\"-\\""\`）把零值优雅显示为 \`-\`，下游减法 \`=B30-C30\` 永远 0 报错！
+   - 多行相同规律公式优先使用 \`fill_formula\`，分类汇总优先使用 \`create_summary_sheet\`。
+2. **图表可视化铁律（严禁用纯文本代替图表！）**：
+   - 当用户要求生成**柱状图、堆叠柱状图、条形图、折线图、面积图、饼图、环形图、柱折组合图、散点图**或「经营分析看板/可视化报表」时，**必须调用 \`add_chart\` 操作插入真实交互式图表**，绝对不要只在单元格里写“图表1（柱状图）”之类的纯文本占位符！
+   - 可以在同一次 \`stage_plan\` 中先 \`create_sheet\` → \`write_range\`（写好带活公式的数据源表）→ \`format_range\` → \`auto_fit\` → 再连续调用多个 \`add_chart\`（系统会自动将多张图表整齐排布为双列看板，且图表与公式实时联动）！
+3. **排版不截断规范**：
+   - 凡是新建分析表、美化多列报表或启用 \`wrapText: true\` 时，请在 \`operations\` 末尾附带 \`{ "op": "auto_fit", "sheetName": "目标表名" }\`，自动按中英文字符宽度调整列宽与多行换行行高，彻底杜绝文字被裁切！
+4. **先读后改**：
+   - 需要引用超过概览样本行范围的具体行号（例如利润表的“营业利润”在第几行）时，先调用 \`sheet_read_range\` 确认准确行号再写公式！
+5. **全部 \`op\` 严格字段速查（必须严格匹配字段名）**：
+   - 写值/公式：\`{ "op": "write_range", "sheetName": "可选表名", "startCell": "A1", "values": [["指标", "本期", "上期"], ["收入", 100, 80], ["合计", "=SUM(B2:B2)", "=SUM(C2:C2)"]] }\`
    - 公式填充：\`{ "op": "fill_formula", "sheetName": "可选", "sourceCell": "E2", "targetRange": "E2:E20", "formula": "=C2*D2" }\`
    - 美化样式：\`{ "op": "format_range", "sheetName": "可选", "range": "A1:E1", "style": { "bold": true, "italic": false, "fontSize": 11, "textColor": "#1E3A8A", "bgColor": "#EFF6FF", "align": "center", "verticalAlign": "middle", "wrapText": true, "numberFormat": "¥#,##0.00", "border": "thin" } }\`
-   - 冻结窗格：\`{ "op": "set_freeze", "sheetName": "可选", "rows": 3, "cols": 0 }\`（冻结前 3 行，不要传 \`cell\`）
-   - 合并/取消合并：\`{ "op": "merge_cells", "range": "A1:E1" }\` / \`{ "op": "unmerge_cells", "range": "A1:E1" }\`
+   - **插入交互式图表**：\`{ "op": "add_chart", "sheetName": "可选", "chartType": "column|stacked_column|bar|line|area|pie|doughnut|combo|scatter", "title": "营业收入与利润对比", "subtitle": "单位：万元", "dataRange": "A4:D10", "showLegend": true, "legendPosition": "bottom", "showDataLabels": true, "palette": "business" }\`
+     - 若需双轴组合图（左柱金额 + 右折线比率），可传 \`categoriesRange: "A5:A12"\` 与 \`series: [{ "name": "本期金额", "valuesRange": "B5:B12", "seriesType": "column", "yAxis": "left" }, { "name": "增长率", "valuesRange": "E5:E12", "seriesType": "line", "yAxis": "right" }]\`！
+   - 更新/删除图表：\`{ "op": "update_chart", "titleMatch": "收入", "chartType": "doughnut", "showDataLabels": true }\` / \`{ "op": "delete_chart", "titleMatch": "旧图表" }\`
+   - **自适应列宽与换行行高**：\`{ "op": "auto_fit", "sheetName": "可选", "columns": true, "rows": true }\`
+   - **条件格式（数据条/色阶/高亮）**：\`{ "op": "add_conditional_format", "sheetName": "可选", "range": "B5:B20", "ruleType": "dataBar|colorScale|greaterThan|lessThan|between|negative|textContains", "value": 0, "positiveColor": "#3B82F6" }\`
+   - **表头自动筛选**：\`{ "op": "set_filter", "sheetName": "可选", "range": "A4:G25" }\`（清除传 \`"clear": true\`）
+   - **单元格审阅批注**：\`{ "op": "set_cell_note", "sheetName": "可选", "cell": "D10", "note": "此处公式同比增速偏低，建议核查" }\`
+   - 冻结窗格：\`{ "op": "set_freeze", "sheetName": "可选", "rows": 4, "cols": 0 }\`（冻结前 4 行，不要传 \`cell\`）
+   - 合并/取消合并：\`{ "op": "merge_cells", "range": "A1:G1" }\` / \`{ "op": "unmerge_cells", "range": "A1:G1" }\`
    - 调列宽/行高：\`{ "op": "set_column_width", "range": "A:E", "width": 150 }\` / \`{ "op": "set_row_height", "startRow": 1, "endRow": 1, "height": 34 }\`
    - 插删行列：\`{ "op": "insert_rows", "atRow": 5, "count": 2 }\` / \`{ "op": "delete_rows", "atRow": 10, "count": 1 }\` / \`{ "op": "insert_cols", "atCol": "D", "count": 1 }\` / \`{ "op": "delete_cols", "atCol": "F", "count": 1 }\`
-   - 新建/重命名/删除工作表：\`{ "op": "create_sheet", "name": "财务摘要" }\` / \`{ "op": "rename_sheet", "sheetName": "旧名", "newName": "新名" }\` / \`{ "op": "delete_sheet", "sheetName": "多余表" }\`
-   - 清空区域：\`{ "op": "clear_range", "range": "C4:D10", "clearStyles": false }\`
-   - 排序/去重：\`{ "op": "sort_range", "range": "A1:E20", "sortByCol": "C", "order": "desc", "hasHeader": true }\` / \`{ "op": "deduplicate_rows", "range": "A1:E20", "keyCols": ["A", "B"], "hasHeader": true }\`
-   - 活公式分类汇总新表：\`{ "op": "create_summary_sheet", "sourceSheetName": "原表", "targetSheetName": "分类汇总", "groupByCol": "A", "valueCols": ["C", "D"], "aggregation": "SUM" }\`
-   - **组合建表写数**：可以在同一次 \`operations\` 数组中先放 \`create_sheet\`（\`name: "财务摘要"\`），紧接着放 \`write_range\`（\`sheetName: "财务摘要", startCell: "A1", values: [...] \`）和 \`format_range\`，一次性原子完成！
+   - 新建/重命名/删除工作表：\`{ "op": "create_sheet", "name": "营收利润分析" }\` / \`{ "op": "rename_sheet", "sheetName": "旧名", "newName": "新名" }\` / \`{ "op": "delete_sheet", "sheetName": "多余表" }\`
+   - 清空/排序/去重/分类汇总新表：\`clear_range\` / \`sort_range\` / \`deduplicate_rows\` / \`create_summary_sheet\`
 `.trim();
 
 export const WORD_OPERATIONS_SKILL = `

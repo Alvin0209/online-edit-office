@@ -11,7 +11,7 @@
 <sub><em>English TL;DR: 100% pure permissive open-source (MIT / Apache-2.0, zero GPL/AGPL) self-hosted collaborative Word, Excel, PowerPoint &amp; PDF suite + zero-DB stateless URL iframe preview (lightweight kkFileView / ONLYOFFICE alternative without LibreOffice) + pure-MIT MCP server.</em></sub>
 
 [![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-16A34A.svg?style=flat-square&logo=githubpages&logoColor=white)](https://alvin0209.github.io/online-edit-office/)
-[![Release](https://img.shields.io/badge/Release-v0.5.1-0EA5E9.svg?style=flat-square)](https://github.com/Alvin0209/online-edit-office/releases)
+[![Release](https://img.shields.io/badge/Release-v0.6.0-0EA5E9.svg?style=flat-square)](https://github.com/Alvin0209/online-edit-office/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-纯宽松开源协议矩阵与致谢)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -67,8 +67,8 @@
 
 <img src="./docs/screenshots/word-editor.png" alt="Word 高保真 A4 排版与文档大纲" width="100%" />
 
-### 2. Excel 独立公式线程表格 & 10 套开源企业模板库
-公式计算运行在独立 Web Worker 线程中，支持 50,000+ 单元格与跨表动态公式（`SUMIF`/`COUNTIF`/`IF`）实时联动，并内置 10 套纯 MIT 开源中文企业级多表模板一键创建。
+### 2. Excel 独立公式线程表格、交互式图表引擎与 10 套开源企业模板库（`v0.6.0` 升级）
+公式计算运行在独立 Web Worker 线程中，支持 50,000+ 单元格与跨表动态公式（`SUMIF`/`COUNTIF`/`IF`）实时联动；内置 **9 类纯 MIT 交互式图表引擎（柱状图、堆叠柱状图、条形图、折线图、面积图、饼图、环形图、柱折双轴组合图、散点图）**（支持公式联动、拖拽缩放、一键切换图型、高清 PNG 导出与 `.xlsx` 内嵌导出），并配备 **AI 一键公式体检、自适应列宽/行高、条件格式数据条/色阶、表头自动筛选、单元格批注** 及 10 套纯 MIT 开源中文企业级模板。
 
 <table>
   <tr>

@@ -9,7 +9,7 @@
 [简体中文](./README.md) · [English](./README.en.md) · [llms.txt](./llms.txt)
 
 [![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-16A34A.svg?style=flat-square&logo=githubpages&logoColor=white)](https://alvin0209.github.io/online-edit-office/)
-[![Release](https://img.shields.io/badge/Release-v0.5.1-0EA5E9.svg?style=flat-square)](https://github.com/Alvin0209/online-edit-office/releases)
+[![Release](https://img.shields.io/badge/Release-v0.6.0-0EA5E9.svg?style=flat-square)](https://github.com/Alvin0209/online-edit-office/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-permissive-license-matrix--acknowledgments)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -64,8 +64,8 @@ True A4 paper layout, collapsible heading outline with smooth scrolling, rich co
 
 <img src="./docs/screenshots/word-editor.png" alt="Word High-Fidelity A4 Editor and Outline" width="100%" />
 
-### 2. Excel Web-Worker Spreadsheet & 10 Built-In MIT Enterprise Templates
-Off-main-thread formula calculation handles 50,000+ cells and cross-sheet `SUMIF`/`COUNTIF`/`IF` formulas effortlessly, paired with 10 curated multi-sheet enterprise templates.
+### 2. Excel Web-Worker Spreadsheet, Interactive Chart Engine & 10 Built-In MIT Enterprise Templates (`v0.6.0`)
+Off-main-thread formula calculation handles 50,000+ cells and cross-sheet `SUMIF`/`COUNTIF`/`IF` formulas effortlessly, now featuring a **zero-dependency pure-MIT Interactive Chart Engine (9 chart types: Column, Stacked Column, Bar, Line, Area, Pie, Doughnut, Dual-Axis Combo, Scatter)** with live formula binding, drag/resize cards, hover tooltips, 2x PNG & embedded `.xlsx` export, **live Formula Error Audit + 1-click AI repair**, CJK-aware Auto-Fit, Conditional Formatting, AutoFilter, Cell Notes, and 10 curated multi-sheet enterprise templates.
 
 <table>
   <tr>

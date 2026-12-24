@@ -55,6 +55,8 @@ interface SmartTransformDrawerProps {
   userId: string;
   userName?: string;
   activeSheetSelection?: { sheetId: string; sheetName: string; rangeA1: string } | null;
+  prefillPrompt?: string | null;
+  onPrefillConsumed?: () => void;
   onDocumentTitleChanged?: (newTitle: string) => void;
   onWorkspaceMutated?: () => void;
   onOpenNewDoc?: (newDocId: string) => void;
@@ -141,10 +143,10 @@ const FALLBACK_PRESETS: AiProviderPreset[] = [
 
 const QUICK_PROMPTS_BY_TYPE: Record<DocType, string[]> = {
   sheet: [
-    '表头加粗标浅蓝居中、冻结表头行，并自动调整列宽',
-    '在表尾自动添加动态 SUM 合计行与占比公式',
-    '新建「数据摘要」工作表，用跨表公式汇总核心指标',
-    '排查公式错误（#REF!/#DIV/0!）并给出修复方案',
+    '新建「经营可视化看板」工作表，用跨表活公式汇总核心指标，并插入柱状图、饼图与柱折组合图，最后自动适应列宽行高',
+    '根据当前表格数据插入一张专业柱状图和一张占比环形图，并开启数值标签',
+    '表头加粗标浅蓝居中、冻结表头行、给金额列加数据条条件格式，并自动适应列宽行高',
+    '全面排查当前工作簿的公式错误（#VALUE!/#REF!/#DIV/0!）并修复为规范的数值活公式',
   ],
   doc: [
     '提炼全文核心要点，在文档开头插入执行摘要',
@@ -236,6 +238,8 @@ export function SmartTransformDrawer({
   userId,
   userName = '协作者',
   activeSheetSelection,
+  prefillPrompt,
+  onPrefillConsumed,
   onDocumentTitleChanged,
   onWorkspaceMutated,
   onOpenNewDoc,
@@ -272,6 +276,14 @@ export function SmartTransformDrawer({
     setProposal(null);
     setErrorMsg(null);
   }, [docId]);
+
+  // Accept prefilled prompt from toolbar quick actions (e.g. Formula Error Audit -> AI 1-click fix)
+  useEffect(() => {
+    if (prefillPrompt && prefillPrompt.trim()) {
+      setInstruction(prefillPrompt.trim());
+      onPrefillConsumed?.();
+    }
+  }, [prefillPrompt, onPrefillConsumed]);
 
   useEffect(() => {
     try {
@@ -455,7 +467,45 @@ export function SmartTransformDrawer({
     setTraceSteps([]);
 
     try {
-      const stateV2 = Y.encodeStateAsUpdateV2(ydoc);
+      // Flush any buffered local Univer edits (32ms queue) before snapshotting
+      window.dispatchEvent(new Event('office:flush-pending'));
+
+      let stateV2 = Y.encodeStateAsUpdateV2(ydoc);
+      // For spreadsheets, enrich a temporary isolated clone with Univer's live evaluated formula values
+      // so DeepSeek sees exact calculated numbers AND real `#VALUE!`/`#DIV/0!` errors without mutating live CRDT!
+      if (docType === 'sheet') {
+        const evalDetail: {
+          evaluatedCells?: Array<{ sheetId: string; row: number; col: number; v: string | number | boolean }>;
+        } = {};
+        window.dispatchEvent(new CustomEvent('office:collect-sheet-live-eval', { detail: evalDetail }));
+        if (evalDetail.evaluatedCells && evalDetail.evaluatedCells.length > 0 && stateV2.byteLength <= 4 * 1024 * 1024) {
+          const tempDoc = new Y.Doc();
+          try {
+            Y.applyUpdateV2(tempDoc, stateV2);
+            const tempModel = new UniverYjsModel(tempDoc);
+            const snap = tempModel.toWorkbookSnapshot();
+            const bySheet = new Map<string, Array<{ row: number; col: number; cell: any }>>();
+            for (const item of evalDetail.evaluatedCells) {
+              const orig = snap.sheets[item.sheetId]?.cellData[item.row]?.[item.col];
+              if (!orig || !orig.f) continue;
+              let arr = bySheet.get(item.sheetId);
+              if (!arr) {
+                arr = [];
+                bySheet.set(item.sheetId, arr);
+              }
+              arr.push({ row: item.row, col: item.col, cell: { ...orig, v: item.v } });
+            }
+            tempDoc.transact(() => {
+              for (const [sid, updates] of bySheet.entries()) {
+                tempModel.setRangeCells(sid, updates, 'ai-eval-inject');
+              }
+            }, 'ai-eval-inject');
+            stateV2 = Y.encodeStateAsUpdateV2(tempDoc);
+          } finally {
+            tempDoc.destroy();
+          }
+        }
+      }
       const yjsStateV2Base64 = stateV2.byteLength <= 4 * 1024 * 1024 ? uint8ToBase64(stateV2) : undefined;
 
       const res = await api.runSheetAgentStream(

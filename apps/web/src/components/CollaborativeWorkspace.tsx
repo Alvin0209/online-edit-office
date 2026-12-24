@@ -158,6 +158,7 @@ function CollaborativeWorkspaceImpl({
   const [restoring, setRestoring] = useState(false);
   const [showAcl, setShowAcl] = useState(false);
   const [showMcpModal, setShowMcpModal] = useState(false);
+  const [aiPrefillPrompt, setAiPrefillPrompt] = useState<string | null>(null);
   const [activeSheetSelection, setActiveSheetSelection] = useState<{
     sheetId: string;
     sheetName: string;
@@ -1256,6 +1257,10 @@ function CollaborativeWorkspaceImpl({
               onOpenTemplates={onOpenExcelTemplates}
               onSheetReplaced={(msg) => onEpochReloadRequired(msg)}
               onOpenSmartTransform={() => setActiveDrawer((prev) => (prev === 'smart' ? null : 'smart'))}
+              onAskAiWithPrompt={(prompt) => {
+                setAiPrefillPrompt(prompt);
+                setActiveDrawer('smart');
+              }}
               onSelectionChange={setActiveSheetSelection}
               onNotify={onNotify}
             />
@@ -1308,6 +1313,8 @@ function CollaborativeWorkspaceImpl({
               userId={user.id}
               userName={user.name}
               activeSheetSelection={activeSheetSelection}
+              prefillPrompt={aiPrefillPrompt}
+              onPrefillConsumed={() => setAiPrefillPrompt(null)}
               onDocumentTitleChanged={(nextTitle) => setTitleDraft(nextTitle)}
               onWorkspaceMutated={onDocMetaChanged}
               onOpenNewDoc={onDocDuplicated}

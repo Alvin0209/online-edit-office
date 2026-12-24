@@ -1,5 +1,5 @@
 import * as Y from 'yjs';
-import { type SheetCellData, YDOC_ROOTS } from './types.js';
+import { type SheetCellData, type SheetChartConfig, YDOC_ROOTS } from './types.js';
 
 export interface MergeRegion {
   startRow: number;
@@ -73,10 +73,11 @@ export interface WorkbookSnapshotView {
   activeSheetId?: string;
   defaultStyle?: string | Record<string, unknown>;
   resources?: WorkbookResourceEntry[];
+  charts?: SheetChartConfig[];
 }
 
 let idCounter = 0;
-function makeStableId(prefix: 'r' | 'c' | 'm' | 'sh'): string {
+function makeStableId(prefix: 'r' | 'c' | 'm' | 'sh' | 'ch'): string {
   idCounter = (idCounter + 1) % 1_000_000;
   const ts = Date.now().toString(36);
   const rand = Math.random().toString(36).slice(2, 7);
@@ -198,6 +199,99 @@ export class UniverYjsModel {
     this.doc.transact(() => {
       this.getWorkbookMap().set('resources', resources);
     }, origin);
+  }
+
+  /**
+   * Merges a sheet-scoped Univer plugin resource JSON entry (e.g. SHEET_FILTER_PLUGIN,
+   * SHEET_CONDITIONAL_FORMATTING_PLUGIN, SHEET_NOTE_PLUGIN) inside `workbook.resources`.
+   */
+  upsertPluginResource(
+    pluginName: string,
+    updater: (current: Record<string, any>) => Record<string, any>,
+    origin = 'local-univer',
+  ): void {
+    this.doc.transact(() => {
+      const wb = this.getWorkbookMap();
+      const raw = wb.get('resources');
+      const existingList: WorkbookResourceEntry[] =
+        raw instanceof Y.AbstractType
+          ? (raw.toJSON() as WorkbookResourceEntry[])
+          : Array.isArray(raw)
+            ? [...(raw as WorkbookResourceEntry[])]
+            : [];
+      const idx = existingList.findIndex((r) => r && r.name === pluginName);
+      let currentObj: Record<string, any> = {};
+      if (idx >= 0 && typeof existingList[idx].data === 'string') {
+        try {
+          const parsed = JSON.parse(existingList[idx].data);
+          if (parsed && typeof parsed === 'object') currentObj = parsed as Record<string, any>;
+        } catch {
+          currentObj = {};
+        }
+      }
+      const nextObj = updater(currentObj);
+      const nextEntry: WorkbookResourceEntry = { name: pluginName, data: JSON.stringify(nextObj) };
+      if (idx >= 0) {
+        existingList[idx] = nextEntry;
+      } else {
+        existingList.push(nextEntry);
+      }
+      wb.set('resources', existingList);
+    }, origin);
+  }
+
+  private ensureChartsMap(): Y.Map<SheetChartConfig> {
+    const wb = this.getWorkbookMap();
+    let charts = wb.get('charts') as Y.Map<SheetChartConfig> | undefined;
+    if (!(charts instanceof Y.Map)) {
+      charts = new Y.Map<SheetChartConfig>();
+      wb.set('charts', charts);
+    }
+    return charts;
+  }
+
+  listCharts(sheetId?: string): SheetChartConfig[] {
+    const wb = this.getWorkbookMap();
+    const raw = wb.get('charts');
+    const items: SheetChartConfig[] = [];
+    if (raw instanceof Y.Map) {
+      raw.forEach((val: unknown) => {
+        if (val && typeof val === 'object') {
+          items.push(val as SheetChartConfig);
+        }
+      });
+    } else if (raw && typeof raw === 'object') {
+      for (const val of Object.values(raw as Record<string, unknown>)) {
+        if (val && typeof val === 'object') items.push(val as SheetChartConfig);
+      }
+    }
+    return sheetId ? items.filter((c) => c.sheetId === sheetId) : items;
+  }
+
+  upsertChart(
+    chart: Omit<SheetChartConfig, 'id'> & { id?: string },
+    origin = 'local-univer',
+  ): SheetChartConfig {
+    const id = chart.id && chart.id.trim() ? chart.id.trim() : makeStableId('ch');
+    const stored: SheetChartConfig = { ...chart, id };
+    this.doc.transact(() => {
+      const charts = this.ensureChartsMap();
+      charts.set(id, stored);
+    }, origin);
+    return stored;
+  }
+
+  deleteChart(chartId: string, origin = 'local-univer'): boolean {
+    let removed = false;
+    this.doc.transact(() => {
+      const wb = this.getWorkbookMap();
+      const charts = wb.get('charts');
+      if (charts instanceof Y.Map && charts.has(chartId)) {
+        charts.delete(chartId);
+        removed = true;
+      }
+    }, origin);
+    return removed;
   }
 
   setCell(
@@ -529,6 +623,14 @@ export class UniverYjsModel {
         if (idx >= 0) sheetOrder.delete(idx, 1);
       }
       sheets?.delete(sheetId);
+      const charts = wb.get('charts');
+      if (charts instanceof Y.Map) {
+        for (const [cid, cVal] of Array.from(charts.entries()) as Array<[string, SheetChartConfig]>) {
+          if (cVal && cVal.sheetId === sheetId) {
+            charts.delete(cid);
+          }
+        }
+      }
     }, origin);
   }
 
@@ -683,6 +785,7 @@ export class UniverYjsModel {
     const dateSystem = unwrapWb<string>(wb.get('dateSystem'));
     const activeSheetId = unwrapWb<string>(wb.get('activeSheetId'));
     const defaultStyle = unwrapWb<string | Record<string, unknown>>(wb.get('defaultStyle'));
+    const charts = this.listCharts();
 
     return {
       id: String(wb.get('id') ?? ''),
@@ -694,6 +797,7 @@ export class UniverYjsModel {
       ...(dateSystem !== undefined ? { dateSystem } : {}),
       ...(activeSheetId ? { activeSheetId } : {}),
       ...(defaultStyle !== undefined ? { defaultStyle } : {}),
+      ...(charts.length > 0 ? { charts } : {}),
     };
   }
 }

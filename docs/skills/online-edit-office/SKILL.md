@@ -24,19 +24,26 @@ Use this skill whenever operating on documents, spreadsheets, presentations, PDF
 2. Call `office_search_docs` (`q`, `docType`, `orgNodeId`) to locate target `docId`s.
 3. For spreadsheets: ALWAYS call `sheet_get_overview(docId)` first, then `sheet_read_range(docId, range)` or `sheet_query_cells(docId, ...)` for exact rows before writing formulas.
 
-### B. Editing Excel Spreadsheets (A1 Coordinates Only!)
+### B. Editing Excel Spreadsheets (A1 Coordinates Only — WPS-Grade Operations!)
 - Always use standard 1-based A1 notation (`A1`, `B2:E20`, `'利润表'!C4`). Never use 0-based indices.
 - **Prefer live Excel formulas (`=SUM(...)`, `=AVERAGE(...)`, `=IF(...)`, `=SUMIF(...)`) over hardcoded arithmetic**.
+- **Zero `#VALUE!` discipline**: Never return string `"-"` inside `IFERROR(..., "-")` if downstream formulas do arithmetic on that cell; return `0` and apply custom `numberFormat` (`0.00%;-0.00%;"-"`) instead.
 - Quote Chinese or spaced sheet names in cross-sheet formulas: `='利润表'!C4`.
-- For multi-step edits (creating a sheet + writing headers/formulas + formatting + freezing panes), combine them in **one atomic `sheet_batch_ops`** call:
+- **Insert real interactive charts (`add_chart`)** instead of writing plain-text placeholders! Supported `chartType`: `column`, `stacked_column`, `bar`, `line`, `area`, `pie`, `doughnut`, `combo` (dual left/right Y axes), `scatter`.
+- Always append `{ "op": "auto_fit", "sheetName": "..." }` after building reports so CJK column widths and wrapped row heights never clip.
+- Also supported in `sheet_batch_ops` (up to 80 ops atomically): `set_filter`, `add_conditional_format` (`dataBar`, `colorScale`, `greaterThan`, `lessThan`, `between`, `negative`, `textContains`), `set_cell_note`, `update_chart`, `delete_chart`.
+- Combine multi-step edits (create sheet + live formulas + formatting + conditional formatting + charts + auto-fit + freeze) in **one atomic `sheet_batch_ops`** call:
   ```json
   {
     "docId": "<uuid>",
     "dryRun": false,
     "operations": [
       { "op": "create_sheet", "name": "财务摘要" },
-      { "op": "write_range", "sheetName": "财务摘要", "startCell": "A1", "values": [["指标", "本期金额"], ["营业收入", "='利润表'!C4"]] },
-      { "op": "format_range", "sheetName": "财务摘要", "range": "A1:B1", "style": { "bold": true, "bgColor": "#EFF6FF", "textColor": "#1E3A8A", "align": "center" } },
+      { "op": "write_range", "sheetName": "财务摘要", "startCell": "A1", "values": [["指标", "本期金额", "上期金额"], ["营业收入", "='利润表'!C4", "='利润表'!D4"], ["净利润", "='利润表'!C24", "='利润表'!D24"]] },
+      { "op": "format_range", "sheetName": "财务摘要", "range": "A1:C1", "style": { "bold": true, "bgColor": "#EFF6FF", "textColor": "#1E3A8A", "align": "center" } },
+      { "op": "add_conditional_format", "sheetName": "财务摘要", "range": "B2:B3", "ruleType": "dataBar", "positiveColor": "#3B82F6" },
+      { "op": "add_chart", "sheetName": "财务摘要", "chartType": "column", "title": "核心财务指标对比", "dataRange": "A1:C3", "showDataLabels": true, "palette": "business" },
+      { "op": "auto_fit", "sheetName": "财务摘要" },
       { "op": "set_freeze", "sheetName": "财务摘要", "rows": 1, "cols": 0 }
     ]
   }

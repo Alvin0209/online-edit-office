@@ -21,6 +21,7 @@ import {
   parseA1Range,
   querySheetCells,
   readSheetRange,
+  sanitizeExcelFormulaSheetRefs,
   shiftFormulaReferences,
 } from '../index.js';
 
@@ -287,5 +288,104 @@ describe('office-tools: LLM alias normalization, no-op guards & multi-suite batc
     expect(pRes.operationsApplied).toBe(2);
     expect(new PdfYjsModel(pdoc).listAnnotations()).toHaveLength(2);
     pdoc.destroy();
+  });
+
+  it('supports WPS charts (add/update/delete + Chinese aliases), auto_fit, filter, CF, notes, auto-quoting, and #VALUE! trap guard', () => {
+    // 1. Auto-quoting CJK sheet references
+    expect(sanitizeExcelFormulaSheetRefs('=利润表!C4-利润表!D4', ['利润表'])).toBe(
+      "='利润表'!C4-'利润表'!D4",
+    );
+    expect(sanitizeExcelFormulaSheetRefs("='利润表'!C4", ['利润表'])).toBe("='利润表'!C4");
+
+    // 2. Chinese chart type alias normalization
+    expect(
+      normalizeSheetOperation({ op: 'add_chart', chartType: '柱状图', title: '营收', dataRange: 'A1:D5' }),
+    ).toMatchObject({ op: 'add_chart', chartType: 'column', title: '营收', dataRange: 'A1:D5' });
+    expect(
+      normalizeSheetOperation({ op: 'add_chart', chartType: '柱折组合图', title: '双轴', dataRange: 'A1:D5' }),
+    ).toMatchObject({ op: 'add_chart', chartType: 'combo' });
+
+    const ydoc = createSeededSheetDoc();
+    try {
+      const res = applySheetOperations(ydoc, [
+        { op: 'create_sheet', name: '经营看板' },
+        {
+          op: 'write_range',
+          sheetName: '经营看板',
+          startCell: 'A1',
+          values: [
+            ['指标', '本期金额', '上期金额', '增长率', '详细说明'],
+            ['营业收入', 520000, 410000, '=IFERROR((B2-C2)/C2,0)', '包含软件订阅、企业私有化部署及年度运维服务收入汇总说明'],
+            ['净利润', 138000, 96000, '=IFERROR((B3-C3)/C3,0)', '扣除研发与销售费用后的税后净利润'],
+          ],
+        },
+        {
+          op: 'format_range',
+          sheetName: '经营看板',
+          range: 'E2:E3',
+          style: { wrapText: true },
+        },
+        {
+          op: 'add_chart',
+          sheetName: '经营看板',
+          chartType: 'column',
+          title: '营收与利润对比',
+          dataRange: 'A1:C3',
+          showDataLabels: true,
+        },
+        {
+          op: 'add_chart',
+          sheetName: '经营看板',
+          chartType: 'pie',
+          title: '结构占比',
+          dataRange: 'A1:B3',
+        },
+        { op: 'auto_fit', sheetName: '经营看板' },
+        { op: 'set_filter', sheetName: '经营看板', range: 'A1:E3' },
+        { op: 'add_conditional_format', sheetName: '经营看板', range: 'B2:B3', ruleType: 'dataBar' },
+        { op: 'set_cell_note', sheetName: '经营看板', cell: 'D2', note: '同比增长 26.8%' },
+      ]);
+      expect(res.operationsApplied).toBe(9);
+      const wb = new UniverYjsModel(ydoc).toWorkbookSnapshot();
+      expect(wb.charts?.length).toBe(2);
+      // 2 charts must be auto-arranged without identical coordinates
+      expect(wb.charts![0].x).not.toBe(wb.charts![1].x);
+
+      const boardSheet = wb.sheets[wb.sheetOrder[1]];
+      expect(boardSheet.columnData?.[0]?.w).toBeGreaterThanOrEqual(76);
+      expect(boardSheet.rowData?.[1]?.h).toBeGreaterThan(26); // wrapped long text auto-bumped height!
+      expect(wb.resources?.some((r) => r.name === 'SHEET_FILTER_PLUGIN')).toBe(true);
+      expect(wb.resources?.some((r) => r.name === 'SHEET_CONDITIONAL_FORMATTING_PLUGIN')).toBe(true);
+      expect(wb.resources?.some((r) => r.name === 'SHEET_NOTE_PLUGIN')).toBe(true);
+
+      const ov = getSheetOverview(ydoc);
+      expect(ov.sheets[1].charts).toHaveLength(2);
+
+      // Update & delete chart
+      applySheetOperations(ydoc, [
+        { op: 'update_chart', sheetName: '经营看板', titleMatch: '结构占比', chartType: 'doughnut' },
+        { op: 'delete_chart', sheetName: '经营看板', titleMatch: '营收与利润对比' },
+      ]);
+      const wbAfter = new UniverYjsModel(ydoc).toWorkbookSnapshot();
+      expect(wbAfter.charts).toHaveLength(1);
+      expect(wbAfter.charts![0].chartType).toBe('doughnut');
+
+      // #VALUE! pitfall guard: IFERROR(..., "-") referenced by arithmetic
+      const trapDry = applySheetOperations(
+        ydoc,
+        [
+          {
+            op: 'write_range',
+            sheetName: '经营看板',
+            startCell: 'B10',
+            values: [['=IFERROR(B2/0,"-")', '=IFERROR(C2/0,"-")', '=B10-C10']],
+          },
+        ],
+        { dryRun: true },
+      );
+      expect(trapDry.warnings.some((w) => w.includes('公式 #VALUE! 风险预警'))).toBe(true);
+    } finally {
+      ydoc.destroy();
+    }
   });
 });

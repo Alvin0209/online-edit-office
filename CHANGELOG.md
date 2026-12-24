@@ -4,6 +4,23 @@ All notable changes to **Online Edit Office** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-24
+
+### Added & Fixed — WPS-Grade Interactive Excel Chart Engine, Instant Live New-Sheet Sync & Zero-`#VALUE!` AI Guardrails
+- **Fixed Live Univer New-Sheet Creation & Formula Recalculation (`UniverSheetPane.tsx`)**:
+  - Replaced raw partial `sheet.mutation.insert-sheet` calls (which lacked `mergeWorksheetSnapshotWithDefault` defaults and failed silently until switching documents) with `activeWb.insertSheet(...)` + auto-activating newly AI-created tabs and triggering immediate `SetTriggerFormulaCalculationStartMutation` (`forceCalculation: true`).
+  - Added live replay for **AutoFilter** (`SHEET_FILTER_PLUGIN`), **Conditional Formatting** (`SHEET_CONDITIONAL_FORMATTING_PLUGIN`), and **Cell Notes** (`SHEET_NOTE_PLUGIN`) plus active-tab tracking (`sheet.operation.set-worksheet-active`).
+- **Zero-Dependency Pure-MIT Interactive Spreadsheet Chart Engine (`SheetChartEngine.tsx`, `ChartBuilderModal.tsx`, `univer-bridge.ts`)**:
+  - Supports **9 WPS-grade chart types**: Column (`column`), Stacked Column (`stacked_column`), Horizontal Bar (`bar`), Line (`line`), Area (`area`), Pie (`pie`), Doughnut (`doughnut` with center KPI total), Dual-Axis Combo (`combo`), and Scatter (`scatter`) across 5 color palettes.
+  - Real-time formula-backed data binding reading live Univer evaluated cells, draggable & resizable floating chart cards, interactive hover tooltips, 1-click chart-type quick switcher, toolbar show/hide overlay toggle, 2x Retina PNG download, **native embedded chart PNG export into `.xlsx`**, and full CRDT sync + `Ctrl+Z` undo.
+- **WPS Pro Spreadsheet Toolbar & Live Formula Error Audit (`UniverSheetPane.tsx`, `CollaborativeWorkspace.tsx`, `SmartTransformDrawer.tsx`)**:
+  - Added toolbar buttons for **插入图表** (`ChartBuilderModal`), **显隐图表**, **自适应宽/高** (`computeSheetAutoFit` CJK-aware widths & wrapped row heights), **冻结首行**, **自动筛选**, and live **公式体检** chip (`发现 N 处公式错误 · AI 一键修复`).
+  - Added live evaluated formula injection bridge (`office:collect-sheet-live-eval`) so AI always sees Univer's real calculated values and exact `#VALUE!`/`#DIV/0!`/`#REF!` errors without mutating live CRDT state.
+- **Upgraded AI Domain Skills, Formula Pitfall Guard & 7 New WPS Spreadsheet Operations (`office-tools.ts`, `ai-skills.ts`, `ai-routes.ts`, `mcp-routes.ts`, `docs/skills/online-edit-office/SKILL.md`)**:
+  - Added `add_chart`, `update_chart`, `delete_chart`, `auto_fit`, `set_filter`, `add_conditional_format`, and `set_cell_note` (up to 80 atomic ops per batch, 8 ReAct turns) across both in-app AI Agent and MCP `sheet_batch_ops`.
+  - Added automatic CJK sheet-name formula quoting (`sanitizeExcelFormulaSheetRefs`) and static `#VALUE!` string-in-arithmetic pitfall detection (`IFERROR(..., "-")` feeding arithmetic → auto self-corrected in-loop to `IFERROR(..., 0)` + custom number format).
+- **Verified**: `43/43` Vitest tests, `740/740` pure-permissive license check, 4/4 real DeepSeek + MCP WPS Excel scenarios (23 atomic ops + 3 charts in 7.6s, `0` `#VALUE!` traps), and live Chromium E2E on `http://localhost:4120` (instant new-sheet tab appearance & activation, live charts with tooltips & doughnut quick-switch, 9-type `ChartBuilderModal`, `.xlsx` export with embedded charts, 0 console/network errors).
+
 ## [0.5.1] - 2026-12-24
 
 ### Fixed & Upgraded — Real-World DeepSeek Deep Audit, Live Univer Structural Sync & Full-Suite AI Agent

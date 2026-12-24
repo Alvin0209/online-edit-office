@@ -1,6 +1,10 @@
 import * as Y from 'yjs';
 import {
   type SheetCellData,
+  type SheetChartConfig,
+  type SheetChartPalette,
+  type SheetChartSeriesSpec,
+  type SheetChartType,
   type SlideElementData,
   YDOC_ROOTS,
 } from './types.js';
@@ -333,6 +337,14 @@ export interface SheetOverviewResult {
     mergeCount: number;
     merges: string[];
     errorCells: Array<{ ref: string; value: string; formula?: string }>;
+    charts: Array<{
+      id: string;
+      chartType: SheetChartType;
+      title: string;
+      dataRange?: string;
+      categoriesRange?: string;
+      seriesCount: number;
+    }>;
     columns: SheetColumnProfile[];
     sampleRows: Array<{ row: number; cells: Record<string, string | number | boolean | null> }>;
   }>;
@@ -459,6 +471,16 @@ export function getSheetOverview(
           .slice(0, 30)
           .map((m) => formatA1Range(m.startRow, m.startColumn, m.endRow, m.endColumn)),
         errorCells: bounds.errorCells,
+        charts: (wb.charts ?? [])
+          .filter((ch) => ch.sheetId === sheet.id)
+          .map((ch) => ({
+            id: ch.id,
+            chartType: ch.chartType,
+            title: ch.title,
+            ...(ch.dataRange ? { dataRange: ch.dataRange } : {}),
+            ...(ch.categoriesRange ? { categoriesRange: ch.categoriesRange } : {}),
+            seriesCount: ch.series?.length ?? 0,
+          })),
         columns,
         sampleRows,
       };
@@ -759,6 +781,96 @@ export type SheetToolOperation =
       valueCols: string[];
       aggregation?: 'SUM' | 'COUNT' | 'AVERAGE';
       headerRow?: number; // 1-based, default 1
+    }
+  | {
+      op: 'add_chart';
+      sheetName?: string;
+      chartType: SheetChartType;
+      title: string;
+      subtitle?: string;
+      dataRange?: string;
+      categoriesRange?: string;
+      series?: SheetChartSeriesSpec[];
+      x?: number;
+      y?: number;
+      w?: number;
+      h?: number;
+      showLegend?: boolean;
+      legendPosition?: 'top' | 'bottom' | 'right';
+      showDataLabels?: boolean;
+      smooth?: boolean;
+      palette?: SheetChartPalette;
+      unitSuffix?: string;
+    }
+  | {
+      op: 'update_chart';
+      chartId?: string;
+      titleMatch?: string;
+      sheetName?: string;
+      chartType?: SheetChartType;
+      title?: string;
+      subtitle?: string;
+      dataRange?: string;
+      categoriesRange?: string;
+      series?: SheetChartSeriesSpec[];
+      x?: number;
+      y?: number;
+      w?: number;
+      h?: number;
+      showLegend?: boolean;
+      legendPosition?: 'top' | 'bottom' | 'right';
+      showDataLabels?: boolean;
+      smooth?: boolean;
+      palette?: SheetChartPalette;
+      unitSuffix?: string;
+    }
+  | {
+      op: 'delete_chart';
+      chartId?: string;
+      titleMatch?: string;
+      sheetName?: string;
+    }
+  | {
+      op: 'auto_fit';
+      sheetName?: string;
+      range?: string;
+      columns?: boolean;
+      rows?: boolean;
+    }
+  | {
+      op: 'set_filter';
+      sheetName?: string;
+      range?: string;
+      clear?: boolean;
+    }
+  | {
+      op: 'add_conditional_format';
+      sheetName?: string;
+      range: string;
+      ruleType:
+        | 'dataBar'
+        | 'colorScale'
+        | 'greaterThan'
+        | 'lessThan'
+        | 'between'
+        | 'equal'
+        | 'textContains'
+        | 'negative';
+      value?: number | string;
+      value2?: number;
+      bgColor?: string;
+      textColor?: string;
+      positiveColor?: string;
+      negativeColor?: string;
+      minColor?: string;
+      midColor?: string;
+      maxColor?: string;
+    }
+  | {
+      op: 'set_cell_note';
+      sheetName?: string;
+      cell: string;
+      note: string;
     };
 
 export interface SheetCellDiffItem {
@@ -866,7 +978,215 @@ function validateFormulaSyntaxBasic(formula: string): string | null {
   return null;
 }
 
+/**
+ * Automatically wraps unquoted sheet names containing CJK or spaces before `!` in single quotes
+ * (e.g. `=利润表!C4` -> `='利润表'!C4`) so Univer's formula engine never throws `#NAME?`.
+ */
+export function sanitizeExcelFormulaSheetRefs(formula: string, knownSheetNames: string[]): string {
+  if (!formula.startsWith('=') || !formula.includes('!')) return formula;
+  let out = formula;
+  // Sort longest names first so partial matches don't collide
+  const sorted = [...knownSheetNames]
+    .filter((n) => n && (/[^A-Za-z0-9_]/.test(n) || /^\d/.test(n)))
+    .sort((a, b) => b.length - a.length);
+  for (const name of sorted) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Match `name!` not already preceded by a single quote
+    const re = new RegExp(`(?<![A-Za-z0-9_'])${escaped}!`, 'g');
+    const quoted = `'${name.replace(/'/g, "''")}'!`;
+    out = out.replace(re, quoted);
+  }
+  return out;
+}
+
+const VALID_CHART_TYPES = new Set<SheetChartType>([
+  'column',
+  'stacked_column',
+  'bar',
+  'line',
+  'area',
+  'pie',
+  'doughnut',
+  'combo',
+  'scatter',
+]);
+
+const VALID_PALETTES = new Set<SheetChartPalette>(['business', 'ocean', 'emerald', 'warm', 'vivid']);
+
+function normalizeChartType(raw: unknown): SheetChartType {
+  const s = String(raw ?? 'column').trim().toLowerCase();
+  if (VALID_CHART_TYPES.has(s as SheetChartType)) return s as SheetChartType;
+  if (['col', 'vertical_bar', 'bar_vertical', '柱状图', '柱形图', '簇状柱形图'].includes(s)) return 'column';
+  if (['stacked', 'stacked_bar', 'stacked_col', '堆叠柱状图', '堆积柱形图'].includes(s)) return 'stacked_column';
+  if (['horizontal_bar', 'hbar', '条形图', '横向柱状图'].includes(s)) return 'bar';
+  if (['折线图', '趋势图', '曲线图'].includes(s)) return 'line';
+  if (['面积图', '堆叠面积图'].includes(s)) return 'area';
+  if (['饼图', '占比图'].includes(s)) return 'pie';
+  if (['donut', 'ring', '环形图', '圆环图'].includes(s)) return 'doughnut';
+  if (['combination', 'mixed', 'dual_axis', 'column_line', 'bar_line', '组合图', '柱折图', '柱折组合图'].includes(s)) return 'combo';
+  if (['xy', 'bubble', '散点图'].includes(s)) return 'scatter';
+  return 'column';
+}
+
+function normalizeChartSeriesList(raw: unknown): SheetChartSeriesSpec[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: SheetChartSeriesSpec[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const valuesRange =
+      typeof obj.valuesRange === 'string' && obj.valuesRange.trim()
+        ? obj.valuesRange.trim()
+        : typeof obj.range === 'string' && obj.range.trim()
+          ? obj.range.trim()
+          : typeof obj.values === 'string' && obj.values.trim()
+            ? obj.values.trim()
+            : '';
+    if (!valuesRange) continue;
+    const spec: SheetChartSeriesSpec = { valuesRange };
+    if (typeof obj.name === 'string' && obj.name.trim()) spec.name = obj.name.trim();
+    if (typeof obj.color === 'string' && normalizeHexColor(obj.color)) spec.color = normalizeHexColor(obj.color);
+    if (obj.seriesType === 'line' || obj.type === 'line') spec.seriesType = 'line';
+    else if (obj.seriesType === 'column' || obj.type === 'column' || obj.type === 'bar') spec.seriesType = 'column';
+    if (obj.yAxis === 'right' || obj.axis === 'right' || obj.secondaryAxis === true) spec.yAxis = 'right';
+    else if (obj.yAxis === 'left' || obj.axis === 'left') spec.yAxis = 'left';
+    out.push(spec);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function estimateCjkDisplayWidthPx(text: string, fontSize = 11): number {
+  let units = 0;
+  for (const ch of text) {
+    units += ch.charCodeAt(0) > 255 ? 1.85 : 0.95;
+  }
+  return Math.ceil(units * (fontSize * 0.72) + 22);
+}
+
+/**
+ * Computes CJK-aware optimal column widths and wrapped multi-line row heights for a worksheet
+ * without letting wide merged banner titles blow up column A.
+ */
+export function computeSheetAutoFit(
+  sheet: SheetSnapshotView,
+  stylesDict: Record<string, Record<string, unknown>> | undefined,
+  opts?: {
+    range?: ParsedA1Range;
+    columns?: boolean;
+    rows?: boolean;
+  },
+): {
+  colUpdates: Array<{ col: number; data: { w: number } }>;
+  rowUpdates: Array<{ row: number; data: { h: number } }>;
+} {
+  const fitCols = opts?.columns !== false;
+  const fitRows = opts?.rows !== false;
+  const bounds = getSheetBounds(sheet);
+  const sr = opts?.range ? opts.range.startRow : 0;
+  const er = opts?.range ? Math.min(opts.range.endRow, Math.max(bounds.usedRows - 1, opts.range.startRow)) : Math.max(0, bounds.usedRows - 1);
+  const sc = opts?.range ? opts.range.startCol : 0;
+  const ec = opts?.range ? Math.min(opts.range.endCol, Math.max(bounds.usedCols - 1, opts.range.startCol)) : Math.max(0, bounds.usedCols - 1);
+
+  // Build quick merge lookup for horizontal spans
+  const mergeSpanWidthCols = new Map<string, number>();
+  for (const m of sheet.mergeData) {
+    mergeSpanWidthCols.set(`${m.startRow}:${m.startColumn}`, m.endColumn - m.startColumn + 1);
+  }
+
+  const colWidthMap = new Map<number, number>();
+  for (let c = sc; c <= ec; c++) {
+    const existingW = sheet.columnData?.[c]?.w;
+    colWidthMap.set(c, typeof existingW === 'number' && existingW > 0 ? existingW : (sheet.defaultColumnWidth ?? 116));
+  }
+
+  const colUpdates: Array<{ col: number; data: { w: number } }> = [];
+  if (fitCols && bounds.usedRows > 0 && bounds.usedCols > 0) {
+    for (let c = sc; c <= ec; c++) {
+      let maxW = 76;
+      for (let r = sr; r <= er; r++) {
+        const cell = sheet.cellData[r]?.[c];
+        if (!cell) continue;
+        // Skip multi-column merged banner titles so they don't over-widen column A
+        const spanCols = mergeSpanWidthCols.get(`${r}:${c}`) ?? 1;
+        if (spanCols > 1) continue;
+        const val = extractCellDisplayValue(cell);
+        const text =
+          val !== null
+            ? String(val)
+            : typeof cell.f === 'string' && cell.f
+              ? '123,456.78%'
+              : '';
+        if (!text) continue;
+        const style = typeof cell.s === 'string' ? stylesDict?.[cell.s] : undefined;
+        const fs = typeof style?.fs === 'number' ? style.fs : 11;
+        const isWrap = style?.tb === 3;
+        const lines = text.split(/\r?\n/);
+        const longest = lines.reduce((a, b) => (b.length > a.length ? b : a), '');
+        const needed = estimateCjkDisplayWidthPx(longest, fs);
+        // Cap wrapped description columns at 320px so row height wraps gracefully instead of stretching off-screen
+        const capped = isWrap ? Math.min(320, needed) : Math.min(380, needed);
+        if (capped > maxW) maxW = capped;
+      }
+      const finalW = Math.max(76, Math.min(380, Math.round(maxW)));
+      colWidthMap.set(c, finalW);
+      colUpdates.push({ col: c, data: { w: finalW } });
+    }
+  }
+
+  const rowUpdates: Array<{ row: number; data: { h: number } }> = [];
+  if (fitRows && bounds.usedRows > 0 && bounds.usedCols > 0) {
+    for (let r = sr; r <= er; r++) {
+      const rowCells = sheet.cellData[r];
+      if (!rowCells) continue;
+      let maxH = sheet.rowData?.[r]?.h ?? (sheet.defaultRowHeight ?? 26);
+      let needsBump = false;
+      for (let c = sc; c <= ec; c++) {
+        const cell = rowCells[c];
+        if (!cell) continue;
+        const val = extractCellDisplayValue(cell);
+        if (val === null) continue;
+        const text = String(val);
+        if (!text) continue;
+        const style = typeof cell.s === 'string' ? stylesDict?.[cell.s] : undefined;
+        const fs = typeof style?.fs === 'number' ? style.fs : 11;
+        const isWrap = style?.tb === 3;
+        const hasNewline = text.includes('\n');
+        if (!isWrap && !hasNewline && fs <= 13) continue;
+
+        const spanCols = mergeSpanWidthCols.get(`${r}:${c}`) ?? 1;
+        let availW = 0;
+        for (let k = 0; k < spanCols; k++) {
+          availW += colWidthMap.get(c + k) ?? sheet.columnData?.[c + k]?.w ?? (sheet.defaultColumnWidth ?? 116);
+        }
+        const effectiveW = Math.max(60, availW - 16);
+        const explicitLines = text.split(/\r?\n/);
+        let totalLines = 0;
+        for (const ln of explicitLines) {
+          if (!isWrap) {
+            totalLines += 1;
+          } else {
+            const linePx = estimateCjkDisplayWidthPx(ln, fs) - 18;
+            totalLines += Math.max(1, Math.ceil(linePx / effectiveW));
+          }
+        }
+        const lineHeightPx = Math.max(19, Math.round(fs * 1.65));
+        const neededH = Math.min(240, Math.max(26, totalLines * lineHeightPx + 10));
+        if (neededH > maxH) {
+          maxH = neededH;
+          needsBump = true;
+        }
+      }
+      if (needsBump || maxH > (sheet.rowData?.[r]?.h ?? 26)) {
+        rowUpdates.push({ row: r, data: { h: Math.round(maxH) } });
+      }
+    }
+  }
+
+  return { colUpdates, rowUpdates };
+}
+
 const MAX_CELLS_PER_BATCH = 5_000;
+const MAX_OPS_PER_BATCH = 80;
 
 /**
  * Normalizes common LLM field aliases into canonical SheetToolOperation shapes
@@ -1112,6 +1432,200 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
       };
     }
 
+    case 'add_chart': {
+      const sheetName = str('sheetName', 'sheet');
+      const chartType = normalizeChartType(r.chartType ?? r.type ?? r.kind);
+      const title = str('title', 'name', 'chartTitle') ?? '数据图表';
+      const subtitle = str('subtitle');
+      const dataRange = str('dataRange', 'range', 'sourceRange');
+      const categoriesRange = str('categoriesRange', 'xRange', 'labelsRange', 'categories');
+      const series = normalizeChartSeriesList(r.series);
+      if (!dataRange && (!series || series.length === 0)) {
+        throw new Error('add_chart 需要提供 "dataRange"（如 "A4:D12"）或 "series"（包含 valuesRange 的系列数组）');
+      }
+      const x = num('x');
+      const y = num('y');
+      const w = num('w', 'width');
+      const h = num('h', 'height');
+      const rawPalette = str('palette', 'theme');
+      const palette = rawPalette && VALID_PALETTES.has(rawPalette as SheetChartPalette)
+        ? (rawPalette as SheetChartPalette)
+        : undefined;
+      const rawLegendPos = str('legendPosition', 'legendPos');
+      const legendPosition =
+        rawLegendPos === 'top' || rawLegendPos === 'bottom' || rawLegendPos === 'right'
+          ? rawLegendPos
+          : undefined;
+      const unitSuffix = str('unitSuffix', 'unit');
+      return {
+        op: 'add_chart',
+        ...(sheetName ? { sheetName } : {}),
+        chartType,
+        title,
+        ...(subtitle ? { subtitle } : {}),
+        ...(dataRange ? { dataRange } : {}),
+        ...(categoriesRange ? { categoriesRange } : {}),
+        ...(series ? { series } : {}),
+        ...(x !== undefined ? { x } : {}),
+        ...(y !== undefined ? { y } : {}),
+        ...(w !== undefined ? { w } : {}),
+        ...(h !== undefined ? { h } : {}),
+        ...(r.showLegend !== undefined ? { showLegend: Boolean(r.showLegend) } : {}),
+        ...(legendPosition ? { legendPosition } : {}),
+        ...(r.showDataLabels !== undefined ? { showDataLabels: Boolean(r.showDataLabels) } : {}),
+        ...(r.smooth !== undefined ? { smooth: Boolean(r.smooth) } : {}),
+        ...(palette ? { palette } : {}),
+        ...(unitSuffix ? { unitSuffix } : {}),
+      };
+    }
+
+    case 'update_chart': {
+      const chartId = str('chartId', 'id');
+      const titleMatch = str('titleMatch', 'matchTitle');
+      const sheetName = str('sheetName', 'sheet');
+      const chartType = r.chartType !== undefined || r.type !== undefined
+        ? normalizeChartType(r.chartType ?? r.type)
+        : undefined;
+      const title = str('title', 'newTitle');
+      const subtitle = str('subtitle');
+      const dataRange = str('dataRange', 'range');
+      const categoriesRange = str('categoriesRange', 'xRange');
+      const series = normalizeChartSeriesList(r.series);
+      const x = num('x');
+      const y = num('y');
+      const w = num('w', 'width');
+      const h = num('h', 'height');
+      const rawPalette = str('palette', 'theme');
+      const palette = rawPalette && VALID_PALETTES.has(rawPalette as SheetChartPalette)
+        ? (rawPalette as SheetChartPalette)
+        : undefined;
+      const rawLegendPos = str('legendPosition', 'legendPos');
+      const legendPosition =
+        rawLegendPos === 'top' || rawLegendPos === 'bottom' || rawLegendPos === 'right'
+          ? rawLegendPos
+          : undefined;
+      const unitSuffix = str('unitSuffix', 'unit');
+      return {
+        op: 'update_chart',
+        ...(chartId ? { chartId } : {}),
+        ...(titleMatch ? { titleMatch } : {}),
+        ...(sheetName ? { sheetName } : {}),
+        ...(chartType ? { chartType } : {}),
+        ...(title ? { title } : {}),
+        ...(subtitle ? { subtitle } : {}),
+        ...(dataRange ? { dataRange } : {}),
+        ...(categoriesRange ? { categoriesRange } : {}),
+        ...(series ? { series } : {}),
+        ...(x !== undefined ? { x } : {}),
+        ...(y !== undefined ? { y } : {}),
+        ...(w !== undefined ? { w } : {}),
+        ...(h !== undefined ? { h } : {}),
+        ...(r.showLegend !== undefined ? { showLegend: Boolean(r.showLegend) } : {}),
+        ...(legendPosition ? { legendPosition } : {}),
+        ...(r.showDataLabels !== undefined ? { showDataLabels: Boolean(r.showDataLabels) } : {}),
+        ...(r.smooth !== undefined ? { smooth: Boolean(r.smooth) } : {}),
+        ...(palette ? { palette } : {}),
+        ...(unitSuffix ? { unitSuffix } : {}),
+      };
+    }
+
+    case 'delete_chart': {
+      const chartId = str('chartId', 'id');
+      const titleMatch = str('titleMatch', 'title', 'matchTitle');
+      const sheetName = str('sheetName', 'sheet');
+      if (!chartId && !titleMatch) {
+        throw new Error('delete_chart 需要提供 "chartId" 或 "titleMatch"');
+      }
+      return {
+        op: 'delete_chart',
+        ...(chartId ? { chartId } : {}),
+        ...(titleMatch ? { titleMatch } : {}),
+        ...(sheetName ? { sheetName } : {}),
+      };
+    }
+
+    case 'auto_fit': {
+      const sheetName = str('sheetName', 'sheet');
+      const range = str('range');
+      return {
+        op: 'auto_fit',
+        ...(sheetName ? { sheetName } : {}),
+        ...(range ? { range } : {}),
+        ...(r.columns !== undefined ? { columns: Boolean(r.columns) } : {}),
+        ...(r.rows !== undefined ? { rows: Boolean(r.rows) } : {}),
+      };
+    }
+
+    case 'set_filter': {
+      const sheetName = str('sheetName', 'sheet');
+      const range = str('range', 'targetRange');
+      const clear = Boolean(r.clear) || !range;
+      return {
+        op: 'set_filter',
+        ...(sheetName ? { sheetName } : {}),
+        ...(range ? { range } : {}),
+        clear,
+      };
+    }
+
+    case 'add_conditional_format': {
+      const sheetName = str('sheetName', 'sheet');
+      const range = str('range', 'targetRange');
+      if (!range) throw new Error('add_conditional_format 缺少 "range"（如 "B5:E25"）');
+      const rawType = String(r.ruleType ?? r.type ?? 'dataBar').trim();
+      const validTypes = new Set([
+        'dataBar',
+        'colorScale',
+        'greaterThan',
+        'lessThan',
+        'between',
+        'equal',
+        'textContains',
+        'negative',
+      ]);
+      const ruleType = (validTypes.has(rawType) ? rawType : 'dataBar') as
+        | 'dataBar'
+        | 'colorScale'
+        | 'greaterThan'
+        | 'lessThan'
+        | 'between'
+        | 'equal'
+        | 'textContains'
+        | 'negative';
+      const valRaw = r.value;
+      const value =
+        typeof valRaw === 'number' || typeof valRaw === 'string' ? valRaw : undefined;
+      const value2 = num('value2', 'maxValue');
+      return {
+        op: 'add_conditional_format',
+        ...(sheetName ? { sheetName } : {}),
+        range,
+        ruleType,
+        ...(value !== undefined ? { value } : {}),
+        ...(value2 !== undefined ? { value2 } : {}),
+        ...(str('bgColor') ? { bgColor: str('bgColor') } : {}),
+        ...(str('textColor') ? { textColor: str('textColor') } : {}),
+        ...(str('positiveColor') ? { positiveColor: str('positiveColor') } : {}),
+        ...(str('negativeColor') ? { negativeColor: str('negativeColor') } : {}),
+        ...(str('minColor') ? { minColor: str('minColor') } : {}),
+        ...(str('midColor') ? { midColor: str('midColor') } : {}),
+        ...(str('maxColor') ? { maxColor: str('maxColor') } : {}),
+      };
+    }
+
+    case 'set_cell_note': {
+      const sheetName = str('sheetName', 'sheet');
+      const cell = str('cell', 'ref', 'startCell');
+      if (!cell) throw new Error('set_cell_note 缺少单元格坐标 "cell"（如 "D30"）');
+      const note = typeof r.note === 'string' ? r.note : typeof r.comment === 'string' ? r.comment : '';
+      return {
+        op: 'set_cell_note',
+        ...(sheetName ? { sheetName } : {}),
+        cell,
+        note,
+      };
+    }
+
     default:
       throw new Error(`不支持的表格操作 op="${op}"`);
   }
@@ -1125,8 +1639,8 @@ function executeSheetOpsInternal(
   if (!Array.isArray(rawOperations) || rawOperations.length === 0) {
     throw new Error('operations must be a non-empty array');
   }
-  if (rawOperations.length > 50) {
-    throw new Error('Maximum 50 operations per batch');
+  if (rawOperations.length > MAX_OPS_PER_BATCH) {
+    throw new Error(`Maximum ${MAX_OPS_PER_BATCH} operations per batch`);
   }
   const operations = rawOperations.map((item) => normalizeSheetOperation(item));
 
@@ -1179,7 +1693,10 @@ function executeSheetOpsInternal(
               if (raw === null || raw === undefined || raw === '') {
                 next = prev?.s ? { s: prev.s } : null;
               } else if (typeof raw === 'string' && raw.trim().startsWith('=')) {
-                const formula = raw.trim();
+                const knownSheetNames = wb.sheetOrder
+                  .map((id) => wb.sheets[id]?.name)
+                  .filter((n): n is string => Boolean(n));
+                const formula = sanitizeExcelFormulaSheetRefs(raw.trim(), knownSheetNames);
                 const err = validateFormulaSyntaxBasic(formula);
                 if (err) throw new Error(err);
                 next = {
@@ -1211,7 +1728,13 @@ function executeSheetOpsInternal(
           const target = parseA1Range(op.targetRange);
           const sheet = resolveSheetFromSnapshot(wb, target.sheetName ?? src.sheetName ?? op.sheetName);
           const existingFormula = sheet.cellData[src.row]?.[src.col]?.f;
-          const baseFormula = (op.formula?.trim() || existingFormula?.trim() || '').trim();
+          const knownSheetNames = wb.sheetOrder
+            .map((id) => wb.sheets[id]?.name)
+            .filter((n): n is string => Boolean(n));
+          const baseFormula = sanitizeExcelFormulaSheetRefs(
+            (op.formula?.trim() || existingFormula?.trim() || '').trim(),
+            knownSheetNames,
+          );
           if (!baseFormula.startsWith('=')) {
             throw new Error(`fill_formula 源单元格 ${op.sourceCell} 未包含有效公式`);
           }
@@ -1290,6 +1813,21 @@ function executeSheetOpsInternal(
           }
           model.upsertStyles(newStyles, origin);
           model.setRangeCells(sheet.id, updates, origin);
+          // When AI enables wrapText on populated cells, automatically bump row heights so wrapped text never clips!
+          if (op.style.wrapText === true) {
+            const refreshedWb = model.toWorkbookSnapshot();
+            const refreshedSheet = refreshedWb.sheets[sheet.id];
+            if (refreshedSheet) {
+              const fit = computeSheetAutoFit(refreshedSheet, refreshedWb.styles, {
+                range: target,
+                columns: false,
+                rows: true,
+              });
+              if (fit.rowUpdates.length > 0) {
+                model.setRowData(sheet.id, fit.rowUpdates, origin);
+              }
+            }
+          }
           const rangeStr = `${sheet.name}!${formatA1Range(target.startRow, target.startCol, target.endRow, target.endCol)}`;
           affectedRanges.push(rangeStr);
           summaryLines.push(`美化样式 ${rangeStr}（共 ${updates.length} 格）`);
@@ -1695,12 +2233,321 @@ function executeSheetOpsInternal(
           break;
         }
 
+        case 'add_chart': {
+          const sheet = resolveSheetFromSnapshot(wb, op.sheetName);
+          // Validate A1 ranges so broken chart references are caught at dry-run
+          if (op.dataRange) parseA1Range(op.dataRange);
+          if (op.categoriesRange) parseA1Range(op.categoriesRange);
+          if (op.series) {
+            for (const s of op.series) parseA1Range(s.valuesRange);
+          }
+          const existingOnSheet = (wb.charts ?? []).filter((c) => c.sheetId === sheet.id);
+          const idx = existingOnSheet.length;
+          const defaultW = op.w ? Math.max(280, Math.min(960, Math.round(op.w))) : 480;
+          const defaultH = op.h ? Math.max(220, Math.min(680, Math.round(op.h))) : 300;
+          // Auto-arrange multiple charts cleanly in a 2-column dashboard grid
+          const defaultX = op.x !== undefined ? Math.max(16, Math.round(op.x)) : 48 + (idx % 2) * (defaultW + 24);
+          const defaultY = op.y !== undefined ? Math.max(16, Math.round(op.y)) : 48 + Math.floor(idx / 2) * (defaultH + 24);
+
+          const created = model.upsertChart(
+            {
+              sheetId: sheet.id,
+              chartType: op.chartType,
+              title: op.title,
+              ...(op.subtitle ? { subtitle: op.subtitle } : {}),
+              ...(op.dataRange ? { dataRange: op.dataRange } : {}),
+              ...(op.categoriesRange ? { categoriesRange: op.categoriesRange } : {}),
+              ...(op.series ? { series: op.series } : {}),
+              x: defaultX,
+              y: defaultY,
+              w: defaultW,
+              h: defaultH,
+              showLegend: op.showLegend !== false,
+              legendPosition: op.legendPosition ?? 'bottom',
+              showDataLabels: op.showDataLabels ?? false,
+              smooth: op.smooth ?? (op.chartType === 'line' || op.chartType === 'area'),
+              palette: op.palette ?? 'business',
+              ...(op.unitSuffix ? { unitSuffix: op.unitSuffix } : {}),
+            },
+            origin,
+          );
+          const chartTypeLabels: Record<SheetChartType, string> = {
+            column: '柱状图',
+            stacked_column: '堆叠柱状图',
+            bar: '条形图',
+            line: '折线图',
+            area: '面积图',
+            pie: '饼图',
+            doughnut: '环形图',
+            combo: '柱折组合图',
+            scatter: '散点图',
+          };
+          summaryLines.push(
+            `在「${sheet.name}」插入${chartTypeLabels[created.chartType]}「${created.title}」（数据源 ${created.dataRange ?? created.series?.map((s) => s.valuesRange).join(', ')}）`,
+          );
+          break;
+        }
+
+        case 'update_chart': {
+          const allCharts = wb.charts ?? [];
+          const sheet = op.sheetName ? resolveSheetFromSnapshot(wb, op.sheetName) : undefined;
+          const candidates = sheet ? allCharts.filter((c) => c.sheetId === sheet.id) : allCharts;
+          const target =
+            (op.chartId ? candidates.find((c) => c.id === op.chartId) : undefined) ??
+            (op.titleMatch
+              ? candidates.find((c) => c.title.toLowerCase().includes(op.titleMatch!.toLowerCase()))
+              : undefined) ??
+            (candidates.length === 1 ? candidates[0] : undefined);
+          if (!target) {
+            throw new Error(`未找到可更新的图表（chartId=${op.chartId ?? ''} titleMatch=${op.titleMatch ?? ''}）`);
+          }
+          if (op.dataRange) parseA1Range(op.dataRange);
+          if (op.categoriesRange) parseA1Range(op.categoriesRange);
+          if (op.series) {
+            for (const s of op.series) parseA1Range(s.valuesRange);
+          }
+          const updated: SheetChartConfig = {
+            ...target,
+            ...(op.chartType ? { chartType: op.chartType } : {}),
+            ...(op.title ? { title: op.title } : {}),
+            ...(op.subtitle !== undefined ? { subtitle: op.subtitle } : {}),
+            ...(op.dataRange !== undefined ? { dataRange: op.dataRange } : {}),
+            ...(op.categoriesRange !== undefined ? { categoriesRange: op.categoriesRange } : {}),
+            ...(op.series !== undefined ? { series: op.series } : {}),
+            ...(op.x !== undefined ? { x: Math.max(0, Math.round(op.x)) } : {}),
+            ...(op.y !== undefined ? { y: Math.max(0, Math.round(op.y)) } : {}),
+            ...(op.w !== undefined ? { w: Math.max(260, Math.min(1000, Math.round(op.w))) } : {}),
+            ...(op.h !== undefined ? { h: Math.max(200, Math.min(720, Math.round(op.h))) } : {}),
+            ...(op.showLegend !== undefined ? { showLegend: op.showLegend } : {}),
+            ...(op.legendPosition ? { legendPosition: op.legendPosition } : {}),
+            ...(op.showDataLabels !== undefined ? { showDataLabels: op.showDataLabels } : {}),
+            ...(op.smooth !== undefined ? { smooth: op.smooth } : {}),
+            ...(op.palette ? { palette: op.palette } : {}),
+            ...(op.unitSuffix !== undefined ? { unitSuffix: op.unitSuffix } : {}),
+          };
+          model.upsertChart(updated, origin);
+          summaryLines.push(`更新图表「${updated.title}」配置`);
+          break;
+        }
+
+        case 'delete_chart': {
+          const allCharts = wb.charts ?? [];
+          const sheet = op.sheetName ? resolveSheetFromSnapshot(wb, op.sheetName) : undefined;
+          const candidates = sheet ? allCharts.filter((c) => c.sheetId === sheet.id) : allCharts;
+          const target =
+            (op.chartId ? candidates.find((c) => c.id === op.chartId) : undefined) ??
+            (op.titleMatch
+              ? candidates.find((c) => c.title.toLowerCase().includes(op.titleMatch!.toLowerCase()))
+              : undefined);
+          if (!target) {
+            throw new Error(`未找到要删除的图表（chartId=${op.chartId ?? ''} titleMatch=${op.titleMatch ?? ''}）`);
+          }
+          model.deleteChart(target.id, origin);
+          summaryLines.push(`删除图表「${target.title}」`);
+          break;
+        }
+
+        case 'auto_fit': {
+          const parsedRange = op.range ? parseA1Range(op.range) : undefined;
+          const sheet = resolveSheetFromSnapshot(wb, parsedRange?.sheetName ?? op.sheetName);
+          const fit = computeSheetAutoFit(sheet, wb.styles, {
+            range: parsedRange,
+            columns: op.columns,
+            rows: op.rows,
+          });
+          if (fit.colUpdates.length > 0) model.setColumnData(sheet.id, fit.colUpdates, origin);
+          if (fit.rowUpdates.length > 0) model.setRowData(sheet.id, fit.rowUpdates, origin);
+          summaryLines.push(
+            `自适应调整「${sheet.name}」列宽（${fit.colUpdates.length} 列）与行高（${fit.rowUpdates.length} 行）`,
+          );
+          break;
+        }
+
+        case 'set_filter': {
+          const parsedRange = op.range ? parseA1Range(op.range) : undefined;
+          const sheet = resolveSheetFromSnapshot(wb, parsedRange?.sheetName ?? op.sheetName);
+          if (op.clear || !parsedRange) {
+            model.upsertPluginResource(
+              'SHEET_FILTER_PLUGIN',
+              (cur) => {
+                const next = { ...cur };
+                delete next[sheet.id];
+                return next;
+              },
+              origin,
+            );
+            summaryLines.push(`清除「${sheet.name}」自动筛选`);
+          } else {
+            const ref = {
+              startRow: parsedRange.startRow,
+              endRow: parsedRange.endRow,
+              startColumn: parsedRange.startCol,
+              endColumn: parsedRange.endCol,
+            };
+            model.upsertPluginResource(
+              'SHEET_FILTER_PLUGIN',
+              (cur) => ({
+                ...cur,
+                [sheet.id]: { ref, filterColumns: [], cachedFilteredOut: [] },
+              }),
+              origin,
+            );
+            const rangeStr = `${sheet.name}!${formatA1Range(ref.startRow, ref.startColumn, ref.endRow, ref.endColumn)}`;
+            affectedRanges.push(rangeStr);
+            summaryLines.push(`为 ${rangeStr} 启用表头自动筛选`);
+          }
+          break;
+        }
+
+        case 'add_conditional_format': {
+          const parsedRange = parseA1Range(op.range);
+          const sheet = resolveSheetFromSnapshot(wb, parsedRange.sheetName ?? op.sheetName);
+          const cfId = `cf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+          const ranges = [
+            {
+              startRow: parsedRange.startRow,
+              endRow: parsedRange.endRow,
+              startColumn: parsedRange.startCol,
+              endColumn: parsedRange.endCol,
+            },
+          ];
+          let rule: Record<string, unknown>;
+          if (op.ruleType === 'dataBar') {
+            rule = {
+              type: 'dataBar',
+              isShowValue: true,
+              config: {
+                min: { type: 'min' },
+                max: { type: 'max' },
+                isGradient: true,
+                positiveColor: normalizeHexColor(op.positiveColor) ?? '#3B82F6',
+                nativeColor: normalizeHexColor(op.negativeColor) ?? '#EF4444',
+              },
+            };
+          } else if (op.ruleType === 'colorScale') {
+            rule = {
+              type: 'colorScale',
+              config: [
+                { index: 0, color: normalizeHexColor(op.minColor) ?? '#FEE2E2', value: { type: 'min' } },
+                { index: 1, color: normalizeHexColor(op.midColor) ?? '#FEF9C3', value: { type: 'percentile', value: 50 } },
+                { index: 2, color: normalizeHexColor(op.maxColor) ?? '#DCFCE7', value: { type: 'max' } },
+              ],
+            };
+          } else {
+            const operator =
+              op.ruleType === 'negative'
+                ? 'lessThan'
+                : op.ruleType === 'textContains'
+                  ? 'containsText'
+                  : op.ruleType;
+            const subType = op.ruleType === 'textContains' ? 'text' : 'number';
+            const val =
+              op.ruleType === 'negative'
+                ? 0
+                : op.ruleType === 'between'
+                  ? [Number(op.value ?? 0), Number(op.value2 ?? 100)]
+                  : op.value ?? 0;
+            rule = {
+              type: 'highlightCell',
+              subType,
+              operator,
+              value: val,
+              style: {
+                bg: { rgb: normalizeHexColor(op.bgColor) ?? (op.ruleType === 'negative' ? '#FEE2E2' : '#FEF3C7') },
+                cl: { rgb: normalizeHexColor(op.textColor) ?? (op.ruleType === 'negative' ? '#B91C1C' : '#92400E') },
+                bl: 1,
+              },
+            };
+          }
+          model.upsertPluginResource(
+            'SHEET_CONDITIONAL_FORMATTING_PLUGIN',
+            (cur) => {
+              const existing = Array.isArray(cur[sheet.id]) ? [...cur[sheet.id]] : [];
+              existing.push({ cfId, ranges, rule, stopIfTrue: false });
+              return { ...cur, [sheet.id]: existing };
+            },
+            origin,
+          );
+          const rangeStr = `${sheet.name}!${formatA1Range(parsedRange.startRow, parsedRange.startCol, parsedRange.endRow, parsedRange.endCol)}`;
+          affectedRanges.push(rangeStr);
+          summaryLines.push(`为 ${rangeStr} 添加条件格式（${op.ruleType}）`);
+          break;
+        }
+
+        case 'set_cell_note': {
+          const parsedCell = parseA1Cell(op.cell);
+          const sheet = resolveSheetFromSnapshot(wb, parsedCell.sheetName ?? op.sheetName);
+          const noteText = op.note.trim();
+          model.upsertPluginResource(
+            'SHEET_NOTE_PLUGIN',
+            (cur) => {
+              const sheetNotes: Record<string, Record<string, unknown>> =
+                cur[sheet.id] && typeof cur[sheet.id] === 'object' ? { ...cur[sheet.id] } : {};
+              const rKey = String(parsedCell.row);
+              const cKey = String(parsedCell.col);
+              const rowNotes = sheetNotes[rKey] && typeof sheetNotes[rKey] === 'object' ? { ...sheetNotes[rKey] } : {};
+              if (!noteText) {
+                delete rowNotes[cKey];
+              } else {
+                rowNotes[cKey] = { note: noteText, width: 220, height: 96, show: false };
+              }
+              sheetNotes[rKey] = rowNotes;
+              return { ...cur, [sheet.id]: sheetNotes };
+            },
+            origin,
+          );
+          const refStr = `${sheet.name}!${formatA1Cell(parsedCell.row, parsedCell.col)}`;
+          summaryLines.push(noteText ? `为 ${refStr} 添加单元格批注` : `清除 ${refStr} 单元格批注`);
+          break;
+        }
+
         default: {
           throw new Error(`Unsupported sheet operation: ${String((op as Record<string, unknown>).op)}`);
         }
       }
     }
   }, origin);
+
+  // Static Formula Pitfall Guard: detect `#VALUE!` trap where a formula returns a string placeholder
+  // like `IFERROR(..., "-")` and a downstream formula performs arithmetic on that cell!
+  const postWb = model.toWorkbookSnapshot();
+  for (const sid of postWb.sheetOrder) {
+    const sh = postWb.sheets[sid];
+    if (!sh) continue;
+    const stringFallbackRefs = new Set<string>();
+    const formulas: Array<{ ref: string; formula: string }> = [];
+    for (const [rKey, cols] of Object.entries(sh.cellData)) {
+      const r = Number(rKey);
+      for (const [cKey, cell] of Object.entries(cols)) {
+        if (typeof cell.f !== 'string' || !cell.f.trim()) continue;
+        const ref = formatA1Cell(r, Number(cKey));
+        const f = cell.f.trim();
+        formulas.push({ ref, formula: f });
+        if (/(?:IFERROR|IFNA|IF)\s*\([^)]*,\s*"[^"]*"\s*\)/i.test(f)) {
+          stringFallbackRefs.add(ref);
+        }
+      }
+    }
+    if (stringFallbackRefs.size > 0) {
+      const riskyDownstream: string[] = [];
+      for (const { ref, formula } of formulas) {
+        if (!/[+\-*/]/.test(formula)) continue;
+        if (/\b(?:N|VALUE|ISNUMBER|SUM)\s*\(/i.test(formula)) continue;
+        for (const strRef of stringFallbackRefs) {
+          const refRe = new RegExp(`(?<![A-Z0-9_!])${strRef}(?![0-9])`, 'i');
+          if (refRe.test(formula)) {
+            riskyDownstream.push(`${sh.name}!${ref} (${formula}) 引用了可能返回文本的 ${strRef}`);
+            break;
+          }
+        }
+      }
+      if (riskyDownstream.length > 0) {
+        warnings.push(
+          `公式 #VALUE! 风险预警：${riskyDownstream.slice(0, 3).join('；')}。请将 IFERROR/IF 的数值兜底改为 0（用数字格式 0.00%;-0.00%;"-" 显示短横线），或对运算单元格使用 N(...) 包裹，避免出现 #VALUE! 错误！`,
+        );
+      }
+    }
+  }
 
   if (affectedCellCount >= 30) {
     isHighRisk = true;

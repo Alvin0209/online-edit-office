@@ -147,6 +147,51 @@ export interface SheetCellData {
   custom?: Record<string, unknown>;
 }
 
+export type SheetChartType =
+  | 'column'
+  | 'stacked_column'
+  | 'bar'
+  | 'line'
+  | 'area'
+  | 'pie'
+  | 'doughnut'
+  | 'combo'
+  | 'scatter';
+
+export type SheetChartPalette = 'business' | 'ocean' | 'emerald' | 'warm' | 'vivid';
+
+export interface SheetChartSeriesSpec {
+  name?: string;
+  valuesRange: string;
+  color?: string;
+  seriesType?: 'column' | 'line';
+  yAxis?: 'left' | 'right';
+}
+
+export interface SheetChartConfig {
+  id: string;
+  sheetId: string;
+  chartType: SheetChartType;
+  title: string;
+  subtitle?: string;
+  /** Single A1 data block (e.g. "A4:D12" or "'利润表'!A3:D10") */
+  dataRange?: string;
+  /** Optional explicit categories range (e.g. "A5:A12") */
+  categoriesRange?: string;
+  /** Optional explicit series ranges (supports multi-axis combo & cross-sheet series) */
+  series?: SheetChartSeriesSpec[];
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  showLegend?: boolean;
+  legendPosition?: 'top' | 'bottom' | 'right';
+  showDataLabels?: boolean;
+  smooth?: boolean;
+  palette?: SheetChartPalette;
+  unitSuffix?: string;
+}
+
 export type SlideElementType =
   | 'title'
   | 'text'

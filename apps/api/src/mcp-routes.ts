@@ -48,7 +48,7 @@ const VALID_SCOPE_SET = new Set<string>(ALL_MCP_SCOPES);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 const MCP_SERVER_NAME = 'online-office-mcp';
-const MCP_SERVER_VERSION = '0.5.0';
+const MCP_SERVER_VERSION = '0.6.0';
 
 export interface McpRouteUser {
   id: string;
@@ -951,7 +951,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
       requiredScope: 'sheet:write',
       category: 'sheet',
       description:
-        'Atomically execute an ordered batch of spreadsheet operations (write_range, fill_formula, clear_range, format_range, insert_rows, delete_rows, insert_cols, delete_cols, merge_cells, unmerge_cells, set_column_width, set_row_height, set_freeze, create_sheet, rename_sheet, delete_sheet, sort_range, deduplicate_rows, create_summary_sheet) in a single real-time CRDT transaction with optional dryRun preview and automatic backup snapshot on high-risk edits.',
+        'Atomically execute an ordered batch of up to 80 WPS-grade spreadsheet operations (write_range, fill_formula, clear_range, format_range, add_chart, update_chart, delete_chart, auto_fit, set_filter, add_conditional_format, set_cell_note, insert_rows, delete_rows, insert_cols, delete_cols, merge_cells, unmerge_cells, set_column_width, set_row_height, set_freeze, create_sheet, rename_sheet, delete_sheet, sort_range, deduplicate_rows, create_summary_sheet) in a single real-time CRDT transaction with optional dryRun preview and automatic backup snapshot on high-risk edits.',
       inputSchema: {
         type: 'object',
         properties: {

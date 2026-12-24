@@ -224,7 +224,7 @@ const VALID_PROTOCOLS = new Set<AiProviderProtocol>(['openai', 'anthropic', 'gem
 const MAX_INSTRUCTION_CHARS = 4_000;
 const MAX_SELECTION_TEXT_CHARS = 32_000;
 const MAX_SELECTED_CELLS = 500;
-const MAX_AGENT_TURNS = 6;
+const MAX_AGENT_TURNS = 8;
 
 function readAiConfig() {
   const enabled =
@@ -804,7 +804,7 @@ function buildStagePlanTool(docType: DocType): LlmToolSchema {
     props.operations = {
       type: 'array',
       description:
-        'Ordered SheetToolOperation objects (A1 coordinates). Exact fields: write_range{startCell,values,sheetName?}, fill_formula{sourceCell,targetRange,formula?,sheetName?}, format_range{range,style,sheetName?}, set_freeze{rows,cols,sheetName?}, create_sheet{name}, rename_sheet{sheetName,newName}, delete_sheet{sheetName}, merge_cells{range}, set_column_width{range,width}, set_row_height{startRow,endRow?,height}, insert_rows/delete_rows{atRow,count}, insert_cols/delete_cols{atCol,count}, clear_range{range}, sort_range{range,sortByCol,order?,hasHeader?}, deduplicate_rows{range,keyCols?,hasHeader?}, create_summary_sheet{groupByCol,valueCols,targetSheetName,aggregation?,sourceSheetName?}.',
+        'Ordered SheetToolOperation objects (A1 coordinates). Exact fields: write_range{startCell,values,sheetName?}, fill_formula{sourceCell,targetRange,formula?,sheetName?}, format_range{range,style,sheetName?}, add_chart{chartType:column|stacked_column|bar|line|area|pie|doughnut|combo|scatter,title,dataRange?,categoriesRange?,series?,showLegend?,legendPosition?,showDataLabels?,smooth?,palette?,sheetName?}, update_chart{chartId?,titleMatch?,chartType?,title?,dataRange?,showDataLabels?,palette?}, delete_chart{chartId?,titleMatch?}, auto_fit{sheetName?,range?,columns?,rows?}, set_filter{range?,clear?,sheetName?}, add_conditional_format{range,ruleType:dataBar|colorScale|greaterThan|lessThan|between|equal|textContains|negative,value?,value2?,bgColor?,textColor?,positiveColor?,sheetName?}, set_cell_note{cell,note,sheetName?}, set_freeze{rows,cols,sheetName?}, create_sheet{name}, rename_sheet{sheetName,newName}, delete_sheet{sheetName}, merge_cells{range}, set_column_width{range,width}, set_row_height{startRow,endRow?,height}, insert_rows/delete_rows{atRow,count}, insert_cols/delete_cols{atCol,count}, clear_range{range}, sort_range{range,sortByCol,order?,hasHeader?}, deduplicate_rows{range,keyCols?,hasHeader?}, create_summary_sheet{groupByCol,valueCols,targetSheetName,aggregation?,sourceSheetName?}.',
       items: { type: 'object' },
     };
   } else if (docType === 'doc') {
@@ -1519,6 +1519,11 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
                   }
                   nextSheetOps = rawSheetOps.map((o) => normalizeSheetOperation(o));
                   nextDiff = applySheetOperations(ydoc, nextSheetOps, { dryRun: true });
+                  // Self-correct `#VALUE!` formula trap automatically before staging if turns remain!
+                  const valueTrapWarn = nextDiff.warnings.find((w) => w.includes('公式 #VALUE! 风险预警'));
+                  if (valueTrapWarn && turn < MAX_AGENT_TURNS - 1) {
+                    throw new Error(valueTrapWarn);
+                  }
                   nextSummaryLines.push(...nextDiff.summaryLines);
                   highRisk = highRisk || nextDiff.isHighRisk;
                 }
