@@ -3159,6 +3159,48 @@ export interface SuiteBatchResult {
   isHighRisk: boolean;
 }
 
+export interface OfficeOperationBatch {
+  sheetOps: SheetToolOperation[];
+  wordOps: WordToolOperation[];
+  slideOps: SlideToolOperation[];
+  pdfOps: PdfToolOperation[];
+}
+
+/**
+ * Replays a complete multi-suite CRDT batch inside one isolated Y.Doc.
+ * This catches cross-suite ordering failures before the live document is mutated.
+ */
+export function preflightOfficeOperations(
+  ydoc: Y.Doc,
+  batch: OfficeOperationBatch,
+  pdfAuthor: { authorId: string; authorName: string },
+  origin = 'ai-office-preflight',
+): void {
+  const clone = new Y.Doc();
+  try {
+    const state = Y.encodeStateAsUpdateV2(ydoc);
+    if (state.byteLength > 0) Y.applyUpdateV2(clone, state);
+    if (batch.sheetOps.length > 0) {
+      applySheetOperations(clone, batch.sheetOps, { origin });
+    }
+    if (batch.wordOps.length > 0) {
+      applyWordOperations(clone, batch.wordOps, { origin });
+    }
+    if (batch.slideOps.length > 0) {
+      applySlideOperations(clone, batch.slideOps, { origin });
+    }
+    if (batch.pdfOps.length > 0) {
+      applyPdfOperations(clone, batch.pdfOps, {
+        authorId: pdfAuthor.authorId,
+        authorName: pdfAuthor.authorName,
+        origin,
+      });
+    }
+  } finally {
+    clone.destroy();
+  }
+}
+
 function buildProseMirrorTableNode(headers: string[], rows: string[][]): Y.XmlElement {
   const table = new Y.XmlElement('table');
   const allRows: Array<{ cells: string[]; isHeader: boolean }> = [];

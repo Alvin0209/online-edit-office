@@ -16,6 +16,7 @@ import {
   applySheetOperations,
   applySlideOperations,
   applyWordOperations,
+  preflightOfficeOperations,
 } from '@online-office/shared-schema';
 import * as Y from 'yjs';
 import {
@@ -412,6 +413,20 @@ export function SmartTransformDrawer({
     summary: string;
   }, backup = autoBackupOnHighRisk): Promise<string> => {
     const doneMessages: string[] = [];
+
+    // Revalidate the complete CRDT batch immediately before mutation. The API response is
+    // advisory and the live document may have changed while the proposal was open.
+    preflightOfficeOperations(
+      ydoc,
+      {
+        sheetOps: plan.sheetOps,
+        wordOps: plan.wordOps,
+        slideOps: plan.slideOps,
+        pdfOps: plan.pdfOps,
+      },
+      { authorId: userId, authorName: `${userName} (AI)` },
+      'local-smart-transform-preflight',
+    );
 
     if (plan.isHighRisk && backup) {
       try {

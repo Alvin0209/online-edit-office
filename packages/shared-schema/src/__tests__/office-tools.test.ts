@@ -19,6 +19,7 @@ import {
   normalizeSheetOperation,
   parseA1Cell,
   parseA1Range,
+  preflightOfficeOperations,
   querySheetCells,
   readSheetRange,
   sanitizeExcelFormulaSheetRefs,
@@ -163,6 +164,53 @@ describe('office-tools: Spreadsheet introspection & deterministic batch operatio
 });
 
 describe('office-tools: Word / Slide / PDF structured CRDT edits', () => {
+  it('preflights mixed office operations on one isolated clone without mutating the source', () => {
+    const ydoc = new Y.Doc();
+    initializeUnifiedYDoc(ydoc, { docId: 'mixed-preflight', docType: 'doc', title: '混合批次' });
+    try {
+      const before = Y.encodeStateAsUpdateV2(ydoc);
+      preflightOfficeOperations(
+        ydoc,
+        {
+          sheetOps: [],
+          wordOps: [{ op: 'append_markdown', markdown: '预检段落' }],
+          slideOps: [],
+          pdfOps: [{ op: 'add_note', page: 1, x: 0.1, y: 0.1, text: '预检批注' }],
+        },
+        { authorId: 'ai-user', authorName: 'AI' },
+      );
+      expect(Y.encodeStateAsUpdateV2(ydoc)).toEqual(before);
+    } finally {
+      ydoc.destroy();
+    }
+  });
+
+  it('fails a later operation during mixed preflight before any live write', () => {
+    const ydoc = new Y.Doc();
+    initializeUnifiedYDoc(ydoc, { docId: 'mixed-preflight-failure', docType: 'slide', title: '混合批次' });
+    try {
+      const before = Y.encodeStateAsUpdateV2(ydoc);
+      expect(() =>
+        preflightOfficeOperations(
+          ydoc,
+          {
+            sheetOps: [],
+            wordOps: [],
+            slideOps: [
+              { op: 'add_slide', title: '预检页' },
+              { op: 'add_element', slideIndex: 1, content: '' },
+            ],
+            pdfOps: [],
+          },
+          { authorId: 'ai-user', authorName: 'AI' },
+        ),
+      ).toThrow();
+      expect(Y.encodeStateAsUpdateV2(ydoc)).toEqual(before);
+    } finally {
+      ydoc.destroy();
+    }
+  });
+
   it('writes Word Markdown with explicit null mark stops (no mark bleeding)', () => {
     const ydoc = new Y.Doc();
     initializeUnifiedYDoc(ydoc, { docId: 'test-doc', docType: 'doc', title: '测试文档' });
