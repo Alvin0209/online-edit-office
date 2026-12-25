@@ -16,9 +16,9 @@ npx tsc -p apps/mcp/tsconfig.json
 | Variable | Default | Description |
 | --- | --- | --- |
 | `OFFICE_API_URL` | `http://127.0.0.1:4000` | Base URL of the Online Office API server. |
-| `OFFICE_USER_ID` | `11111111-1111-4111-8111-111111111111` | User UUID sent as `X-User-Id` on every API call (defaults to seed user Alice). |
+| `OFFICE_USER_ID` | unset | Optional user UUID sent as `X-User-Id` for local development. The bridge fails closed when neither this value nor `OFFICE_API_TOKEN` is configured. |
 | `MCP_READ_ONLY` | `1` | Safe read-only guard. Set explicitly to `0` to expose guarded write tools. |
-| `OFFICE_API_TIMEOUT_MS` | `15000` | Per-request HTTP timeout in milliseconds (`1000`–`120000`). |
+| `OFFICE_API_TIMEOUT_MS` | `30000` | Per-request HTTP timeout in milliseconds (`2000`–`180000`). |
 
 ## Tools
 

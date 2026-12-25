@@ -15,6 +15,10 @@
       "types": "./dist/node.d.ts",
       "import": "./dist/node.js"
     },
+    "./pdf-annotations": {
+      "types": "./dist/pdf-annotations.d.ts",
+      "import": "./dist/pdf-annotations.js"
+    },
     "./excel-templates": {
       "types": "./dist/excel-templates.d.ts",
       "import": "./dist/excel-templates.js"
@@ -25,6 +29,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "pdf-lib": "^1.17.1",
     "yjs": "^13.6.27"
   },
   "devDependencies": {

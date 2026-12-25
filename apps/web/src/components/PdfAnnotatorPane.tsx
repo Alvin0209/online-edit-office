@@ -82,97 +82,6 @@ function hexToRgb01(hex: string): { r: number; g: number; b: number } {
   };
 }
 
-async function renderStickyNoteToPng(
-  text: string,
-  accentColor: string,
-): Promise<{ pngBytes: Uint8Array; cssWidth: number; cssHeight: number }> {
-  const dpr = 3;
-  const maxWidth = 220;
-  const padLeft = 12;
-  const padRight = 10;
-  const padY = 7;
-  const fontSize = 12;
-  const lineHeight = 18;
-  const fontSpec = `500 ${fontSize}px "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif`;
-
-  const measureCanvas = document.createElement('canvas');
-  const mCtx = measureCanvas.getContext('2d')!;
-  mCtx.font = fontSpec;
-
-  const maxTextWidth = maxWidth - padLeft - padRight;
-  const lines: string[] = [];
-  for (const rawPara of text.split('\n')) {
-    if (!rawPara) {
-      lines.push('');
-      continue;
-    }
-    let current = '';
-    for (const ch of rawPara) {
-      const next = current + ch;
-      if (mCtx.measureText(next).width > maxTextWidth && current.length > 0) {
-        lines.push(current);
-        current = ch;
-      } else {
-        current = next;
-      }
-    }
-    if (current) lines.push(current);
-  }
-  if (lines.length === 0) lines.push(' ');
-
-  const widest = Math.max(...lines.map((l) => mCtx.measureText(l).width));
-  const cssWidth = Math.ceil(Math.min(maxWidth, Math.max(88, widest + padLeft + padRight + 2)));
-  const cssHeight = Math.ceil(lines.length * lineHeight + padY * 2);
-
-  const canvas = document.createElement('canvas');
-  canvas.width = cssWidth * dpr;
-  canvas.height = cssHeight * dpr;
-  const ctx = canvas.getContext('2d')!;
-  ctx.scale(dpr, dpr);
-
-  const radius = 6;
-  const drawRoundRect = (x: number, y: number, w: number, h: number, r: number) => {
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.lineTo(x + w - r, y);
-    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-    ctx.lineTo(x + w, y + h - r);
-    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-    ctx.lineTo(x + r, y + h);
-    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-    ctx.lineTo(x, y + r);
-    ctx.quadraticCurveTo(x, y, x + r, y);
-    ctx.closePath();
-  };
-
-  ctx.save();
-  drawRoundRect(0.5, 0.5, cssWidth - 1, cssHeight - 1, radius);
-  ctx.fillStyle = '#FEFCE8';
-  ctx.fill();
-  ctx.clip();
-  ctx.fillStyle = accentColor || '#2563EB';
-  ctx.fillRect(0, 0, 4.5, cssHeight);
-  ctx.restore();
-
-  drawRoundRect(0.5, 0.5, cssWidth - 1, cssHeight - 1, radius);
-  ctx.strokeStyle = '#FDE047';
-  ctx.lineWidth = 1;
-  ctx.stroke();
-
-  ctx.font = fontSpec;
-  ctx.fillStyle = '#1E293B';
-  ctx.textBaseline = 'middle';
-  lines.forEach((line, idx) => {
-    ctx.fillText(line, padLeft, padY + idx * lineHeight + lineHeight / 2);
-  });
-
-  const blob = await new Promise<Blob>((resolve, reject) =>
-    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG export failed'))), 'image/png'),
-  );
-  const pngBytes = new Uint8Array(await blob.arrayBuffer());
-  return { pngBytes, cssWidth, cssHeight };
-}
-
 function isTyping(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   return target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable;
@@ -1311,7 +1220,10 @@ function PdfAnnotatorPaneImpl({
     if (!effectivePdfUrl && !baseAssetId) return;
     setExporting(true);
     try {
-      const { PDFDocument, degrees, rgb } = await import('pdf-lib');
+      const [{ PDFDocument, degrees }, { appendNativePdfAnnotation }] = await Promise.all([
+        import('pdf-lib'),
+        import('@online-office/shared-schema/pdf-annotations'),
+      ]);
       const baseBytes = await fetchVerifiedPdfBytes();
       const outDoc = await PDFDocument.load(baseBytes, { ignoreEncryption: true });
       const pages = outDoc.getPages();
@@ -1328,54 +1240,61 @@ function PdfAnnotatorPaneImpl({
         if (ann.type === 'highlight') {
           for (const r of ann.rects) {
             const pt = normalizedRectToPdfPointsWithBox(r, cropBox, intrinsicRot);
-            pg.drawRectangle({
-              x: pt.x,
-              y: pt.y,
-              width: pt.width,
-              height: pt.height,
-              color: rgb(col.r, col.g, col.b),
-              opacity: 0.35,
+            appendNativePdfAnnotation(pg, {
+              kind: 'highlight',
+              id: `${ann.id}-${r.x}-${r.y}`,
+              rect: pt,
+              quadPoints: [
+                pt.x,
+                pt.y + pt.height,
+                pt.x + pt.width,
+                pt.y + pt.height,
+                pt.x,
+                pt.y,
+                pt.x + pt.width,
+                pt.y,
+              ],
+              color: col,
+              opacity: ann.style.opacity,
+              author: ann.authorId,
+              content: ann.textQuote?.exact,
             });
           }
         } else if (ann.type === 'freetext' && ann.rects[0]) {
-          const noteText = ann.content || '批注';
-          const { pngBytes, cssWidth, cssHeight } = await renderStickyNoteToPng(
-            noteText,
-            ann.style.color,
-          );
-          const pngImg = await outDoc.embedPng(pngBytes);
-          const uprightW = intrinsicRot % 180 !== 0 ? cropBox.height : cropBox.width;
-          const refViewportWidth = 714;
-          const ptWidth = (cssWidth / refViewportWidth) * uprightW;
-          const ptHeight = (cssHeight / refViewportWidth) * uprightW;
-          const [ax, ay] = normalizedPointToPdfPointWithBox(
-            [ann.rects[0].x, ann.rects[0].y],
-            cropBox,
-            intrinsicRot,
-          );
-          const clampedX = Math.max(cropBox.x + 4, Math.min(cropBox.x + cropBox.width - ptWidth - 4, ax));
-          const clampedY = Math.max(cropBox.y + 4, Math.min(cropBox.y + cropBox.height - ptHeight - 4, ay - ptHeight));
-
-          pg.drawImage(pngImg, {
-            x: clampedX,
-            y: clampedY,
-            width: ptWidth,
-            height: ptHeight,
+          const pt = normalizedRectToPdfPointsWithBox(ann.rects[0], cropBox, intrinsicRot);
+          appendNativePdfAnnotation(pg, {
+            kind: 'text',
+            id: ann.id,
+            rect: pt,
+            color: col,
+            opacity: ann.style.opacity,
+            author: ann.authorId,
+            content: ann.content || '批注',
           });
         } else if (ann.type === 'ink' && ann.inkPaths) {
-          for (const path of ann.inkPaths) {
-            for (let i = 1; i < path.length; i++) {
-              const [sx, sy] = normalizedPointToPdfPointWithBox(path[i - 1], cropBox, intrinsicRot);
-              const [ex, ey] = normalizedPointToPdfPointWithBox(path[i], cropBox, intrinsicRot);
-              pg.drawLine({
-                start: { x: sx, y: sy },
-                end: { x: ex, y: ey },
-                thickness: ann.style.strokeWidth ?? 2,
-                color: rgb(col.r, col.g, col.b),
-                opacity: ann.style.opacity,
-              });
-            }
-          }
+          const paths = ann.inkPaths.map((path) =>
+            path.map((point) => normalizedPointToPdfPointWithBox(point, cropBox, intrinsicRot)),
+          );
+          const allPoints = paths.flat();
+          if (allPoints.length === 0) continue;
+          const xs = allPoints.map(([x]) => x);
+          const ys = allPoints.map(([, y]) => y);
+          appendNativePdfAnnotation(pg, {
+            kind: 'ink',
+            id: ann.id,
+            rect: {
+              x: Math.min(...xs),
+              y: Math.min(...ys),
+              width: Math.max(...xs) - Math.min(...xs),
+              height: Math.max(...ys) - Math.min(...ys),
+            },
+            paths,
+            strokeWidth: ann.style.strokeWidth ?? 2,
+            color: col,
+            opacity: ann.style.opacity,
+            author: ann.authorId,
+            content: ann.content,
+          });
         }
       }
 
