@@ -831,6 +831,8 @@ function PdfAnnotatorPaneImpl({
     textCacheRef.current.clear();
     let cancelled = false;
     let activeTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
+    let loadedDoc: pdfjsLib.PDFDocumentProxy | null = null;
+    setPdfProxy(null);
     setLoadState('loading');
     setLoadError(null);
 
@@ -857,6 +859,7 @@ function PdfAnnotatorPaneImpl({
         return;
       }
       const doc = await activeTask.promise;
+      loadedDoc = doc;
       if (cancelled) return;
       setPdfProxy(doc);
       setLoadState('ready');
@@ -924,6 +927,7 @@ function PdfAnnotatorPaneImpl({
     return () => {
       cancelled = true;
       textCacheRef.current.clear();
+      if (loadedDoc) void loadedDoc.cleanup().catch(() => {});
       if (activeTask) void activeTask.destroy();
     };
   }, [baseAssetId, pdfUrlOverride, effectivePdfUrl, pdfPassword, reloadNonce]);
