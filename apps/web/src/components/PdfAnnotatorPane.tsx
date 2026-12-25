@@ -1295,6 +1295,29 @@ function PdfAnnotatorPaneImpl({
             author: ann.authorId,
             content: ann.content,
           });
+        } else if ((ann.type === 'rect' || ann.type === 'stamp') && ann.rects[0]) {
+          const pt = normalizedRectToPdfPointsWithBox(ann.rects[0], cropBox, intrinsicRot);
+          appendNativePdfAnnotation(pg, ann.type === 'rect'
+            ? {
+                kind: 'square',
+                id: ann.id,
+                rect: pt,
+                strokeWidth: ann.style.strokeWidth ?? 2,
+                color: col,
+                opacity: ann.style.opacity,
+                author: ann.authorId,
+                content: ann.content,
+              }
+            : {
+                kind: 'stamp',
+                id: ann.id,
+                rect: pt,
+                color: col,
+                opacity: ann.style.opacity,
+                author: ann.authorId,
+                content: ann.content,
+                name: ann.content || 'Approved',
+              });
         }
       }
 

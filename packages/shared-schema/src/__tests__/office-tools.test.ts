@@ -290,6 +290,26 @@ describe('office-tools: LLM alias normalization, no-op guards & multi-suite batc
     pdoc.destroy();
   });
 
+  it('keeps PDF AI proposals dry-run and applies them through the same CRDT path', () => {
+    const pdoc = new Y.Doc();
+    initializeUnifiedYDoc(pdoc, { docId: 'pdf-dry-run', docType: 'pdf', title: '提案.pdf' });
+    const dry = applyPdfOperations(
+      pdoc,
+      [{ op: 'add_highlight', page: 2, x: 0.2, y: 0.3, width: 0.4, height: 0.04, text: '金额' }],
+      { authorId: 'ai-user', authorName: 'AI', dryRun: true, origin: 'proposal-preview' },
+    );
+    expect(dry.dryRun).toBe(true);
+    expect(new PdfYjsModel(pdoc).listAnnotations()).toHaveLength(0);
+    const applied = applyPdfOperations(
+      pdoc,
+      [{ op: 'add_highlight', page: 2, x: 0.2, y: 0.3, width: 0.4, height: 0.04, text: '金额' }],
+      { authorId: 'ai-user', authorName: 'AI', origin: 'proposal-accept' },
+    );
+    expect(applied.dryRun).toBe(false);
+    expect(new PdfYjsModel(pdoc).listAnnotations(2)).toHaveLength(1);
+    pdoc.destroy();
+  });
+
   it('supports WPS charts (add/update/delete + Chinese aliases), auto_fit, filter, CF, notes, auto-quoting, and #VALUE! trap guard', () => {
     // 1. Auto-quoting CJK sheet references
     expect(sanitizeExcelFormulaSheetRefs('=利润表!C4-利润表!D4', ['利润表'])).toBe(

@@ -30,10 +30,22 @@ export interface PdfNativeTextAnnotation extends PdfNativeAnnotationBase {
   kind: 'text';
 }
 
+export interface PdfNativeSquareAnnotation extends PdfNativeAnnotationBase {
+  kind: 'square';
+  strokeWidth: number;
+}
+
+export interface PdfNativeStampAnnotation extends PdfNativeAnnotationBase {
+  kind: 'stamp';
+  name?: string;
+}
+
 export type PdfNativeAnnotation =
   | PdfNativeHighlightAnnotation
   | PdfNativeInkAnnotation
-  | PdfNativeTextAnnotation;
+  | PdfNativeTextAnnotation
+  | PdfNativeSquareAnnotation
+  | PdfNativeStampAnnotation;
 
 function clamp01(value: number): number {
   return Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0));
@@ -70,7 +82,16 @@ export function appendNativePdfAnnotation(page: PDFPage, spec: PdfNativeAnnotati
   const context = page.doc.context;
   const dict = context.obj({
     Type: 'Annot',
-    Subtype: spec.kind === 'highlight' ? 'Highlight' : spec.kind === 'ink' ? 'Ink' : 'Text',
+    Subtype:
+      spec.kind === 'highlight'
+        ? 'Highlight'
+        : spec.kind === 'ink'
+          ? 'Ink'
+          : spec.kind === 'square'
+            ? 'Square'
+            : spec.kind === 'stamp'
+              ? 'Stamp'
+              : 'Text',
     Rect: makeRect(context, spec.rect),
     NM: PDFHexString.fromText(spec.id),
     M: PDFHexString.fromText(dateString()),
@@ -91,9 +112,13 @@ export function appendNativePdfAnnotation(page: PDFPage, spec: PdfNativeAnnotati
       ),
     );
     dict.set(PDFName.of('BS'), context.obj({ W: Math.max(0.1, spec.strokeWidth) }));
-  } else {
+  } else if (spec.kind === 'text') {
     dict.set(PDFName.of('Name'), PDFName.of('Comment'));
     dict.set(PDFName.of('Open'), context.obj(false));
+  } else if (spec.kind === 'square') {
+    dict.set(PDFName.of('BS'), context.obj({ W: Math.max(0.1, spec.strokeWidth) }));
+  } else {
+    dict.set(PDFName.of('Name'), PDFName.of(spec.name || 'Approved'));
   }
 
   appendToPageAnnots(page, dict);

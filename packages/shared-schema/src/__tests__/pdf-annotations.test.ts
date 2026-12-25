@@ -3,7 +3,7 @@ import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName } from 'pdf-lib';
 import { appendNativePdfAnnotation, countNativePdfAnnotations } from '../pdf-annotations.js';
 
 describe('native PDF annotations', () => {
-  it('writes editable highlight, ink and text annotations into /Annots', async () => {
+  it('writes editable highlight, ink, text, square and stamp annotations into /Annots', async () => {
     const doc = await PDFDocument.create();
     const page = doc.addPage([612, 792]);
     page.drawText('Original searchable text');
@@ -34,16 +34,33 @@ describe('native PDF annotations', () => {
       opacity: 1,
       content: '桌面可编辑批注',
     });
+    appendNativePdfAnnotation(page, {
+      kind: 'square',
+      id: 'square-1',
+      rect: { x: 350, y: 620, width: 80, height: 30 },
+      strokeWidth: 1.5,
+      color: { r: 0.1, g: 0.4, b: 0.8 },
+      opacity: 0.8,
+    });
+    appendNativePdfAnnotation(page, {
+      kind: 'stamp',
+      id: 'stamp-1',
+      rect: { x: 450, y: 620, width: 80, height: 30 },
+      color: { r: 0.1, g: 0.6, b: 0.2 },
+      opacity: 0.9,
+      name: 'Approved',
+      content: '已审阅',
+    });
 
-    expect(countNativePdfAnnotations(page)).toBe(3);
+    expect(countNativePdfAnnotations(page)).toBe(5);
     const bytes = await doc.save();
     const reopened = await PDFDocument.load(bytes);
     const reopenedPage = reopened.getPages()[0];
     const annots = reopenedPage.node.lookup(PDFName.of('Annots'));
     expect(annots).toBeDefined();
-    expect(countNativePdfAnnotations(reopenedPage)).toBe(3);
+    expect(countNativePdfAnnotations(reopenedPage)).toBe(5);
     expect(reopenedPage.node.lookup(PDFName.of('Contents'))).toBeDefined();
-    expect(annots?.toString()).toMatch(/\[ \d+ 0 R \d+ 0 R \d+ 0 R \]/);
+    expect(annots?.toString()).toMatch(/\[ (?:\d+ 0 R ?){5}\]/);
     const firstDict = annots instanceof PDFArray ? annots.lookup(0, PDFDict) : undefined;
     expect(firstDict?.lookup(PDFName.of('Subtype'), PDFName).asString()).toBe('/Highlight');
     expect(firstDict?.lookup(PDFName.of('Contents'), PDFHexString).decodeText()).toBe('selected text');
