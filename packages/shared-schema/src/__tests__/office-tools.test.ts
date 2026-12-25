@@ -20,6 +20,7 @@ import {
   parseA1Cell,
   parseA1Range,
   preflightOfficeOperations,
+  preflightYDocMutation,
   querySheetCells,
   readSheetRange,
   sanitizeExcelFormulaSheetRefs,
@@ -205,6 +206,20 @@ describe('office-tools: Word / Slide / PDF structured CRDT edits', () => {
           { authorId: 'ai-user', authorName: 'AI' },
         ),
       ).toThrow();
+      expect(Y.encodeStateAsUpdateV2(ydoc)).toEqual(before);
+    } finally {
+      ydoc.destroy();
+    }
+  });
+
+  it('preflights arbitrary model mutations without changing the source document', () => {
+    const ydoc = new Y.Doc();
+    initializeUnifiedYDoc(ydoc, { docId: 'generic-preflight', docType: 'doc', title: '通用预检' });
+    try {
+      const before = Y.encodeStateAsUpdateV2(ydoc);
+      preflightYDocMutation(ydoc, (targetDoc) => {
+        targetDoc.getMap(YDOC_ROOTS.META).set('title', '只存在于预检克隆');
+      });
       expect(Y.encodeStateAsUpdateV2(ydoc)).toEqual(before);
     } finally {
       ydoc.destroy();

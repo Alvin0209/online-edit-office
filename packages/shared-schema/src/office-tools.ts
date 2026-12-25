@@ -3166,6 +3166,18 @@ export interface OfficeOperationBatch {
   pdfOps: PdfToolOperation[];
 }
 
+/** Replays an arbitrary Y.Doc mutation inside an isolated clone. */
+export function preflightYDocMutation(ydoc: Y.Doc, mutation: (targetDoc: Y.Doc) => void): void {
+  const clone = new Y.Doc();
+  try {
+    const state = Y.encodeStateAsUpdateV2(ydoc);
+    if (state.byteLength > 0) Y.applyUpdateV2(clone, state);
+    mutation(clone);
+  } finally {
+    clone.destroy();
+  }
+}
+
 /**
  * Replays a complete multi-suite CRDT batch inside one isolated Y.Doc.
  * This catches cross-suite ordering failures before the live document is mutated.
@@ -3176,10 +3188,7 @@ export function preflightOfficeOperations(
   pdfAuthor: { authorId: string; authorName: string },
   origin = 'ai-office-preflight',
 ): void {
-  const clone = new Y.Doc();
-  try {
-    const state = Y.encodeStateAsUpdateV2(ydoc);
-    if (state.byteLength > 0) Y.applyUpdateV2(clone, state);
+  preflightYDocMutation(ydoc, (clone) => {
     if (batch.sheetOps.length > 0) {
       applySheetOperations(clone, batch.sheetOps, { origin });
     }
@@ -3196,9 +3205,7 @@ export function preflightOfficeOperations(
         origin,
       });
     }
-  } finally {
-    clone.destroy();
-  }
+  });
 }
 
 function buildProseMirrorTableNode(headers: string[], rows: string[][]): Y.XmlElement {

@@ -17,6 +17,7 @@ import {
   applySlideOperations,
   applyWordOperations,
   preflightOfficeOperations,
+  preflightYDocMutation,
 } from '@online-office/shared-schema';
 import * as Y from 'yjs';
 import {
@@ -687,6 +688,12 @@ export function SmartTransformDrawer({
         previewLines: dry.summaryLines,
         capturedEpoch: docEpoch,
         apply: () => {
+          preflightOfficeOperations(
+            ydoc,
+            { sheetOps: [], wordOps: [{ op: 'generate_toc' }], slideOps: [], pdfOps: [] },
+            { authorId: userId, authorName: `${userName} (AI)` },
+            'local-smart-transform-preflight',
+          );
           const res = applyWordOperations(ydoc, [{ op: 'generate_toc' }], {
             dryRun: false,
             origin: 'local-smart-transform',
@@ -714,6 +721,12 @@ export function SmartTransformDrawer({
         previewLines: dry.summaryLines,
         capturedEpoch: docEpoch,
         apply: () => {
+          preflightOfficeOperations(
+            ydoc,
+            { sheetOps: [], wordOps: [{ op: 'cleanup_empty_lines' }], slideOps: [], pdfOps: [] },
+            { authorId: userId, authorName: `${userName} (AI)` },
+            'local-smart-transform-preflight',
+          );
           const res = applyWordOperations(ydoc, [{ op: 'cleanup_empty_lines' }], {
             dryRun: false,
             origin: 'local-smart-transform',
@@ -773,11 +786,11 @@ export function SmartTransformDrawer({
         .map((f) => `${colLetters(f.col)}${f.row + 1}: "${f.before}" → "${f.after}"`),
       capturedEpoch: docEpoch,
       apply: () => {
-        model.setRangeCells(
-          sid,
-          fixes.map((f) => ({ row: f.row, col: f.col, cell: f.cell })),
-          'local-smart-transform',
-        );
+        const cells = fixes.map((f) => ({ row: f.row, col: f.col, cell: f.cell }));
+        preflightYDocMutation(ydoc, (targetDoc) => {
+          new UniverYjsModel(targetDoc).setRangeCells(sid, cells, 'local-smart-transform-preflight');
+        });
+        model.setRangeCells(sid, cells, 'local-smart-transform');
         return `已清洗 ${fixes.length} 个单元格的首尾空白`;
       },
     });
@@ -841,6 +854,9 @@ export function SmartTransformDrawer({
       previewLines: updates.slice(0, 10).map((u) => `${colLetters(u.col)}${u.row + 1}: ${u.cell.f ?? u.cell.v}`),
       capturedEpoch: docEpoch,
       apply: () => {
+        preflightYDocMutation(ydoc, (targetDoc) => {
+          new UniverYjsModel(targetDoc).setRangeCells(sid, updates, 'local-smart-transform-preflight');
+        });
         model.setRangeCells(sid, updates, 'local-smart-transform');
         return `已在第 ${targetRow + 1} 行追加 ${cols.length} 列 SUM 汇总公式`;
       },
@@ -869,6 +885,12 @@ export function SmartTransformDrawer({
       previewLines: editableEls.slice(0, 8).map((e) => `${e.type} (${Math.round(e.x)}px → ${targetX}px)`),
       capturedEpoch: docEpoch,
       apply: () => {
+        preflightYDocMutation(ydoc, (targetDoc) => {
+          const targetModel = new SlidesYjsModel(targetDoc);
+          for (const el of editableEls) {
+            targetModel.updateElement(first.id, el.id, { x: targetX });
+          }
+        });
         ydoc.transact(() => {
           for (const el of editableEls) {
             model.updateElement(first.id, el.id, { x: targetX });
