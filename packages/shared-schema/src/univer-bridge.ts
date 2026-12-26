@@ -1,5 +1,12 @@
 import * as Y from 'yjs';
-import { type SheetCellData, type SheetChartConfig, YDOC_ROOTS } from './types.js';
+import {
+  type SheetCellData,
+  type SheetChartConfig,
+  type SheetDefinedName,
+  YDOC_ROOTS,
+} from './types.js';
+
+export const DEFINED_NAME_PLUGIN_KEY = 'SHEET_DEFINED_NAME_PLUGIN';
 
 export interface MergeRegion {
   startRow: number;
@@ -63,6 +70,30 @@ export interface WorkbookResourceEntry {
   data: string;
 }
 
+export interface SheetMetaView {
+  id: string;
+  name: string;
+  rowCount: number;
+  columnCount: number;
+  freeze?: SheetFreezeConfig;
+  defaultColumnWidth?: number;
+  defaultRowHeight?: number;
+  showGridlines?: number;
+  gridlinesColor?: string;
+  tabColor?: string;
+  hidden?: number;
+  zoomRatio?: number;
+  rightToLeft?: number;
+  defaultStyle?: string | Record<string, unknown>;
+  rowHeader?: { width: number; hidden?: number };
+  columnHeader?: { height: number; hidden?: number };
+  backgroundImage?: Record<string, unknown>;
+  printOptions?: Record<string, unknown>;
+  pageMargins?: Record<string, unknown>;
+  pageSetup?: Record<string, unknown>;
+  headerFooter?: Record<string, unknown>;
+}
+
 export interface WorkbookSnapshotView {
   id: string;
   name: string;
@@ -74,6 +105,7 @@ export interface WorkbookSnapshotView {
   defaultStyle?: string | Record<string, unknown>;
   resources?: WorkbookResourceEntry[];
   charts?: SheetChartConfig[];
+  definedNames?: SheetDefinedName[];
 }
 
 let idCounter = 0;
@@ -94,6 +126,10 @@ function isEmptyCell(cell: SheetCellData | null | undefined): boolean {
     cell.p === undefined &&
     cell.custom === undefined
   );
+}
+
+function unwrapYValue<T>(v: unknown): T | undefined {
+  return v instanceof Y.AbstractType ? (v.toJSON() as T) : (v as T | undefined);
 }
 
 /**
@@ -120,6 +156,109 @@ export class UniverYjsModel {
       throw new Error(`Sheet not found: ${sheetId}`);
     }
     return sheet;
+  }
+
+  /** O(S) lightweight sheet order lookup without projecting any cells. */
+  getSheetOrder(): string[] {
+    const wb = this.getWorkbookMap();
+    const rawOrder = (wb.get('sheetOrder') as Y.Array<string> | undefined)?.toArray() ?? [];
+    return Array.from(new Set(rawOrder));
+  }
+
+  /** O(1) active sheet lookup with safe fallback to first sheet. */
+  getActiveSheetId(): string | undefined {
+    const wb = this.getWorkbookMap();
+    const active = unwrapYValue<string>(wb.get('activeSheetId'));
+    const sheets = wb.get('sheets') as Y.Map<Y.Map<unknown>> | undefined;
+    if (typeof active === 'string' && active && (!sheets || sheets.has(active))) {
+      return active;
+    }
+    return this.getSheetOrder()[0];
+  }
+
+  /** O(1) worksheet display name lookup without projecting any cells. */
+  getSheetName(sheetId: string): string {
+    const sheets = this.getWorkbookMap().get('sheets') as Y.Map<Y.Map<unknown>> | undefined;
+    const sheet = sheets?.get(sheetId);
+    const meta = sheet?.get('meta') as Y.Map<unknown> | undefined;
+    const rawName = meta?.get('name');
+    return rawName !== undefined && rawName !== null ? String(rawName) : sheetId;
+  }
+
+  /** O(1) worksheet metadata lookup (freeze, tabColor, gridlines, pageSetup, extents) without reading cells. */
+  getSheetMeta(sheetId: string): SheetMetaView | undefined {
+    const sheets = this.getWorkbookMap().get('sheets') as Y.Map<Y.Map<unknown>> | undefined;
+    const sheet = sheets?.get(sheetId);
+    if (!sheet) return undefined;
+    const meta = sheet.get('meta') as Y.Map<unknown> | undefined;
+    const rowOrder = sheet.get('rowOrder') as Y.Array<string> | undefined;
+    const colOrder = sheet.get('colOrder') as Y.Array<string> | undefined;
+    const rowLen = rowOrder?.length ?? 0;
+    const colLen = colOrder?.length ?? 0;
+
+    const freeze = unwrapYValue<SheetFreezeConfig>(meta?.get('freeze'));
+    const defaultColumnWidth = unwrapYValue<number>(meta?.get('defaultColumnWidth'));
+    const defaultRowHeight = unwrapYValue<number>(meta?.get('defaultRowHeight'));
+    const showGridlines = unwrapYValue<number>(meta?.get('showGridlines'));
+    const gridlinesColor = unwrapYValue<string>(meta?.get('gridlinesColor'));
+    const tabColor = unwrapYValue<string>(meta?.get('tabColor'));
+    const hidden = unwrapYValue<number>(meta?.get('hidden'));
+    const zoomRatio = unwrapYValue<number>(meta?.get('zoomRatio'));
+    const rightToLeft = unwrapYValue<number>(meta?.get('rightToLeft'));
+    const defaultStyle = unwrapYValue<string | Record<string, unknown>>(meta?.get('defaultStyle'));
+    const rowHeader = unwrapYValue<{ width: number; hidden?: number }>(meta?.get('rowHeader'));
+    const columnHeader = unwrapYValue<{ height: number; hidden?: number }>(meta?.get('columnHeader'));
+    const backgroundImage = unwrapYValue<Record<string, unknown>>(meta?.get('backgroundImage'));
+    const printOptions = unwrapYValue<Record<string, unknown>>(meta?.get('printOptions'));
+    const pageMargins = unwrapYValue<Record<string, unknown>>(meta?.get('pageMargins'));
+    const pageSetup = unwrapYValue<Record<string, unknown>>(meta?.get('pageSetup'));
+    const headerFooter = unwrapYValue<Record<string, unknown>>(meta?.get('headerFooter'));
+
+    return {
+      id: sheetId,
+      name: String(meta?.get('name') ?? sheetId),
+      rowCount: Math.max(100, rowLen + 20),
+      columnCount: Math.max(26, colLen + 10),
+      ...(freeze ? { freeze } : {}),
+      ...(defaultColumnWidth !== undefined ? { defaultColumnWidth } : {}),
+      ...(defaultRowHeight !== undefined ? { defaultRowHeight } : {}),
+      ...(showGridlines !== undefined ? { showGridlines } : {}),
+      ...(gridlinesColor ? { gridlinesColor } : {}),
+      ...(tabColor ? { tabColor } : {}),
+      ...(hidden !== undefined ? { hidden } : {}),
+      ...(zoomRatio !== undefined ? { zoomRatio } : {}),
+      ...(rightToLeft !== undefined ? { rightToLeft } : {}),
+      ...(defaultStyle !== undefined ? { defaultStyle } : {}),
+      ...(rowHeader ? { rowHeader } : {}),
+      ...(columnHeader ? { columnHeader } : {}),
+      ...(backgroundImage ? { backgroundImage } : {}),
+      ...(printOptions ? { printOptions } : {}),
+      ...(pageMargins ? { pageMargins } : {}),
+      ...(pageSetup ? { pageSetup } : {}),
+      ...(headerFooter ? { headerFooter } : {}),
+    };
+  }
+
+  /** O(1) chart presence check (optionally filtered to a specific sheet). */
+  hasCharts(sheetId?: string): boolean {
+    const raw = this.getWorkbookMap().get('charts');
+    if (!raw) return false;
+    if (raw instanceof Y.Map) {
+      if (!sheetId) return raw.size > 0;
+      let found = false;
+      raw.forEach((val: unknown) => {
+        if (!found && val && typeof val === 'object' && (val as SheetChartConfig).sheetId === sheetId) {
+          found = true;
+        }
+      });
+      return found;
+    }
+    if (typeof raw === 'object') {
+      const values = Object.values(raw as Record<string, unknown>);
+      if (!sheetId) return values.length > 0;
+      return values.some((val) => Boolean(val && typeof val === 'object' && (val as SheetChartConfig).sheetId === sheetId));
+    }
+    return false;
   }
 
   /**
@@ -150,6 +289,18 @@ export class UniverYjsModel {
     };
   }
 
+  private ensureAxisLength(
+    order: Y.Array<string>,
+    requiredLength: number,
+    prefix: 'r' | 'c',
+  ): void {
+    if (requiredLength > order.length) {
+      const missing = requiredLength - order.length;
+      const added = Array.from({ length: missing }, () => makeStableId(prefix));
+      order.push(added);
+    }
+  }
+
   private ensureLogicalMetaMap(
     sheet: Y.Map<unknown>,
     field: 'rowMeta' | 'colMeta',
@@ -162,8 +313,54 @@ export class UniverYjsModel {
     return map;
   }
 
+  private ensureStylesMap(): Y.Map<Record<string, unknown>> {
+    const wb = this.getWorkbookMap();
+    const raw = wb.get('styles');
+    if (raw instanceof Y.Map) {
+      return raw as Y.Map<Record<string, unknown>>;
+    }
+    const stylesMap = new Y.Map<Record<string, unknown>>();
+    if (raw && typeof raw === 'object') {
+      for (const [id, style] of Object.entries(raw as Record<string, Record<string, unknown>>)) {
+        if (style && typeof style === 'object') {
+          stylesMap.set(id, style);
+        }
+      }
+    }
+    wb.set('styles', stylesMap);
+    return stylesMap;
+  }
+
+  /** O(1) single style definition lookup (supports both nested Y.Map and legacy plain object). */
+  getStyle(styleId: string): Record<string, unknown> | undefined {
+    const raw = this.getWorkbookMap().get('styles');
+    if (!raw) return undefined;
+    if (raw instanceof Y.Map) {
+      const val = raw.get(styleId);
+      return unwrapYValue<Record<string, unknown>>(val);
+    }
+    if (typeof raw === 'object') {
+      return (raw as Record<string, Record<string, unknown>>)[styleId];
+    }
+    return undefined;
+  }
+
+  /** Reads the full styles dictionary without projecting sheets/cells. */
+  getStyles(): Record<string, Record<string, unknown>> | undefined {
+    const raw = this.getWorkbookMap().get('styles');
+    if (!raw) return undefined;
+    if (raw instanceof Y.Map) {
+      return raw.toJSON() as Record<string, Record<string, unknown>>;
+    }
+    if (typeof raw === 'object') {
+      return { ...(raw as Record<string, Record<string, unknown>>) };
+    }
+    return undefined;
+  }
+
   /**
-   * Upserts style definitions into the shared workbook styles dictionary.
+   * Incrementally upserts style definitions into a nested Y.Map so formatting edits
+   * emit O(changed styles) CRDT deltas instead of rewriting the full styles dictionary.
    */
   upsertStyles(
     stylesPatch: Record<string, Record<string, unknown>>,
@@ -172,38 +369,133 @@ export class UniverYjsModel {
     const entries = Object.entries(stylesPatch);
     if (entries.length === 0) return;
     this.doc.transact(() => {
-      const wb = this.getWorkbookMap();
-      const raw = wb.get('styles');
-      const existing: Record<string, Record<string, unknown>> =
-        raw instanceof Y.Map
-          ? (raw.toJSON() as Record<string, Record<string, unknown>>)
-          : raw && typeof raw === 'object'
-            ? { ...(raw as Record<string, Record<string, unknown>>) }
-            : {};
-      let changed = false;
+      const stylesMap = this.ensureStylesMap();
       for (const [id, style] of entries) {
-        const prevStr = existing[id] ? JSON.stringify(existing[id]) : null;
-        const nextStr = JSON.stringify(style);
-        if (prevStr !== nextStr) {
-          existing[id] = style;
-          changed = true;
+        if (!style || typeof style !== 'object') continue;
+        const prev = stylesMap.get(id);
+        if (prev === undefined) {
+          stylesMap.set(id, style);
+        } else {
+          const prevStr = JSON.stringify(prev);
+          const nextStr = JSON.stringify(style);
+          if (prevStr !== nextStr) {
+            stylesMap.set(id, style);
+          }
         }
       }
-      if (changed) {
-        wb.set('styles', existing);
-      }
     }, origin);
+  }
+
+  private readLegacyResourcesList(): WorkbookResourceEntry[] {
+    const raw = this.getWorkbookMap().get('resources');
+    if (raw instanceof Y.AbstractType) {
+      const json = raw.toJSON();
+      return Array.isArray(json) ? (json as WorkbookResourceEntry[]) : [];
+    }
+    return Array.isArray(raw) ? (raw as WorkbookResourceEntry[]) : [];
+  }
+
+  private ensurePluginResourcesMap(): Y.Map<string> {
+    const wb = this.getWorkbookMap();
+    const raw = wb.get('pluginResources');
+    if (raw instanceof Y.Map) {
+      // Absorb any legacy resources written concurrently by an older peer
+      const legacyRaw = wb.get('resources');
+      if (legacyRaw !== undefined) {
+        const legacy = this.readLegacyResourcesList();
+        for (const entry of legacy) {
+          if (entry && typeof entry.name === 'string' && typeof entry.data === 'string' && !raw.has(entry.name)) {
+            raw.set(entry.name, entry.data);
+          }
+        }
+        wb.delete('resources');
+      }
+      return raw as Y.Map<string>;
+    }
+    const resMap = new Y.Map<string>();
+    const legacy = this.readLegacyResourcesList();
+    for (const entry of legacy) {
+      if (entry && typeof entry.name === 'string' && typeof entry.data === 'string') {
+        resMap.set(entry.name, entry.data);
+      }
+    }
+    wb.set('pluginResources', resMap);
+    if (wb.has('resources')) {
+      wb.delete('resources');
+    }
+    return resMap;
+  }
+
+  private readAllResources(): WorkbookResourceEntry[] | undefined {
+    const wb = this.getWorkbookMap();
+    const rawMap = wb.get('pluginResources');
+    const hasLegacy = wb.has('resources');
+    if (!(rawMap instanceof Y.Map) && !hasLegacy) return undefined;
+
+    const merged = new Map<string, string>();
+    if (hasLegacy) {
+      for (const entry of this.readLegacyResourcesList()) {
+        if (entry && typeof entry.name === 'string' && typeof entry.data === 'string') {
+          merged.set(entry.name, entry.data);
+        }
+      }
+    }
+    if (rawMap instanceof Y.Map) {
+      rawMap.forEach((data: unknown, name: string) => {
+        if (typeof data === 'string') {
+          merged.set(name, data);
+        }
+      });
+    }
+    const out: WorkbookResourceEntry[] = [];
+    merged.forEach((data, name) => out.push({ name, data }));
+    return out;
+  }
+
+  /** O(1) lookup of a single Univer plugin resource JSON payload without reading cells or other plugins. */
+  getPluginResource<T = Record<string, any>>(pluginName: string): T | undefined {
+    const wb = this.getWorkbookMap();
+    const rawMap = wb.get('pluginResources');
+    let rawData: string | undefined;
+    if (rawMap instanceof Y.Map) {
+      const val = rawMap.get(pluginName);
+      if (typeof val === 'string') rawData = val;
+    }
+    if (rawData === undefined && wb.has('resources')) {
+      const legacy = this.readLegacyResourcesList();
+      const hit = legacy.find((r) => r && r.name === pluginName);
+      if (hit && typeof hit.data === 'string') rawData = hit.data;
+    }
+    if (rawData === undefined) return undefined;
+    try {
+      return JSON.parse(rawData) as T;
+    } catch {
+      return undefined;
+    }
   }
 
   setResources(resources: WorkbookResourceEntry[], origin = 'local-univer'): void {
     this.doc.transact(() => {
-      this.getWorkbookMap().set('resources', resources);
+      const resMap = this.ensurePluginResourcesMap();
+      const nextNames = new Set<string>();
+      for (const entry of resources) {
+        if (!entry || typeof entry.name !== 'string' || typeof entry.data !== 'string') continue;
+        nextNames.add(entry.name);
+        if (resMap.get(entry.name) !== entry.data) {
+          resMap.set(entry.name, entry.data);
+        }
+      }
+      for (const existingName of Array.from(resMap.keys())) {
+        if (!nextNames.has(existingName)) {
+          resMap.delete(existingName);
+        }
+      }
     }, origin);
   }
 
   /**
-   * Merges a sheet-scoped Univer plugin resource JSON entry (e.g. SHEET_FILTER_PLUGIN,
-   * SHEET_CONDITIONAL_FORMATTING_PLUGIN, SHEET_NOTE_PLUGIN) inside `workbook.resources`.
+   * Incrementally merges a sheet-scoped Univer plugin resource JSON entry (e.g. SHEET_FILTER_PLUGIN,
+   * SHEET_CONDITIONAL_FORMATTING_PLUGIN, SHEET_NOTE_PLUGIN) inside `workbook.pluginResources` Y.Map.
    */
   upsertPluginResource(
     pluginName: string,
@@ -211,33 +503,62 @@ export class UniverYjsModel {
     origin = 'local-univer',
   ): void {
     this.doc.transact(() => {
-      const wb = this.getWorkbookMap();
-      const raw = wb.get('resources');
-      const existingList: WorkbookResourceEntry[] =
-        raw instanceof Y.AbstractType
-          ? (raw.toJSON() as WorkbookResourceEntry[])
-          : Array.isArray(raw)
-            ? [...(raw as WorkbookResourceEntry[])]
-            : [];
-      const idx = existingList.findIndex((r) => r && r.name === pluginName);
+      const resMap = this.ensurePluginResourcesMap();
+      const prevData = resMap.get(pluginName);
       let currentObj: Record<string, any> = {};
-      if (idx >= 0 && typeof existingList[idx].data === 'string') {
+      if (typeof prevData === 'string') {
         try {
-          const parsed = JSON.parse(existingList[idx].data);
+          const parsed = JSON.parse(prevData);
           if (parsed && typeof parsed === 'object') currentObj = parsed as Record<string, any>;
         } catch {
           currentObj = {};
         }
       }
       const nextObj = updater(currentObj);
-      const nextEntry: WorkbookResourceEntry = { name: pluginName, data: JSON.stringify(nextObj) };
-      if (idx >= 0) {
-        existingList[idx] = nextEntry;
-      } else {
-        existingList.push(nextEntry);
+      const nextData = JSON.stringify(nextObj);
+      if (nextData !== prevData) {
+        resMap.set(pluginName, nextData);
       }
-      wb.set('resources', existingList);
     }, origin);
+  }
+
+  /** O(1) read of workbook/sheet Defined Names stored in SHEET_DEFINED_NAME_PLUGIN. */
+  listDefinedNames(): SheetDefinedName[] {
+    const raw = this.getPluginResource<Record<string, SheetDefinedName>>(DEFINED_NAME_PLUGIN_KEY);
+    if (!raw || typeof raw !== 'object') return [];
+    const out: SheetDefinedName[] = [];
+    for (const [key, val] of Object.entries(raw)) {
+      if (!val || typeof val !== 'object') continue;
+      if (typeof val.name !== 'string' || typeof val.formulaOrRefString !== 'string') continue;
+      out.push({
+        id: typeof val.id === 'string' && val.id ? val.id : key,
+        name: val.name,
+        formulaOrRefString: val.formulaOrRefString,
+        ...(val.comment !== undefined ? { comment: val.comment } : {}),
+        ...(val.localSheetId !== undefined ? { localSheetId: val.localSheetId } : {}),
+        ...(val.hidden !== undefined ? { hidden: val.hidden } : {}),
+      });
+    }
+    return out;
+  }
+
+  /** Replaces workbook/sheet Defined Names in SHEET_DEFINED_NAME_PLUGIN inside pluginResources Y.Map. */
+  setDefinedNames(names: SheetDefinedName[], origin = 'local-univer'): void {
+    const record: Record<string, SheetDefinedName> = {};
+    for (let i = 0; i < names.length; i++) {
+      const item = names[i];
+      if (!item || !item.name || !item.formulaOrRefString) continue;
+      const id = item.id && item.id.trim() ? item.id.trim() : `dn_${i + 1}`;
+      record[id] = {
+        id,
+        name: item.name,
+        formulaOrRefString: item.formulaOrRefString,
+        ...(item.comment !== undefined ? { comment: item.comment } : {}),
+        ...(item.localSheetId !== undefined ? { localSheetId: item.localSheetId } : {}),
+        ...(item.hidden !== undefined ? { hidden: item.hidden } : {}),
+      };
+    }
+    this.upsertPluginResource(DEFINED_NAME_PLUGIN_KEY, () => record, origin);
   }
 
   private ensureChartsMap(): Y.Map<SheetChartConfig> {
@@ -315,18 +636,39 @@ export class UniverYjsModel {
   }
 
   /**
-   * Batch cell updates in a single Yjs transaction (essential for fast multi-cell paste).
+   * Batch cell updates in a single Yjs transaction in O(N + K) time (single extent growth + single axis array snapshot).
    */
   setRangeCells(
     sheetId: string,
     updates: Array<{ row: number; col: number; cell: SheetCellData | null }>,
     origin = 'local-univer',
   ): void {
+    if (updates.length === 0) return;
     this.doc.transact(() => {
       const sheet = this.getSheetMap(sheetId);
+      const rowOrder = sheet.get('rowOrder') as Y.Array<string>;
+      const colOrder = sheet.get('colOrder') as Y.Array<string>;
+      let maxRow = -1;
+      let maxCol = -1;
+      for (let i = 0; i < updates.length; i++) {
+        const item = updates[i];
+        if (item.row > maxRow) maxRow = item.row;
+        if (item.col > maxCol) maxCol = item.col;
+      }
+      if (maxRow < 0 || maxCol < 0) return;
+      this.ensureAxisLength(rowOrder, maxRow + 1, 'r');
+      this.ensureAxisLength(colOrder, maxCol + 1, 'c');
+
+      const rowIds = rowOrder.toArray();
+      const colIds = colOrder.toArray();
       const cells = sheet.get('cells') as Y.Map<SheetCellData>;
-      for (const item of updates) {
-        const { rowId, colId } = this.ensureExtent(sheet, item.row, item.col);
+
+      for (let i = 0; i < updates.length; i++) {
+        const item = updates[i];
+        if (item.row < 0 || item.col < 0) continue;
+        const rowId = rowIds[item.row];
+        const colId = colIds[item.col];
+        if (!rowId || !colId) continue;
         const key = `${rowId}:${colId}`;
         if (isEmptyCell(item.cell)) {
           cells.delete(key);
@@ -435,6 +777,61 @@ export class UniverYjsModel {
     }, origin);
   }
 
+  /**
+   * Moves `count` contiguous rows starting at `fromRow` to pre-move destination `toRow`
+   * (matching Univer MoveRowsMutation semantics). Because cells, rowMeta, and merges are keyed
+   * by stable logical row IDs, splicing `rowOrder` relocates all data with zero drift.
+   */
+  moveRows(
+    sheetId: string,
+    fromRow: number,
+    count: number,
+    toRow: number,
+    origin = 'local-univer',
+  ): void {
+    if (count <= 0 || fromRow < 0 || toRow < 0) return;
+    if (toRow >= fromRow && toRow <= fromRow + count) return;
+    this.doc.transact(() => {
+      const sheet = this.getSheetMap(sheetId);
+      const rowOrder = sheet.get('rowOrder') as Y.Array<string>;
+      const requiredLen = Math.max(fromRow + count, toRow);
+      this.ensureAxisLength(rowOrder, requiredLen, 'r');
+      const arr = rowOrder.toArray();
+      const moved = arr.slice(fromRow, fromRow + count);
+      if (moved.length === 0) return;
+      rowOrder.delete(fromRow, moved.length);
+      const insertIdx = toRow > fromRow ? Math.max(0, Math.min(rowOrder.length, toRow - moved.length)) : Math.max(0, Math.min(rowOrder.length, toRow));
+      rowOrder.insert(insertIdx, moved);
+    }, origin);
+  }
+
+  /**
+   * Moves `count` contiguous columns starting at `fromCol` to pre-move destination `toCol`
+   * (matching Univer MoveColsMutation semantics).
+   */
+  moveColumns(
+    sheetId: string,
+    fromCol: number,
+    count: number,
+    toCol: number,
+    origin = 'local-univer',
+  ): void {
+    if (count <= 0 || fromCol < 0 || toCol < 0) return;
+    if (toCol >= fromCol && toCol <= fromCol + count) return;
+    this.doc.transact(() => {
+      const sheet = this.getSheetMap(sheetId);
+      const colOrder = sheet.get('colOrder') as Y.Array<string>;
+      const requiredLen = Math.max(fromCol + count, toCol);
+      this.ensureAxisLength(colOrder, requiredLen, 'c');
+      const arr = colOrder.toArray();
+      const moved = arr.slice(fromCol, fromCol + count);
+      if (moved.length === 0) return;
+      colOrder.delete(fromCol, moved.length);
+      const insertIdx = toCol > fromCol ? Math.max(0, Math.min(colOrder.length, toCol - moved.length)) : Math.max(0, Math.min(colOrder.length, toCol));
+      colOrder.insert(insertIdx, moved);
+    }, origin);
+  }
+
   addMerges(sheetId: string, ranges: MergeRegion[], origin = 'local-univer'): void {
     if (ranges.length === 0) return;
     this.doc.transact(() => {
@@ -444,29 +841,45 @@ export class UniverYjsModel {
         merges = new Y.Map<Record<string, string>>();
         sheet.set('mergeData', merges);
       }
+      const rowOrder = sheet.get('rowOrder') as Y.Array<string>;
+      const colOrder = sheet.get('colOrder') as Y.Array<string>;
+      let maxRow = 0;
+      let maxCol = 0;
+      for (const r of ranges) {
+        maxRow = Math.max(maxRow, r.startRow, r.endRow);
+        maxCol = Math.max(maxCol, r.startColumn, r.endColumn);
+      }
+      this.ensureAxisLength(rowOrder, maxRow + 1, 'r');
+      this.ensureAxisLength(colOrder, maxCol + 1, 'c');
+      const rowIds = rowOrder.toArray();
+      const colIds = colOrder.toArray();
+
       for (const r of ranges) {
         const sr = Math.min(r.startRow, r.endRow);
         const er = Math.max(r.startRow, r.endRow);
         const sc = Math.min(r.startColumn, r.endColumn);
         const ec = Math.max(r.startColumn, r.endColumn);
-        const start = this.ensureExtent(sheet, sr, sc);
-        const end = this.ensureExtent(sheet, er, ec);
+        const startRowId = rowIds[sr];
+        const endRowId = rowIds[er];
+        const startColId = colIds[sc];
+        const endColId = colIds[ec];
+        if (!startRowId || !endRowId || !startColId || !endColId) continue;
         // Remove any duplicate with identical anchors
         merges.forEach((existing, key) => {
           if (
-            existing.startRowId === start.rowId &&
-            existing.endRowId === end.rowId &&
-            existing.startColId === start.colId &&
-            existing.endColId === end.colId
+            existing.startRowId === startRowId &&
+            existing.endRowId === endRowId &&
+            existing.startColId === startColId &&
+            existing.endColId === endColId
           ) {
             merges!.delete(key);
           }
         });
         merges.set(makeStableId('m'), {
-          startRowId: start.rowId,
-          endRowId: end.rowId,
-          startColId: start.colId,
-          endColId: end.colId,
+          startRowId,
+          endRowId,
+          startColId,
+          endColId,
         });
       }
     }, origin);
@@ -516,9 +929,18 @@ export class UniverYjsModel {
     this.doc.transact(() => {
       const sheet = this.getSheetMap(sheetId);
       const colMeta = this.ensureLogicalMetaMap(sheet, 'colMeta');
+      const colOrder = sheet.get('colOrder') as Y.Array<string>;
+      let maxCol = -1;
+      for (const { col } of updates) {
+        if (col > maxCol) maxCol = col;
+      }
+      if (maxCol < 0) return;
+      this.ensureAxisLength(colOrder, maxCol + 1, 'c');
+      const colIds = colOrder.toArray();
       for (const { col, data } of updates) {
         if (col < 0) continue;
-        const { colId } = this.ensureExtent(sheet, 0, col);
+        const colId = colIds[col];
+        if (!colId) continue;
         const prev = (colMeta.get(colId) as SheetColumnData | undefined) ?? {};
         colMeta.set(colId, { ...prev, ...data });
       }
@@ -534,9 +956,18 @@ export class UniverYjsModel {
     this.doc.transact(() => {
       const sheet = this.getSheetMap(sheetId);
       const rowMeta = this.ensureLogicalMetaMap(sheet, 'rowMeta');
+      const rowOrder = sheet.get('rowOrder') as Y.Array<string>;
+      let maxRow = -1;
+      for (const { row } of updates) {
+        if (row > maxRow) maxRow = row;
+      }
+      if (maxRow < 0) return;
+      this.ensureAxisLength(rowOrder, maxRow + 1, 'r');
+      const rowIds = rowOrder.toArray();
       for (const { row, data } of updates) {
         if (row < 0) continue;
-        const { rowId } = this.ensureExtent(sheet, row, 0);
+        const rowId = rowIds[row];
+        if (!rowId) continue;
         const prev = (rowMeta.get(rowId) as SheetRowData | undefined) ?? {};
         rowMeta.set(rowId, { ...prev, ...data });
       }
@@ -778,14 +1209,13 @@ export class UniverYjsModel {
       };
     }
 
-    const unwrapWb = <T,>(v: unknown): T | undefined =>
-      v instanceof Y.AbstractType ? (v.toJSON() as T) : (v as T | undefined);
-    const styles = unwrapWb<Record<string, Record<string, unknown>>>(wb.get('styles'));
-    const resources = unwrapWb<WorkbookResourceEntry[]>(wb.get('resources'));
-    const dateSystem = unwrapWb<string>(wb.get('dateSystem'));
-    const activeSheetId = unwrapWb<string>(wb.get('activeSheetId'));
-    const defaultStyle = unwrapWb<string | Record<string, unknown>>(wb.get('defaultStyle'));
+    const styles = this.getStyles();
+    const resources = this.readAllResources();
+    const dateSystem = unwrapYValue<string>(wb.get('dateSystem'));
+    const activeSheetId = unwrapYValue<string>(wb.get('activeSheetId'));
+    const defaultStyle = unwrapYValue<string | Record<string, unknown>>(wb.get('defaultStyle'));
     const charts = this.listCharts();
+    const definedNames = this.listDefinedNames();
 
     return {
       id: String(wb.get('id') ?? ''),
@@ -798,6 +1228,7 @@ export class UniverYjsModel {
       ...(activeSheetId ? { activeSheetId } : {}),
       ...(defaultStyle !== undefined ? { defaultStyle } : {}),
       ...(charts.length > 0 ? { charts } : {}),
+      ...(definedNames.length > 0 ? { definedNames } : {}),
     };
   }
 }

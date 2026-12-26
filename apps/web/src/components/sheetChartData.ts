@@ -28,6 +28,8 @@ export interface ResolvedChartSeries {
 
 export interface ResolvedChartDataset {
   categories: string[];
+  /** Parsed numeric values parallel to `categories` (null where non-numeric); used by scatter plots for true numeric X scales. */
+  numericCategories?: Array<number | null>;
   series: ResolvedChartSeries[];
   hasNonZeroData: boolean;
   categoriesHaveHeader?: boolean;
@@ -127,6 +129,7 @@ export function resolveChartDataset(
   // Mode A: Explicit series specifications (supports combo dual-axis & cross-sheet series!)
   if (chart.series && chart.series.length > 0) {
     let categories: string[] = [];
+    let numericCategories: Array<number | null> = [];
     if (chart.categoriesRange) {
       const catCells = read1DRange(wb, chart.sheetId, chart.categoriesRange, liveReader);
       categories = catCells.map((c, idx) =>
@@ -134,6 +137,7 @@ export function resolveChartDataset(
           ? String(c.raw).trim()
           : `项 ${idx + 1}`,
       );
+      numericCategories = catCells.map((c) => toNumericCell(c.raw));
     }
 
     const series: ResolvedChartSeries[] = chart.series.map((spec, idx) => {
@@ -174,13 +178,19 @@ export function resolveChartDataset(
     const categoriesHaveHeader = maxLen > 0 && categories.length === maxLen + 1;
     if (categories.length === 0) {
       categories = Array.from({ length: maxLen }, (_, i) => `项 ${i + 1}`);
+      numericCategories = Array.from({ length: maxLen }, () => null);
     } else if (categories.length > maxLen && maxLen > 0) {
       // If categoriesRange included header cell while series peeled header, align from bottom
-      if (categoriesHaveHeader) categories = categories.slice(1);
-      else categories = categories.slice(0, maxLen);
+      if (categoriesHaveHeader) {
+        categories = categories.slice(1);
+        numericCategories = numericCategories.slice(1);
+      } else {
+        categories = categories.slice(0, maxLen);
+        numericCategories = numericCategories.slice(0, maxLen);
+      }
     }
     const hasNonZeroData = series.some((s) => s.values.some((v) => Math.abs(v) > 1e-12));
-    return { categories, series, hasNonZeroData, categoriesHaveHeader };
+    return { categories, numericCategories, series, hasNonZeroData, categoriesHaveHeader };
   }
 
   // Mode B: Single rectangular A1 dataRange (WPS / Excel default!)
@@ -246,6 +256,7 @@ export function resolveChartDataset(
     }
 
     const categories: string[] = [];
+    const numericCategories: Array<number | null> = [];
     const seriesValues: number[][] = Array.from({ length: colCount - 1 }, () => []);
     const seriesPctCount: number[] = Array.from({ length: colCount - 1 }, () => 0);
     const seriesNumCount: number[] = Array.from({ length: colCount - 1 }, () => 0);
@@ -274,6 +285,7 @@ export function resolveChartDataset(
       // Skip section divider banners (text in col 0, nothing in value columns)
       if (catLabel && !rowHasAnyVal && !rowHasNumeric) continue;
       categories.push(catLabel || `行 ${parsed.startRow + r + 1}`);
+      numericCategories.push(toNumericCell(catRaw));
       for (let i = 0; i < nums.length; i++) {
         seriesValues[i].push(nums[i]);
       }
@@ -307,7 +319,7 @@ export function resolveChartDataset(
     });
 
     const hasNonZeroData = series.some((s) => s.values.some((v) => Math.abs(v) > 1e-12));
-    return { categories, series, hasNonZeroData, categoriesHaveHeader: hasHeaderRow };
+    return { categories, numericCategories, series, hasNonZeroData, categoriesHaveHeader: hasHeaderRow };
   } catch {
     return { categories: [], series: [], hasNonZeroData: false };
   }

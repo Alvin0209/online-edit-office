@@ -4,7 +4,11 @@ import { SaxesParser } from 'saxes';
 import * as Y from 'yjs';
 import {
   type SheetCellData,
+  type SheetChartConfig,
+  type SheetChartSeriesSpec,
+  type SheetChartType,
   type SheetColumnData,
+  type SheetDefinedName,
   type SheetRowData,
   type WorkbookResourceEntry,
   YDOC_ROOTS,
@@ -1682,37 +1686,176 @@ interface ParsedSharedString {
   runs?: RichRun[];
 }
 
+/**
+ * Streaming SAX parser for xl/sharedStrings.xml — avoids allocating a full DOM tree
+ * across tens of thousands of <si> elements while preserving rich-text <r>/<rPr> runs
+ * and ignoring <rPh> phonetic runs.
+ */
 function parseSharedStringsXml(xml: string | undefined, colorCtx: ColorContext): ParsedSharedString[] {
   if (!xml) return [];
-  const tree = parseXmlTree(xml);
-  const sst = findChild(tree, 'sst') ?? tree;
   const out: ParsedSharedString[] = [];
-  for (const si of findChildren(sst, 'si')) {
-    const tNode = findChild(si, 't');
-    const rNodes = findChildren(si, 'r');
-    if (rNodes.length > 0) {
-      const runs: RichRun[] = [];
-      let full = '';
-      let hasAnyStyle = false;
-      for (const rn of rNodes) {
-        const rt = findChild(rn, 't')?.text ?? '';
-        if (!rt) continue;
-        const rPr = findChild(rn, 'rPr');
-        const ts = rPr ? parseFontNode(rPr, colorCtx, false) : undefined;
-        if (ts && Object.keys(ts).length > 0) hasAnyStyle = true;
-        runs.push({ text: rt, ts });
-        full += rt;
-      }
-      out.push({ text: full, runs: hasAnyStyle && runs.length > 0 ? runs : undefined });
-    } else if (tNode) {
-      out.push({ text: tNode.text });
-    } else {
-      // Fallback: ignore <rPh> phonetic runs
-      const text = si.children.filter((c) => c.name === 't').map((c) => c.text).join('');
-      out.push({ text });
+  const parser = new SaxesParser({ xmlns: false });
+
+  let inSi = false;
+  let inR = false;
+  let inT = false;
+  let inRPh = false;
+  let rPrDepth = 0;
+  let rPrStack: XmlNode[] = [];
+  let currentRPr: XmlNode | undefined;
+
+  let siPlainText = '';
+  let runText = '';
+  let runs: RichRun[] = [];
+  let hasRuns = false;
+  let hasAnyStyle = false;
+
+  parser.on('opentag', (tag) => {
+    const name = localName(tag.name);
+    if (name === 'rPh') {
+      inRPh = true;
+      return;
     }
-  }
+    if (inRPh) return;
+
+    if (rPrDepth > 0) {
+      const attrs: Record<string, string> = {};
+      for (const [k, v] of Object.entries(tag.attributes)) {
+        const val = typeof v === 'string' ? v : String(v);
+        attrs[k] = val;
+        const ln = localName(k);
+        if (ln !== k && attrs[ln] === undefined) attrs[ln] = val;
+      }
+      const node: XmlNode = { name, attrs, children: [], text: '' };
+      rPrStack[rPrStack.length - 1].children.push(node);
+      rPrStack.push(node);
+      rPrDepth++;
+      return;
+    }
+
+    if (name === 'si') {
+      inSi = true;
+      inR = false;
+      inT = false;
+      siPlainText = '';
+      runText = '';
+      runs = [];
+      hasRuns = false;
+      hasAnyStyle = false;
+      currentRPr = undefined;
+    } else if (inSi && name === 'r') {
+      inR = true;
+      hasRuns = true;
+      runText = '';
+      currentRPr = undefined;
+    } else if (inR && name === 'rPr') {
+      const node: XmlNode = { name: 'rPr', attrs: {}, children: [], text: '' };
+      currentRPr = node;
+      rPrStack = [node];
+      rPrDepth = 1;
+    } else if (inSi && name === 't') {
+      inT = true;
+    }
+  });
+
+  parser.on('text', (txt) => {
+    if (inRPh) return;
+    if (rPrDepth > 0) {
+      rPrStack[rPrStack.length - 1].text += txt;
+      return;
+    }
+    if (inT) {
+      if (inR) runText += txt;
+      else siPlainText += txt;
+    }
+  });
+
+  parser.on('cdata', (txt) => {
+    if (inRPh) return;
+    if (inT) {
+      if (inR) runText += txt;
+      else siPlainText += txt;
+    }
+  });
+
+  parser.on('closetag', (tag) => {
+    const name = localName(tag.name);
+    if (name === 'rPh') {
+      inRPh = false;
+      return;
+    }
+    if (inRPh) return;
+
+    if (rPrDepth > 0) {
+      rPrStack.pop();
+      rPrDepth--;
+      return;
+    }
+
+    if (name === 't') {
+      inT = false;
+    } else if (name === 'r' && inR) {
+      inR = false;
+      if (runText) {
+        const ts = currentRPr ? parseFontNode(currentRPr, colorCtx, false) : undefined;
+        if (ts && Object.keys(ts).length > 0) hasAnyStyle = true;
+        runs.push({ text: runText, ts });
+        siPlainText += runText;
+      }
+      runText = '';
+      currentRPr = undefined;
+    } else if (name === 'si' && inSi) {
+      inSi = false;
+      if (hasRuns) {
+        out.push({ text: siPlainText, runs: hasAnyStyle && runs.length > 0 ? runs : undefined });
+      } else {
+        out.push({ text: siPlainText });
+      }
+      siPlainText = '';
+      runs = [];
+    }
+  });
+
+  parser.on('error', () => {
+    // Ignore minor non-fatal quirks in third-party ERP/WPS spreadsheets
+  });
+
+  parser.write(xml).close();
   return out;
+}
+
+/**
+ * Converts an OOXML ISO-8601 date/datetime cell (t="d") into an Excel serial number
+ * respecting the workbook's 1900 vs 1904 date system.
+ */
+function parseIsoDateToExcelSerial(
+  raw: string,
+  isDate1904: boolean,
+): { serial: number; hasTime: boolean } | null {
+  const trimmed = raw.trim();
+  const m = trimmed.match(
+    /^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/,
+  );
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const hh = m[4] ? Number(m[4]) : 0;
+  const mm = m[5] ? Number(m[5]) : 0;
+  const ss = m[6] ? Number(m[6]) : 0;
+  const ms = m[7] ? Number(m[7].slice(0, 3).padEnd(3, '0')) : 0;
+  const hasTime = Boolean(m[4] && (hh !== 0 || mm !== 0 || ss !== 0 || ms !== 0));
+  const utcMs = Date.UTC(year, month - 1, day, hh, mm, ss, ms);
+  if (!Number.isFinite(utcMs)) return null;
+  if (isDate1904) {
+    return { serial: (utcMs - Date.UTC(1904, 0, 1)) / 86_400_000, hasTime };
+  }
+  let serial = (utcMs - Date.UTC(1899, 11, 30)) / 86_400_000;
+  if (utcMs < Date.UTC(1900, 2, 1)) {
+    serial -= 1;
+  }
+  return { serial, hasTime };
 }
 
 function buildUniverRichDoc(
@@ -1938,7 +2081,7 @@ const CF_NUM_OP_MAP: Record<string, string> = {
 
 function mapCfvo(node: XmlNode): { type: string; value?: number | string } {
   const t = node.attrs.type ?? 'num';
-  const v = node.attrs.val;
+  const v = node.attrs.val ?? findChild(node, 'f')?.text?.trim();
   if (t === 'min' || t === 'autoMin') return { type: 'min' };
   if (t === 'max' || t === 'autoMax') return { type: 'max' };
   if (t === 'percent') return { type: 'percent', value: Number(v ?? 0) };
@@ -1947,16 +2090,281 @@ function mapCfvo(node: XmlNode): { type: string; value?: number | string } {
   return { type: 'num', value: Number(v ?? 0) };
 }
 
+function normalizeIconSetName(raw: string | undefined): string {
+  const valid = new Set([
+    '3Arrows', '3ArrowsGray', '4Arrows', '4ArrowsGray', '5Arrows', '5ArrowsGray',
+    '3Triangles', '3TrafficLights1', '3TrafficLights2', '3Signs', '4RedToBlack',
+    '4TrafficLights', '3Symbols', '3Symbols2', '3Flags', '4Rating', '5Rating',
+    '5Quarters', '5Boxes', '3Stars',
+  ]);
+  if (raw && valid.has(raw)) return raw;
+  return '3TrafficLights1';
+}
+
+function buildUniverIconSetConfig(iconNode: XmlNode | undefined): Record<string, unknown> | null {
+  if (!iconNode) return null;
+  const cfvos = findChildren(iconNode, 'cfvo');
+  if (cfvos.length < 2) return null;
+  const iconType = normalizeIconSetName(iconNode.attrs.iconSet);
+  const reverse = iconNode.attrs.reverse === '1' || iconNode.attrs.reverse === 'true';
+  const isShowValue = iconNode.attrs.showValue !== '0' && iconNode.attrs.showValue !== 'false';
+  // OOXML cfvos are ordered lowest-to-highest; Univer IIconSet.config is ordered highest-to-lowest
+  const count = cfvos.length;
+  const config = cfvos
+    .map((cv, idx) => ({
+      operator: cv.attrs.gte === '0' ? 'greaterThan' : 'greaterThanOrEqual',
+      value: mapCfvo(cv),
+      iconType,
+      iconId: String(reverse ? idx : count - 1 - idx),
+    }))
+    .reverse();
+  return {
+    type: 'iconSet',
+    isShowValue,
+    config,
+  };
+}
+
+function parseInlineDxfNode(dxfNode: XmlNode | undefined, colorCtx: ColorContext): UniverStyle | undefined {
+  if (!dxfNode) return undefined;
+  let st: UniverStyle = {};
+  const font = findChild(dxfNode, 'font');
+  if (font) st = mergeUniverStyle(st, parseFontNode(font, colorCtx, true));
+  const fill = findChild(dxfNode, 'fill');
+  const bg = parseFillNode(fill, colorCtx, true);
+  if (bg) st.bg = { rgb: bg };
+  const borderNode = findChild(dxfNode, 'border');
+  const bd = parseBorderNode(borderNode, colorCtx);
+  if (bd) st.bd = bd;
+  return Object.keys(st).length > 0 ? st : undefined;
+}
+
 function parseConditionalFormattings(
   wsNode: XmlNode,
   styles: ParsedStyles,
   sheetId: string,
 ): Array<Record<string, unknown>> {
-  const rules: Array<{ priority: number; rule: Record<string, unknown> }> = [];
+  const rules: Array<{ priority: number; rule: Record<string, unknown>; x14Id?: string }> = [];
+  const rulesByX14Id = new Map<string, Record<string, unknown>>();
   let seq = 0;
+
+  const parseSqrefRanges = (sqref: string) =>
+    sqref
+      .trim()
+      .split(/\s+/)
+      .map(parseRangeRef)
+      .filter((r): r is CellRange => Boolean(r))
+      .map((r) => ({
+        startRow: r.startRow,
+        endRow: r.endRow,
+        startColumn: r.startCol,
+        endColumn: r.endCol,
+        rangeType: 0,
+      }));
+
+  const mapCfRuleNode = (
+    cfRule: XmlNode,
+    dxfStyle: UniverStyle | undefined,
+  ): Record<string, unknown> | null => {
+    const type = cfRule.attrs.type ?? '';
+    const formulas = [
+      ...findChildren(cfRule, 'formula').map((f) => f.text.trim()),
+      ...findChildren(cfRule, 'f').map((f) => f.text.trim()),
+    ].filter(Boolean);
+
+    if (type === 'cellIs' && dxfStyle) {
+      const op = CF_NUM_OP_MAP[cfRule.attrs.operator ?? ''];
+      if (op) {
+        const toNum = (s: string | undefined) => {
+          const n = Number(s);
+          return Number.isFinite(n) ? n : 0;
+        };
+        return {
+          type: 'highlightCell',
+          subType: 'number',
+          operator: op,
+          value: op === 'between' || op === 'notBetween' ? [toNum(formulas[0]), toNum(formulas[1])] : toNum(formulas[0]),
+          style: dxfStyle,
+        };
+      }
+    } else if (
+      (type === 'containsText' || type === 'notContainsText' || type === 'beginsWith' || type === 'endsWith') &&
+      dxfStyle
+    ) {
+      return {
+        type: 'highlightCell',
+        subType: 'text',
+        operator: type,
+        value: cfRule.attrs.text ?? '',
+        style: dxfStyle,
+      };
+    } else if ((type === 'containsBlanks' || type === 'notContainsBlanks') && dxfStyle) {
+      return {
+        type: 'highlightCell',
+        subType: 'text',
+        operator: type === 'containsBlanks' ? 'containsBlanks' : 'notContainsBlanks',
+        style: dxfStyle,
+      };
+    } else if ((type === 'duplicateValues' || type === 'uniqueValues') && dxfStyle) {
+      return { type: 'highlightCell', subType: type, style: dxfStyle };
+    } else if (type === 'top10' && dxfStyle) {
+      return {
+        type: 'highlightCell',
+        subType: 'rank',
+        isBottom: cfRule.attrs.bottom === '1',
+        isPercent: cfRule.attrs.percent === '1',
+        value: Number(cfRule.attrs.rank ?? 10),
+        style: dxfStyle,
+      };
+    } else if (type === 'aboveAverage' && dxfStyle) {
+      const below = cfRule.attrs.aboveAverage === '0';
+      const eq = cfRule.attrs.equalAverage === '1';
+      return {
+        type: 'highlightCell',
+        subType: 'average',
+        operator: below
+          ? (eq ? 'lessThanOrEqual' : 'lessThan')
+          : (eq ? 'greaterThanOrEqual' : 'greaterThan'),
+        style: dxfStyle,
+      };
+    } else if (type === 'expression' && dxfStyle && formulas[0]) {
+      return {
+        type: 'highlightCell',
+        subType: 'formula',
+        value: formulas[0].startsWith('=') ? formulas[0] : `=${formulas[0]}`,
+        style: dxfStyle,
+      };
+    } else if (type === 'colorScale') {
+      const cs = findChild(cfRule, 'colorScale');
+      const cfvos = findChildren(cs, 'cfvo');
+      const clrs = findChildren(cs, 'color');
+      if (cfvos.length >= 2 && cfvos.length === clrs.length) {
+        return {
+          type: 'colorScale',
+          config: cfvos.map((cv, idx) => ({
+            index: idx,
+            color: resolveSpreadsheetColor(clrs[idx], styles.colorCtx) ?? '#FFFFFF',
+            value: mapCfvo(cv),
+          })),
+        };
+      }
+    } else if (type === 'dataBar') {
+      const db = findChild(cfRule, 'dataBar');
+      const cfvos = findChildren(db, 'cfvo');
+      const clr =
+        resolveSpreadsheetColor(findChild(db, 'color') ?? findChild(db, 'fillColor'), styles.colorCtx) ??
+        '#638EC6';
+      const negClr =
+        resolveSpreadsheetColor(findChild(db, 'negativeFillColor'), styles.colorCtx) ?? '#FF555A';
+      if (cfvos.length >= 2) {
+        return {
+          type: 'dataBar',
+          isShowValue: db?.attrs.showValue !== '0',
+          config: {
+            min: mapCfvo(cfvos[0]),
+            max: mapCfvo(cfvos[1]),
+            isGradient: db?.attrs.gradient !== '0',
+            positiveColor: clr,
+            nativeColor: negClr, // Univer 1.6.3 field name (intentional spelling)
+          },
+        };
+      }
+    } else if (type === 'iconSet') {
+      return buildUniverIconSetConfig(findChild(cfRule, 'iconSet'));
+    }
+    return null;
+  };
+
   for (const cf of findChildren(wsNode, 'conditionalFormatting')) {
-    const sqref = cf.attrs.sqref ?? '';
+    const ranges = parseSqrefRanges(cf.attrs.sqref ?? '');
+    if (ranges.length === 0) continue;
+
+    for (const cfRule of findChildren(cf, 'cfRule')) {
+      const priority = Number(cfRule.attrs.priority ?? ++seq);
+      const stopIfTrue = cfRule.attrs.stopIfTrue === '1';
+      const dxfId = cfRule.attrs.dxfId !== undefined ? Number(cfRule.attrs.dxfId) : undefined;
+      const dxfStyle = dxfId !== undefined ? styles.dxfs[dxfId]?.style : undefined;
+      const cfId = `cf_${sheetId}_${++seq}`;
+      const mapped = mapCfRuleNode(cfRule, dxfStyle);
+      const x14Id = findDesc(findChild(cfRule, 'extLst'), 'id')?.text?.trim();
+
+      if (mapped) {
+        const entry: Record<string, unknown> = { cfId, ranges, stopIfTrue, rule: mapped };
+        rules.push({ priority, rule: entry, x14Id });
+        if (x14Id) rulesByX14Id.set(x14Id, entry);
+      }
+    }
+  }
+
+  // Parse Excel 2010+ <extLst><ext><x14:conditionalFormattings> (extended dataBars, iconSets, cross-sheet rules)
+  for (const x14Cfs of findAllDesc(findChild(wsNode, 'extLst'), 'conditionalFormattings')) {
+    for (const x14Cf of findChildren(x14Cfs, 'conditionalFormatting')) {
+      const sqrefText = findChild(x14Cf, 'sqref')?.text ?? x14Cf.attrs.sqref ?? '';
+      const ranges = parseSqrefRanges(sqrefText);
+      if (ranges.length === 0) continue;
+
+      for (const cfRule of findChildren(x14Cf, 'cfRule')) {
+        const x14RuleId = cfRule.attrs.id?.trim();
+        const existing = x14RuleId ? rulesByX14Id.get(x14RuleId) : undefined;
+        const inlineDxf = parseInlineDxfNode(findChild(cfRule, 'dxf'), styles.colorCtx);
+        const mapped = mapCfRuleNode(cfRule, inlineDxf);
+        if (!mapped) continue;
+
+        if (existing) {
+          // Enhance matching standard rule with x14 fidelity (e.g. non-gradient dataBar / negativeFillColor / x14 iconSet)
+          if (mapped.type === 'dataBar' && (existing.rule as any)?.type === 'dataBar') {
+            const exRule = existing.rule as any;
+            const mCfg = (mapped as any).config;
+            exRule.isShowValue = (mapped as any).isShowValue;
+            exRule.config = {
+              ...exRule.config,
+              isGradient: mCfg.isGradient,
+              ...(mCfg.positiveColor ? { positiveColor: mCfg.positiveColor } : {}),
+              ...(mCfg.nativeColor ? { nativeColor: mCfg.nativeColor } : {}),
+            };
+          } else if (mapped.type === 'iconSet') {
+            existing.rule = mapped;
+          }
+        } else {
+          const priority = Number(cfRule.attrs.priority ?? ++seq);
+          const stopIfTrue = cfRule.attrs.stopIfTrue === '1';
+          const cfId = `cf_x14_${sheetId}_${++seq}`;
+          rules.push({ priority, rule: { cfId, ranges, stopIfTrue, rule: mapped } });
+        }
+      }
+    }
+  }
+
+  rules.sort((a, b) => a.priority - b.priority);
+  return rules.map((r) => r.rule);
+}
+
+/**
+ * Parses <dataValidations> from worksheet metadata into Univer SHEET_DATA_VALIDATION_PLUGIN format.
+ */
+function parseDataValidations(wsNode: XmlNode, sheetId: string): Array<Record<string, unknown>> {
+  const dvContainer = findChild(wsNode, 'dataValidations');
+  if (!dvContainer) return [];
+  const rules: Array<Record<string, unknown>> = [];
+  let seq = 0;
+
+  const mapType = (raw: string | undefined): string => {
+    switch (raw) {
+      case 'whole': return 'whole';
+      case 'decimal': return 'decimal';
+      case 'list': return 'list';
+      case 'date': return 'date';
+      case 'time': return 'time';
+      case 'textLength': return 'textLength';
+      case 'custom': return 'custom';
+      default: return 'any';
+    }
+  };
+
+  for (const dv of findChildren(dvContainer, 'dataValidation')) {
+    const sqref = dv.attrs.sqref ?? '';
     const ranges = sqref
+      .trim()
       .split(/\s+/)
       .map(parseRangeRef)
       .filter((r): r is CellRange => Boolean(r))
@@ -1969,118 +2377,206 @@ function parseConditionalFormattings(
       }));
     if (ranges.length === 0) continue;
 
-    for (const cfRule of findChildren(cf, 'cfRule')) {
-      const type = cfRule.attrs.type ?? '';
-      const priority = Number(cfRule.attrs.priority ?? ++seq);
-      const stopIfTrue = cfRule.attrs.stopIfTrue === '1';
-      const dxfId = cfRule.attrs.dxfId !== undefined ? Number(cfRule.attrs.dxfId) : undefined;
-      const dxfStyle = dxfId !== undefined ? styles.dxfs[dxfId]?.style : undefined;
-      const formulas = findChildren(cfRule, 'formula').map((f) => f.text.trim());
-      const cfId = `cf_${sheetId}_${++seq}`;
+    const rawFormula1 = findChild(dv, 'formula1')?.text?.trim();
+    const rawFormula2 = findChild(dv, 'formula2')?.text?.trim();
+    const type = mapType(dv.attrs.type);
+    // For inline quoted list formulas ("Yes,No,Maybe"), strip surrounding quotes for Univer
+    const formula1 =
+      type === 'list' && rawFormula1 && rawFormula1.startsWith('"') && rawFormula1.endsWith('"')
+        ? rawFormula1.slice(1, -1)
+        : rawFormula1;
 
-      let mapped: Record<string, unknown> | null = null;
-      if (type === 'cellIs' && dxfStyle) {
-        const op = CF_NUM_OP_MAP[cfRule.attrs.operator ?? ''];
-        if (op) {
-          const toNum = (s: string | undefined) => {
-            const n = Number(s);
-            return Number.isFinite(n) ? n : 0;
-          };
-          mapped = {
-            type: 'highlightCell',
-            subType: 'number',
-            operator: op,
-            value: op === 'between' || op === 'notBetween' ? [toNum(formulas[0]), toNum(formulas[1])] : toNum(formulas[0]),
-            style: dxfStyle,
-          };
-        }
-      } else if (
-        (type === 'containsText' || type === 'notContainsText' || type === 'beginsWith' || type === 'endsWith') &&
-        dxfStyle
+    const rule: Record<string, unknown> = {
+      uid: `dv_${sheetId}_${++seq}`,
+      type,
+      ranges,
+      allowBlank: dv.attrs.allowBlank !== '0',
+    };
+    if (dv.attrs.operator) rule.operator = dv.attrs.operator;
+    if (formula1 !== undefined && formula1 !== '') rule.formula1 = formula1;
+    if (rawFormula2 !== undefined && rawFormula2 !== '') rule.formula2 = rawFormula2;
+    if (dv.attrs.showErrorMessage === '1') rule.showErrorMessage = true;
+    if (dv.attrs.errorTitle) rule.errorTitle = dv.attrs.errorTitle;
+    if (dv.attrs.error) rule.error = dv.attrs.error;
+    if (dv.attrs.showInputMessage === '1') rule.showInputMessage = true;
+    if (dv.attrs.promptTitle) rule.promptTitle = dv.attrs.promptTitle;
+    if (dv.attrs.prompt) rule.prompt = dv.attrs.prompt;
+    rules.push(rule);
+  }
+
+  return rules;
+}
+
+/**
+ * Parses an OOXML DrawingML chart part (xl/charts/chart*.xml) into an interactive SheetChartConfig
+ * anchored accurately to the worksheet grid.
+ */
+function parseOoxmlChartXml(params: {
+  chartXml: string;
+  chartId: string;
+  sheetId: string;
+  fallbackName?: string;
+  theme: ThemePalette;
+  anchor: {
+    anchorRow: number;
+    anchorCol: number;
+    anchorRowOffset: number;
+    anchorColOffset: number;
+    colSpan: number;
+    rowSpan: number;
+    customSized: boolean;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  };
+}): SheetChartConfig | null {
+  const { chartXml, chartId, sheetId, fallbackName, theme, anchor } = params;
+  const tree = parseXmlTree(chartXml);
+  const chartNode = findDesc(tree, 'chart');
+  const plotArea = findChild(chartNode, 'plotArea');
+  if (!plotArea) return null;
+
+  const barCharts = findChildren(plotArea, 'barChart').concat(findChildren(plotArea, 'bar3DChart'));
+  const lineCharts = findChildren(plotArea, 'lineChart').concat(findChildren(plotArea, 'line3DChart'));
+  const areaCharts = findChildren(plotArea, 'areaChart').concat(findChildren(plotArea, 'area3DChart'));
+  const pieCharts = findChildren(plotArea, 'pieChart').concat(findChildren(plotArea, 'pie3DChart'));
+  const doughnutCharts = findChildren(plotArea, 'doughnutChart');
+  const scatterCharts = findChildren(plotArea, 'scatterChart');
+
+  let chartType: SheetChartType | null = null;
+  if (barCharts.length > 0 && lineCharts.length > 0) {
+    chartType = 'combo';
+  } else if (barCharts.length > 0) {
+    const barDir = findChild(barCharts[0], 'barDir')?.attrs.val;
+    const grouping = findChild(barCharts[0], 'grouping')?.attrs.val;
+    if (barDir === 'bar') chartType = 'bar';
+    else if (grouping === 'stacked' || grouping === 'percentStacked') chartType = 'stacked_column';
+    else chartType = 'column';
+  } else if (lineCharts.length > 0) {
+    chartType = 'line';
+  } else if (areaCharts.length > 0) {
+    chartType = 'area';
+  } else if (doughnutCharts.length > 0) {
+    chartType = 'doughnut';
+  } else if (pieCharts.length > 0) {
+    chartType = 'pie';
+  } else if (scatterCharts.length > 0) {
+    chartType = 'scatter';
+  }
+  if (!chartType) return null;
+
+  // Identify secondary (right-side) value axis IDs for dual-axis combo charts
+  const rightAxisIds = new Set<string>();
+  for (const valAx of findChildren(plotArea, 'valAx')) {
+    const pos = findChild(valAx, 'axPos')?.attrs.val;
+    const axId = findChild(valAx, 'axId')?.attrs.val;
+    if (pos === 'r' && axId) rightAxisIds.add(axId);
+  }
+
+  // Extract chart title
+  const titleNode = findChild(chartNode, 'title');
+  const titleTextParts = findAllDesc(titleNode, 't').map((n) => n.text);
+  const titleFromRef = findDesc(titleNode, 'v')?.text ?? '';
+  const title = (titleTextParts.join('').trim() || titleFromRef.trim() || fallbackName || '数据图表').trim();
+
+  // Legend configuration
+  const legendNode = findChild(chartNode, 'legend');
+  const showLegend = Boolean(legendNode);
+  const legPosRaw = findChild(legendNode, 'legendPos')?.attrs.val;
+  const legendPosition: 'top' | 'bottom' | 'right' =
+    legPosRaw === 't' ? 'top' : legPosRaw === 'r' || legPosRaw === 'tr' ? 'right' : 'bottom';
+
+  let showDataLabels = false;
+  let smooth = false;
+  let categoriesRange: string | undefined;
+  const seriesSpecs: SheetChartSeriesSpec[] = [];
+
+  const chartGroups: Array<{ node: XmlNode; kind: 'column' | 'line' }> = [
+    ...barCharts.map((node) => ({ node, kind: 'column' as const })),
+    ...lineCharts.map((node) => ({ node, kind: 'line' as const })),
+    ...areaCharts.map((node) => ({ node, kind: 'line' as const })),
+    ...pieCharts.map((node) => ({ node, kind: 'column' as const })),
+    ...doughnutCharts.map((node) => ({ node, kind: 'column' as const })),
+    ...scatterCharts.map((node) => ({ node, kind: 'line' as const })),
+  ];
+
+  for (const grp of chartGroups) {
+    const grpDl = findChild(grp.node, 'dLbls');
+    if (
+      findChild(grpDl, 'showVal')?.attrs.val === '1' ||
+      findChild(grpDl, 'showPercent')?.attrs.val === '1'
+    ) {
+      showDataLabels = true;
+    }
+    const grpAxIds = findChildren(grp.node, 'axId').map((a) => a.attrs.val);
+    const isRightAxis = grpAxIds.some((id) => id && rightAxisIds.has(id));
+
+    for (const ser of findChildren(grp.node, 'ser')) {
+      const serDl = findChild(ser, 'dLbls');
+      if (
+        findChild(serDl, 'showVal')?.attrs.val === '1' ||
+        findChild(serDl, 'showPercent')?.attrs.val === '1'
       ) {
-        mapped = {
-          type: 'highlightCell',
-          subType: 'text',
-          operator: type,
-          value: cfRule.attrs.text ?? '',
-          style: dxfStyle,
-        };
-      } else if ((type === 'containsBlanks' || type === 'notContainsBlanks') && dxfStyle) {
-        mapped = {
-          type: 'highlightCell',
-          subType: 'text',
-          operator: type === 'containsBlanks' ? 'containsBlanks' : 'notContainsBlanks',
-          style: dxfStyle,
-        };
-      } else if ((type === 'duplicateValues' || type === 'uniqueValues') && dxfStyle) {
-        mapped = { type: 'highlightCell', subType: type, style: dxfStyle };
-      } else if (type === 'top10' && dxfStyle) {
-        mapped = {
-          type: 'highlightCell',
-          subType: 'rank',
-          isBottom: cfRule.attrs.bottom === '1',
-          isPercent: cfRule.attrs.percent === '1',
-          value: Number(cfRule.attrs.rank ?? 10),
-          style: dxfStyle,
-        };
-      } else if (type === 'aboveAverage' && dxfStyle) {
-        const below = cfRule.attrs.aboveAverage === '0';
-        const eq = cfRule.attrs.equalAverage === '1';
-        mapped = {
-          type: 'highlightCell',
-          subType: 'average',
-          operator: below
-            ? (eq ? 'lessThanOrEqual' : 'lessThan')
-            : (eq ? 'greaterThanOrEqual' : 'greaterThan'),
-          style: dxfStyle,
-        };
-      } else if (type === 'expression' && dxfStyle && formulas[0]) {
-        mapped = {
-          type: 'highlightCell',
-          subType: 'formula',
-          value: formulas[0].startsWith('=') ? formulas[0] : `=${formulas[0]}`,
-          style: dxfStyle,
-        };
-      } else if (type === 'colorScale') {
-        const cs = findChild(cfRule, 'colorScale');
-        const cfvos = findChildren(cs, 'cfvo');
-        const clrs = findChildren(cs, 'color');
-        if (cfvos.length >= 2 && cfvos.length === clrs.length) {
-          mapped = {
-            type: 'colorScale',
-            config: cfvos.map((cv, idx) => ({
-              index: idx,
-              color: resolveSpreadsheetColor(clrs[idx], styles.colorCtx) ?? '#FFFFFF',
-              value: mapCfvo(cv),
-            })),
-          };
-        }
-      } else if (type === 'dataBar') {
-        const db = findChild(cfRule, 'dataBar');
-        const cfvos = findChildren(db, 'cfvo');
-        const clr = resolveSpreadsheetColor(findChild(db, 'color'), styles.colorCtx) ?? '#638EC6';
-        if (cfvos.length >= 2) {
-          mapped = {
-            type: 'dataBar',
-            isShowValue: db?.attrs.showValue !== '0',
-            config: {
-              min: mapCfvo(cfvos[0]),
-              max: mapCfvo(cfvos[1]),
-              isGradient: true,
-              positiveColor: clr,
-              nativeColor: '#FF555A', // Univer 1.6.3 field name (intentional spelling)
-            },
-          };
-        }
+        showDataLabels = true;
+      }
+      if (findChild(ser, 'smooth')?.attrs.val === '1') {
+        smooth = true;
       }
 
-      if (mapped) {
-        rules.push({ priority, rule: { cfId, ranges, stopIfTrue, rule: mapped } });
+      const valNode = findChild(ser, 'val') ?? findChild(ser, 'yVal');
+      const valuesFormula = findDesc(valNode, 'f')?.text?.trim();
+      if (!valuesFormula) continue;
+
+      if (!categoriesRange) {
+        const catNode = findChild(ser, 'cat') ?? findChild(ser, 'xVal');
+        const catFormula = findDesc(catNode, 'f')?.text?.trim();
+        if (catFormula) categoriesRange = catFormula;
       }
+
+      const txNode = findChild(ser, 'tx');
+      const txVal = findChild(txNode, 'v')?.text?.trim() || findDesc(findChild(txNode, 'strRef'), 'v')?.text?.trim();
+
+      const spPr = findChild(ser, 'spPr');
+      const color =
+        resolveDrawingColor(findChild(spPr, 'solidFill'), theme) ??
+        resolveDrawingColor(findChild(findChild(spPr, 'ln'), 'solidFill'), theme);
+
+      seriesSpecs.push({
+        ...(txVal ? { name: txVal } : {}),
+        valuesRange: valuesFormula,
+        ...(color ? { color } : {}),
+        ...(chartType === 'combo' ? { seriesType: grp.kind, yAxis: isRightAxis ? 'right' : 'left' } : {}),
+      });
     }
   }
-  rules.sort((a, b) => a.priority - b.priority);
-  return rules.map((r) => r.rule);
+
+  if (seriesSpecs.length === 0) return null;
+
+  return {
+    id: chartId,
+    sheetId,
+    chartType,
+    title,
+    ...(categoriesRange ? { categoriesRange } : {}),
+    series: seriesSpecs,
+    anchorRow: anchor.anchorRow,
+    anchorCol: anchor.anchorCol,
+    anchorRowOffset: anchor.anchorRowOffset,
+    anchorColOffset: anchor.anchorColOffset,
+    colSpan: anchor.colSpan,
+    rowSpan: anchor.rowSpan,
+    customSized: anchor.customSized,
+    x: anchor.x,
+    y: anchor.y,
+    w: anchor.w,
+    h: anchor.h,
+    showLegend,
+    legendPosition,
+    showDataLabels,
+    ...(smooth ? { smooth: true } : {}),
+    palette: 'business',
+  };
 }
 
 // ============================================================================
@@ -2196,9 +2692,10 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
     sheetNameToId.set(name.toLowerCase(), sheetId);
   }
 
-  // Deduplicated style registry
+  // Deduplicated style registry + O(1) cellXfs styleId cache
   const stylesDict: Record<string, UniverStyle> = {};
   const styleSigToId = new Map<string, string>();
+  const xfStyleIdCache = new Map<number, string | undefined>();
   const registerStyle = (st: UniverStyle): string | undefined => {
     const cleaned: Record<string, unknown> = {};
     let count = 0;
@@ -2217,6 +2714,38 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
     stylesDict[id] = cleaned as UniverStyle;
     return id;
   };
+  const getCachedXfStyleId = (sIdx: number): string | undefined => {
+    if (sIdx <= 0 || !styles.cellXfs[sIdx]) return undefined;
+    if (xfStyleIdCache.has(sIdx)) return xfStyleIdCache.get(sIdx);
+    const id = registerStyle(styles.cellXfs[sIdx].style);
+    xfStyleIdCache.set(sIdx, id);
+    return id;
+  };
+
+  // Parse workbook-level & sheet-level <definedNames> into SHEET_DEFINED_NAME_PLUGIN
+  const definedNameResource: Record<string, SheetDefinedName> = {};
+  const sheetIndexToId = new Map<number, string>();
+  for (const se of sheetEntries) sheetIndexToId.set(se.index, se.sheetId);
+  let dnSeq = 0;
+  for (const dn of findChildren(findChild(wbNode, 'definedNames'), 'definedName')) {
+    const name = dn.attrs.name?.trim();
+    const formulaOrRefString = dn.text.trim();
+    if (!name || !formulaOrRefString) continue;
+    const id = `dn_${++dnSeq}`;
+    const rawLocalIdx = dn.attrs.localSheetId !== undefined ? Number(dn.attrs.localSheetId) : undefined;
+    const mappedLocalSheetId =
+      rawLocalIdx !== undefined && Number.isInteger(rawLocalIdx)
+        ? sheetIndexToId.get(rawLocalIdx)
+        : 'AllDefaultWorkbook';
+    definedNameResource[id] = {
+      id,
+      name,
+      formulaOrRefString: formulaOrRefString.startsWith('=') ? formulaOrRefString : `=${formulaOrRefString}`,
+      ...(dn.attrs.comment ? { comment: dn.attrs.comment } : {}),
+      ...(mappedLocalSheetId ? { localSheetId: mappedLocalSheetId } : {}),
+      ...(dn.attrs.hidden === '1' || dn.attrs.hidden === 'true' ? { hidden: true } : {}),
+    };
+  }
 
   // Deduplicated media asset cache
   const mediaUrlCache = new Map<string, { source: string; sourceType: 'URL' | 'BASE64' } | null>();
@@ -2263,10 +2792,13 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
   const tableResource: Record<string, Array<Record<string, unknown>>> = {};
   const noteResource: Record<string, Record<number, Record<number, unknown>>> = {};
   const cfResource: Record<string, Array<Record<string, unknown>>> = {};
+  const dvResource: Record<string, Array<Record<string, unknown>>> = {};
+  const importedCharts: SheetChartConfig[] = [];
 
   let totalCells = 0;
   let totalImages = 0;
   let totalTables = 0;
+  let totalCharts = 0;
   let activeSheetId: string | undefined;
   let firstVisibleSheetId: string | undefined;
 
@@ -2302,8 +2834,411 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       continue;
     }
 
-    const wsTree = parseXmlTree(entry.wsXml);
-    const wsNode = findChild(wsTree, 'worksheet') ?? wsTree;
+    const resolvedTableStyles = entry.tables.map((t) => resolveTableStyleDef(t, styles));
+    interface TableLookupHit {
+      tbl: ParsedTable;
+      ts: ResolvedTableStyle | undefined;
+    }
+    const findTableAt = (r: number, c: number): TableLookupHit | undefined => {
+      for (let ti = 0; ti < entry.tables.length; ti++) {
+        const t = entry.tables[ti];
+        if (r >= t.range.startRow && r <= t.range.endRow && c >= t.range.startCol && c <= t.range.endCol) {
+          return { tbl: t, ts: resolvedTableStyles[ti] };
+        }
+      }
+      return undefined;
+    };
+
+    // Single-pass streaming SAX worksheet parser:
+    //  - Outside <sheetData>: builds compact metadata XmlNode tree (views, cols, merges, hyperlinks, CF, DV, print).
+    //  - Inside <sheetData>: streams every <row> and <c> with ZERO XmlNode retention so 30k+ cell workbooks
+    //    consume minimal RAM and finish in a fraction of DOM-parse time!
+    const rowData: Record<number, SheetRowData> = {};
+    const sharedFormulas = new Map<string, { masterRow: number; masterCol: number; formula: string }>();
+    const parsedCellMap = new Map<string, { r: number; c: number; cell: SheetCellData }>();
+    const rowStyleByIdx = new Map<number, number>();
+    let maxRow = 0;
+    let maxCol = 0;
+
+    const wsRoot: XmlNode = { name: '#root', attrs: {}, children: [], text: '' };
+    const metaStack: XmlNode[] = [wsRoot];
+    let inSheetData = false;
+    let sheetDataDepth = 0;
+
+    // Streaming <row> / <c> state
+    let autoRow = 0;
+    let curRowIdx = -1;
+    let autoCol = -1;
+    let inCell = false;
+    let curCellCol = -1;
+    let curCellSIdx = -1;
+    let curCellTAttr = 'n';
+    let inV = false;
+    let hasV = false;
+    let vBuf = '';
+    let inF = false;
+    let hasF = false;
+    let fBuf = '';
+    let fType: string | undefined;
+    let fSi: string | undefined;
+    let inIs = false;
+    let inIsR = false;
+    let inIsT = false;
+    let isPlainBuf = '';
+    let isRunBuf = '';
+    let isRuns: RichRun[] = [];
+    let isHasRuns = false;
+    let isRPrDepth = 0;
+    let isRPrStack: XmlNode[] = [];
+    let isCurrentRPr: XmlNode | undefined;
+
+    const extractAttrs = (rawAttrs: Record<string, unknown>): Record<string, string> => {
+      const attrs: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rawAttrs)) {
+        const val = typeof v === 'string' ? v : String(v);
+        attrs[k] = val;
+        const ln = localName(k);
+        if (ln !== k && attrs[ln] === undefined) attrs[ln] = val;
+      }
+      return attrs;
+    };
+
+    const emitStreamedCell = () => {
+      const rIdx = curRowIdx;
+      const cIdx = curCellCol;
+      if (rIdx < 0 || rIdx > 200_000 || cIdx < 0 || cIdx > 2_000) return;
+
+      const sIdx = curCellSIdx;
+      const tAttr = curCellTAttr;
+      const tblHit = entry.tables.length > 0 ? findTableAt(rIdx, cIdx) : undefined;
+      const xf = sIdx >= 0 && styles.cellXfs[sIdx] ? styles.cellXfs[sIdx] : undefined;
+
+      let v: string | number | boolean | undefined;
+      let t: number | undefined;
+      let richRuns: RichRun[] | undefined;
+      let formula: string | undefined;
+      let isoDateFmt: string | undefined;
+
+      if (hasF) {
+        let rawF = fBuf.trim();
+        if (fType === 'shared' && fSi !== undefined) {
+          if (rawF) {
+            sharedFormulas.set(fSi, { masterRow: rIdx, masterCol: cIdx, formula: rawF });
+          } else {
+            const master = sharedFormulas.get(fSi);
+            if (master) {
+              rawF = shiftA1Formula(master.formula, rIdx - master.masterRow, cIdx - master.masterCol);
+            }
+          }
+        }
+        if (rawF) {
+          const rewritten = translateStructuredReferences(
+            rawF,
+            entry.sheetId,
+            rIdx,
+            cIdx,
+            allTablesByLowerName,
+            entry.tables,
+          );
+          formula = rewritten.startsWith('=') ? rewritten : `=${rewritten}`;
+        }
+      }
+
+      if (tAttr === 's' && hasV) {
+        const ssItem = sharedStrings[Number(vBuf)];
+        if (ssItem) {
+          v = ssItem.text;
+          richRuns = ssItem.runs;
+          t = 1;
+        }
+      } else if (tAttr === 'inlineStr') {
+        if (isHasRuns && isRuns.length > 0) {
+          const hasAnyRunStyle = isRuns.some((rn) => rn.ts && Object.keys(rn.ts).length > 0);
+          v = isRuns.map((rn) => rn.text).join('');
+          richRuns = hasAnyRunStyle ? isRuns : undefined;
+        } else {
+          v = isPlainBuf;
+        }
+        t = 1;
+      } else if (tAttr === 'str' && hasV) {
+        v = vBuf;
+        t = 1;
+      } else if (tAttr === 'b' && hasV) {
+        v = vBuf === '1' || vBuf.toLowerCase() === 'true' ? 1 : 0;
+        t = 3;
+      } else if (tAttr === 'e' && hasV) {
+        v = vBuf;
+        t = 1;
+      } else if (tAttr === 'd' && hasV) {
+        const parsedDate = parseIsoDateToExcelSerial(vBuf, isDate1904);
+        if (parsedDate) {
+          v = parsedDate.serial;
+          t = 2;
+          if (!xf?.isDateNumFmt) {
+            isoDateFmt = parsedDate.hasTime ? 'yyyy-mm-dd hh:mm:ss' : 'yyyy-mm-dd';
+          }
+        } else {
+          v = vBuf;
+          t = 1;
+        }
+      } else if (hasV && vBuf !== '') {
+        const num = Number(vBuf);
+        if (Number.isFinite(num)) {
+          v = num;
+          t = 2;
+        } else {
+          v = vBuf;
+          t = 1;
+        }
+      }
+
+      const hasContent = v !== undefined || formula !== undefined;
+      let styleId: string | undefined;
+      let effectiveStyleForRich: UniverStyle | undefined;
+
+      // O(1) fast path for standard non-table cells (99% of cells on large workbooks!)
+      if (!tblHit && !isoDateFmt) {
+        if (xf && sIdx > 0) {
+          const hasVisibleBoxStyle = Boolean(xf.style.bg || xf.style.bd);
+          if (!hasContent && !hasVisibleBoxStyle) return;
+          styleId = getCachedXfStyleId(sIdx);
+          if (!hasContent && !styleId) return;
+          if (richRuns) effectiveStyleForRich = xf.style;
+        } else {
+          if (!hasContent) return;
+        }
+      } else {
+        let effectiveStyle: UniverStyle = {};
+        let isTableHeader = false;
+        let tableBgDark = false;
+        if (tblHit) {
+          const res = computeTableCellStyle(tblHit.tbl, tblHit.ts, rIdx, cIdx, styles);
+          effectiveStyle = res.style;
+          isTableHeader = res.isHeaderRow;
+          tableBgDark = isDarkHex(effectiveStyle.bg?.rgb);
+        }
+        if (xf && sIdx > 0) {
+          effectiveStyle = mergeUniverStyle(effectiveStyle, xf.style, {
+            preserveBaseColorIfLight: isTableHeader && tableBgDark,
+            overlayHasExplicitColor: xf.hasExplicitFontColor && !isDarkHex(xf.style.cl?.rgb),
+          });
+          if (xf.hasExplicitFill && !isDarkHex(xf.style.bg?.rgb) && xf.style.cl) {
+            effectiveStyle.cl = xf.style.cl;
+          }
+          if (isTableHeader && tableBgDark && xf.hasExplicitFontColor && xf.style.cl) {
+            const cHex = xf.style.cl.rgb.toUpperCase();
+            if (cHex !== '#000000' || xf.hasExplicitFill) effectiveStyle.cl = xf.style.cl;
+          }
+        } else if (!xf && rowStyleByIdx.has(rIdx) && tblHit) {
+          effectiveStyle = mergeUniverStyle(effectiveStyle, styles.cellXfs[rowStyleByIdx.get(rIdx)!].style);
+        }
+        if (isoDateFmt && !effectiveStyle.n) {
+          effectiveStyle = { ...effectiveStyle, n: { pattern: isoDateFmt } };
+        }
+        const hasVisibleBoxStyle = Boolean(effectiveStyle.bg || effectiveStyle.bd);
+        if (!hasContent && !hasVisibleBoxStyle) return;
+        styleId = registerStyle(effectiveStyle);
+        if (!hasContent && !styleId) return;
+        if (richRuns) effectiveStyleForRich = effectiveStyle;
+      }
+
+      const displayStr = typeof v === 'string' ? v : v !== undefined ? String(v) : '';
+      const cell: SheetCellData = {};
+      if (!formula && richRuns && displayStr) {
+        cell.p = buildUniverRichDoc(displayStr, richRuns, undefined, effectiveStyleForRich);
+        cell.v = v;
+        if (t !== undefined) cell.t = t;
+      } else {
+        if (formula) cell.f = formula;
+        if (v !== undefined) cell.v = v;
+        if (t !== undefined && v !== undefined) cell.t = t;
+      }
+      if (styleId) cell.s = styleId;
+
+      parsedCellMap.set(`${rIdx}:${cIdx}`, { r: rIdx, c: cIdx, cell });
+      if (rIdx > maxRow) maxRow = rIdx;
+      if (cIdx > maxCol) maxCol = cIdx;
+    };
+
+    const wsParser = new SaxesParser({ xmlns: false });
+    wsParser.on('opentag', (tag) => {
+      const name = localName(tag.name);
+      if (!inSheetData) {
+        if (name === 'sheetData') {
+          inSheetData = true;
+          sheetDataDepth = 1;
+          return;
+        }
+        const node: XmlNode = { name, attrs: extractAttrs(tag.attributes), children: [], text: '' };
+        metaStack[metaStack.length - 1].children.push(node);
+        metaStack.push(node);
+        return;
+      }
+
+      sheetDataDepth++;
+      if (isRPrDepth > 0) {
+        const node: XmlNode = { name, attrs: extractAttrs(tag.attributes), children: [], text: '' };
+        isRPrStack[isRPrStack.length - 1].children.push(node);
+        isRPrStack.push(node);
+        isRPrDepth++;
+        return;
+      }
+
+      if (name === 'row' && sheetDataDepth === 2) {
+        const rawR = tag.attributes.r as string | undefined;
+        const rNum = rawR ? Number(rawR) : autoRow + 1;
+        autoRow = rNum;
+        curRowIdx = rNum - 1;
+        autoCol = -1;
+        if (curRowIdx >= 0 && curRowIdx <= 200_000) {
+          const rd: SheetRowData = {};
+          const rawHt = tag.attributes.ht as string | undefined;
+          if (rawHt !== undefined) {
+            const ht = Number(rawHt);
+            if (Number.isFinite(ht) && ht >= 0) {
+              rd.h = Math.max(2, Math.min(800, Math.round((ht * 4) / 3)));
+              rd.ia = 0;
+            }
+          }
+          const rawHidden = tag.attributes.hidden as string | undefined;
+          if (rawHidden === '1' || rawHidden === 'true') rd.hd = 1;
+          if (tag.attributes.customFormat === '1' && tag.attributes.s !== undefined) {
+            const rsIdx = Number(tag.attributes.s);
+            if (rsIdx > 0 && styles.cellXfs[rsIdx]) {
+              rowStyleByIdx.set(curRowIdx, rsIdx);
+              const sid = getCachedXfStyleId(rsIdx);
+              if (sid) rd.s = sid;
+            }
+          }
+          if (Object.keys(rd).length > 0) {
+            rowData[curRowIdx] = rd;
+            if (curRowIdx > maxRow) maxRow = curRowIdx;
+          }
+        }
+      } else if (name === 'c' && sheetDataDepth === 3) {
+        inCell = true;
+        const rawRef = tag.attributes.r as string | undefined;
+        const pos = rawRef ? parseCellRef(rawRef) : { row: curRowIdx, col: autoCol + 1 };
+        curCellCol = pos ? pos.col : -1;
+        if (pos) autoCol = pos.col;
+        const rawS = tag.attributes.s as string | undefined;
+        curCellSIdx = rawS !== undefined ? Number(rawS) : -1;
+        curCellTAttr = (tag.attributes.t as string | undefined) ?? 'n';
+        inV = false;
+        hasV = false;
+        vBuf = '';
+        inF = false;
+        hasF = false;
+        fBuf = '';
+        fType = undefined;
+        fSi = undefined;
+        inIs = false;
+        inIsR = false;
+        inIsT = false;
+        isPlainBuf = '';
+        isRunBuf = '';
+        isRuns = [];
+        isHasRuns = false;
+        isCurrentRPr = undefined;
+      } else if (inCell && name === 'v') {
+        inV = true;
+        hasV = true;
+        vBuf = '';
+      } else if (inCell && name === 'f') {
+        inF = true;
+        hasF = true;
+        fBuf = '';
+        fType = tag.attributes.t as string | undefined;
+        fSi = tag.attributes.si as string | undefined;
+      } else if (inCell && name === 'is') {
+        inIs = true;
+      } else if (inIs && name === 'r') {
+        inIsR = true;
+        isHasRuns = true;
+        isRunBuf = '';
+        isCurrentRPr = undefined;
+      } else if (inIsR && name === 'rPr') {
+        const node: XmlNode = { name: 'rPr', attrs: {}, children: [], text: '' };
+        isCurrentRPr = node;
+        isRPrStack = [node];
+        isRPrDepth = 1;
+      } else if (inIs && name === 't') {
+        inIsT = true;
+      }
+    });
+
+    wsParser.on('text', (txt) => {
+      if (!inSheetData) {
+        metaStack[metaStack.length - 1].text += txt;
+        return;
+      }
+      if (isRPrDepth > 0) {
+        isRPrStack[isRPrStack.length - 1].text += txt;
+        return;
+      }
+      if (inV) vBuf += txt;
+      else if (inF) fBuf += txt;
+      else if (inIsT) {
+        if (inIsR) isRunBuf += txt;
+        else isPlainBuf += txt;
+      }
+    });
+
+    wsParser.on('cdata', (txt) => {
+      if (!inSheetData) {
+        metaStack[metaStack.length - 1].text += txt;
+        return;
+      }
+      if (inV) vBuf += txt;
+      else if (inF) fBuf += txt;
+      else if (inIsT) {
+        if (inIsR) isRunBuf += txt;
+        else isPlainBuf += txt;
+      }
+    });
+
+    wsParser.on('closetag', (tag) => {
+      const name = localName(tag.name);
+      if (!inSheetData) {
+        if (metaStack.length > 1) metaStack.pop();
+        return;
+      }
+      if (isRPrDepth > 0) {
+        isRPrStack.pop();
+        isRPrDepth--;
+        sheetDataDepth--;
+        return;
+      }
+      if (name === 'v') inV = false;
+      else if (name === 'f') inF = false;
+      else if (inIs && name === 't') inIsT = false;
+      else if (inIsR && name === 'r') {
+        inIsR = false;
+        isRuns.push({
+          text: isRunBuf,
+          ts: isCurrentRPr ? parseFontNode(isCurrentRPr, styles.colorCtx, false) : undefined,
+        });
+        isRunBuf = '';
+        isCurrentRPr = undefined;
+      } else if (inIs && name === 'is') inIs = false;
+      else if (inCell && name === 'c' && sheetDataDepth === 3) {
+        emitStreamedCell();
+        inCell = false;
+      } else if (name === 'row' && sheetDataDepth === 2) {
+        curRowIdx = -1;
+      }
+      sheetDataDepth--;
+      if (sheetDataDepth <= 0) {
+        inSheetData = false;
+      }
+    });
+
+    wsParser.on('error', () => {
+      // Ignore minor non-fatal quirks in third-party ERP/WPS spreadsheets
+    });
+    wsParser.write(entry.wsXml).close();
+
+    const wsNode = findChild(wsRoot, 'worksheet') ?? wsRoot;
 
     // 1. sheetPr (tabColor)
     const sheetPr = findChild(wsNode, 'sheetPr');
@@ -2319,9 +3254,6 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       Number.isFinite(zoomScale) && zoomScale >= 25 && zoomScale <= 400
         ? Math.round(zoomScale) / 100
         : 1;
-    // Univer does not expose these page-layout parts in its canvas model.
-    // Keep their attributes in sheet metadata so an import/export cycle does
-    // not silently discard print settings, margins, or headers and footers.
     const printOptionsNode = findChild(wsNode, 'printOptions');
     const pageMarginsNode = findChild(wsNode, 'pageMargins');
     const pageSetupNode = findChild(wsNode, 'pageSetup');
@@ -2345,12 +3277,12 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       }
     }
 
-    // 3. sheetFormatPr (defaults)
+    // 3. sheetFormatPr (defaults with ECMA-376 +5px padding)
     const fmtPr = findChild(wsNode, 'sheetFormatPr');
     const rawDefColW = fmtPr?.attrs.defaultColWidth ? Number(fmtPr.attrs.defaultColWidth) : 8.43;
     const defaultColumnWidth = Math.max(
       24,
-      Math.min(300, Math.round((Number.isFinite(rawDefColW) && rawDefColW > 0 ? rawDefColW : 8.43) * styles.mdw)),
+      Math.min(300, Math.round((Number.isFinite(rawDefColW) && rawDefColW > 0 ? rawDefColW : 8.43) * styles.mdw + 5)),
     );
     const rawDefRowH = fmtPr?.attrs.defaultRowHeight ? Number(fmtPr.attrs.defaultRowHeight) : 15;
     const defaultRowHeight = Math.max(
@@ -2361,8 +3293,10 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
     // 4. Dimension & tables & merges
     const dimRef = findChild(wsNode, 'dimension')?.attrs.ref;
     const dimRange = dimRef ? parseRangeRef(dimRef) : null;
-    let maxRow = dimRange ? dimRange.endRow : 0;
-    let maxCol = dimRange ? dimRange.endCol : 0;
+    if (dimRange) {
+      if (dimRange.endRow > maxRow) maxRow = dimRange.endRow;
+      if (dimRange.endCol > maxCol) maxCol = dimRange.endCol;
+    }
 
     const merges: CellRange[] = [];
     for (const mc of findChildren(findChild(wsNode, 'mergeCells'), 'mergeCell')) {
@@ -2374,7 +3308,6 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       }
     }
 
-    const resolvedTableStyles = entry.tables.map((t) => resolveTableStyleDef(t, styles));
     if (entry.tables.length > 0) {
       tableResource[entry.sheetId] = entry.tables.map((tbl) => ({
         name: tbl.name,
@@ -2400,8 +3333,7 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       if (tbl.range.endCol > maxCol) maxCol = tbl.range.endCol;
     }
 
-    // 5. Hyperlinks map ("r:c" -> { url, tooltip })
-    const hyperlinkMap = new Map<string, { id: string; url: string; tooltip?: string }>();
+    // 5. O(H) Hyperlink post-pass attaching links cleanly onto streamed cells
     let hlSeq = 0;
     for (const hl of findChildren(findChild(wsNode, 'hyperlinks'), 'hyperlink')) {
       const hr = hl.attrs.ref ? parseRangeRef(hl.attrs.ref) : null;
@@ -2423,12 +3355,50 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       }
       if (!url) continue;
       const tooltip = hl.attrs.tooltip || undefined;
-      // Cap multi-cell hyperlink ranges to prevent abuse
       const rEnd = Math.min(hr.endRow, hr.startRow + 200);
       const cEnd = Math.min(hr.endCol, hr.startCol + 50);
       for (let r = hr.startRow; r <= rEnd; r++) {
         for (let c = hr.startCol; c <= cEnd; c++) {
-          hyperlinkMap.set(`${r}:${c}`, { id: `hl_${entry.sheetId}_${++hlSeq}`, url, tooltip });
+          const key = `${r}:${c}`;
+          const existing = parsedCellMap.get(key);
+          if (!existing || existing.cell.f) continue;
+          const displayStr =
+            typeof existing.cell.v === 'string'
+              ? existing.cell.v
+              : existing.cell.v !== undefined && existing.cell.v !== null
+                ? String(existing.cell.v)
+                : '';
+          if (!displayStr) continue;
+
+          const hlMeta = { id: `hl_${entry.sheetId}_${++hlSeq}`, url, tooltip };
+          const baseSt: UniverStyle = existing.cell.s && stylesDict[existing.cell.s] ? { ...stylesDict[existing.cell.s] } : {};
+          if (!baseSt.cl) baseSt.cl = { rgb: `#${theme.colors[10] ?? '0563C1'}` };
+          if (!baseSt.ul) baseSt.ul = { s: 1 };
+          const updatedStyleId = registerStyle(baseSt);
+          if (updatedStyleId) existing.cell.s = updatedStyleId;
+
+          if (existing.cell.p && typeof (existing.cell.p as any).body === 'object') {
+            const body = (existing.cell.p as any).body;
+            const streamLen = typeof body.dataStream === 'string' ? Math.max(0, body.dataStream.length - 2) : displayStr.length;
+            if (streamLen > 0) {
+              body.customRanges = [
+                ...(Array.isArray(body.customRanges) ? body.customRanges : []),
+                {
+                  rangeId: hlMeta.id,
+                  rangeType: 0,
+                  startIndex: 0,
+                  endIndex: streamLen - 1,
+                  properties: {
+                    url: hlMeta.url,
+                    refId: hlMeta.id,
+                    ...(hlMeta.tooltip ? { tooltip: hlMeta.tooltip } : {}),
+                  },
+                },
+              ];
+            }
+          } else {
+            existing.cell.p = buildUniverRichDoc(displayStr, undefined, hlMeta, baseSt);
+          }
         }
       }
     }
@@ -2450,210 +3420,9 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       };
     }
 
-    // 7. Parse sheetData (rows, cells, shared formulas)
-    const sheetData = findChild(wsNode, 'sheetData');
-    const rowData: Record<number, SheetRowData> = {};
-    const sharedFormulas = new Map<string, { masterRow: number; masterCol: number; formula: string }>();
-    const parsedCellMap = new Map<string, { r: number; c: number; cell: SheetCellData }>();
-
-    interface TableLookupHit {
-      tbl: ParsedTable;
-      ts: ResolvedTableStyle | undefined;
-    }
-    const findTableAt = (r: number, c: number): TableLookupHit | undefined => {
-      for (let ti = 0; ti < entry.tables.length; ti++) {
-        const t = entry.tables[ti];
-        if (r >= t.range.startRow && r <= t.range.endRow && c >= t.range.startCol && c <= t.range.endCol) {
-          return { tbl: t, ts: resolvedTableStyles[ti] };
-        }
-      }
-      return undefined;
-    };
-
-    const rowStyleByIdx = new Map<number, number>();
-    let autoRow = 0;
-    for (const rowNode of findChildren(sheetData, 'row')) {
-      const rNum = rowNode.attrs.r ? Number(rowNode.attrs.r) : autoRow + 1;
-      autoRow = rNum;
-      const rIdx = rNum - 1;
-      if (rIdx < 0 || rIdx > 200_000) continue;
-
-      const rd: SheetRowData = {};
-      if (rowNode.attrs.ht !== undefined) {
-        const ht = Number(rowNode.attrs.ht);
-        if (Number.isFinite(ht) && ht >= 0) {
-          rd.h = Math.max(2, Math.min(800, Math.round((ht * 4) / 3)));
-          rd.ia = 0; // Honor exact Excel row height instead of inflating
-        }
-      }
-      if (rowNode.attrs.hidden === '1' || rowNode.attrs.hidden === 'true') {
-        rd.hd = 1;
-      }
-      if (rowNode.attrs.customFormat === '1' && rowNode.attrs.s !== undefined) {
-        const rsIdx = Number(rowNode.attrs.s);
-        if (rsIdx > 0 && styles.cellXfs[rsIdx]) {
-          rowStyleByIdx.set(rIdx, rsIdx);
-          const sid = registerStyle(styles.cellXfs[rsIdx].style);
-          if (sid) rd.s = sid;
-        }
-      }
-      if (Object.keys(rd).length > 0) {
-        rowData[rIdx] = rd;
-        if (rIdx > maxRow) maxRow = rIdx;
-      }
-
-      let autoCol = -1;
-      for (const cNode of findChildren(rowNode, 'c')) {
-        const pos = cNode.attrs.r ? parseCellRef(cNode.attrs.r) : { row: rIdx, col: autoCol + 1 };
-        if (!pos) continue;
-        const cIdx = pos.col;
-        autoCol = cIdx;
-        if (cIdx < 0 || cIdx > 2_000) continue;
-
-        const sAttr = cNode.attrs.s;
-        const sIdx = sAttr !== undefined ? Number(sAttr) : -1;
-        const tAttr = cNode.attrs.t ?? 'n';
-        const vNode = findChild(cNode, 'v');
-        const fNode = findChild(cNode, 'f');
-        const isNode = findChild(cNode, 'is');
-
-        const tblHit = findTableAt(rIdx, cIdx);
-        const xf = sIdx >= 0 && styles.cellXfs[sIdx] ? styles.cellXfs[sIdx] : undefined;
-
-        // Compute cell value & formula
-        let v: string | number | boolean | undefined;
-        let t: number | undefined; // Univer CellValueType: 1 STRING, 2 NUMBER, 3 BOOLEAN, 4 FORCE_STRING
-        let richRuns: RichRun[] | undefined;
-        let formula: string | undefined;
-
-        if (fNode) {
-          let rawF = fNode.text.trim();
-          const fType = fNode.attrs.t;
-          const si = fNode.attrs.si;
-          if (fType === 'shared' && si !== undefined) {
-            if (rawF) {
-              sharedFormulas.set(si, { masterRow: rIdx, masterCol: cIdx, formula: rawF });
-            } else {
-              const master = sharedFormulas.get(si);
-              if (master) {
-                rawF = shiftA1Formula(master.formula, rIdx - master.masterRow, cIdx - master.masterCol);
-              }
-            }
-          }
-          if (rawF) {
-            const rewritten = translateStructuredReferences(
-              rawF,
-              entry.sheetId,
-              rIdx,
-              cIdx,
-              allTablesByLowerName,
-              entry.tables,
-            );
-            formula = rewritten.startsWith('=') ? rewritten : `=${rewritten}`;
-          }
-        }
-
-        if (tAttr === 's' && vNode) {
-          const ssItem = sharedStrings[Number(vNode.text)];
-          if (ssItem) {
-            v = ssItem.text;
-            richRuns = ssItem.runs;
-            t = 1;
-          }
-        } else if (tAttr === 'inlineStr' && isNode) {
-          const rNodes = findChildren(isNode, 'r');
-          if (rNodes.length > 0) {
-            richRuns = rNodes.map((rn) => ({
-              text: findChild(rn, 't')?.text ?? '',
-              ts: parseFontNode(findChild(rn, 'rPr'), styles.colorCtx, false),
-            }));
-            v = richRuns.map((r) => r.text).join('');
-          } else {
-            v = findChild(isNode, 't')?.text ?? collectText(isNode);
-          }
-          t = 1;
-        } else if (tAttr === 'str' && vNode) {
-          v = vNode.text;
-          t = 1;
-        } else if (tAttr === 'b' && vNode) {
-          v = vNode.text === '1' || vNode.text.toLowerCase() === 'true' ? 1 : 0;
-          t = 3;
-        } else if (tAttr === 'e' && vNode) {
-          v = vNode.text;
-          t = 1;
-        } else if (tAttr === 'd' && vNode) {
-          v = vNode.text;
-          t = 1;
-        } else if (vNode && vNode.text !== '') {
-          const num = Number(vNode.text);
-          if (Number.isFinite(num)) {
-            v = num;
-            t = 2;
-          } else {
-            v = vNode.text;
-            t = 1;
-          }
-        }
-
-        // Layer effective cell style: tableStyle/dxf -> row/cellXfs
-        let effectiveStyle: UniverStyle = {};
-        let isTableHeader = false;
-        let tableBgDark = false;
-        if (tblHit) {
-          const res = computeTableCellStyle(tblHit.tbl, tblHit.ts, rIdx, cIdx, styles);
-          effectiveStyle = res.style;
-          isTableHeader = res.isHeaderRow;
-          tableBgDark = isDarkHex(effectiveStyle.bg?.rgb);
-        }
-        if (xf && sIdx > 0) {
-          effectiveStyle = mergeUniverStyle(effectiveStyle, xf.style, {
-            preserveBaseColorIfLight: isTableHeader && tableBgDark,
-            overlayHasExplicitColor: xf.hasExplicitFontColor && !isDarkHex(xf.style.cl?.rgb),
-          });
-          // If cell itself explicitly sets a light fill on a dark table header, honor cell's own font color
-          if (xf.hasExplicitFill && !isDarkHex(xf.style.bg?.rgb) && xf.style.cl) {
-            effectiveStyle.cl = xf.style.cl;
-          }
-          // If cell explicitly specifies a non-black color on a dark table header, keep it
-          if (isTableHeader && tableBgDark && xf.hasExplicitFontColor && xf.style.cl) {
-            const cHex = xf.style.cl.rgb.toUpperCase();
-            if (cHex !== '#000000' || xf.hasExplicitFill) effectiveStyle.cl = xf.style.cl;
-          }
-        } else if (!xf && rowStyleByIdx.has(rIdx) && tblHit) {
-          effectiveStyle = mergeUniverStyle(effectiveStyle, styles.cellXfs[rowStyleByIdx.get(rIdx)!].style);
-        }
-
-        // Hyperlink attachment
-        const hl = hyperlinkMap.get(`${rIdx}:${cIdx}`);
-        const displayStr = typeof v === 'string' ? v : v !== undefined ? String(v) : '';
-        if (hl && displayStr) {
-          if (!effectiveStyle.cl) effectiveStyle.cl = { rgb: `#${theme.colors[10] ?? '0563C1'}` };
-          if (!effectiveStyle.ul) effectiveStyle.ul = { s: 1 };
-        }
-
-        const hasContent = v !== undefined || formula !== undefined || Boolean(hl && displayStr);
-        const hasVisibleBoxStyle = Boolean(effectiveStyle.bg || effectiveStyle.bd);
-        if (!hasContent && !hasVisibleBoxStyle) continue;
-        const styleId = registerStyle(effectiveStyle);
-        if (!hasContent && !styleId) continue;
-
-        const cell: SheetCellData = {};
-        if (!formula && ((richRuns && displayStr) || (hl && displayStr))) {
-          cell.p = buildUniverRichDoc(displayStr, richRuns, hl, effectiveStyle);
-          cell.v = v;
-          if (t !== undefined) cell.t = t;
-        } else {
-          if (formula) cell.f = formula;
-          if (v !== undefined) cell.v = v;
-          if (t !== undefined && v !== undefined) cell.t = t;
-        }
-        if (styleId) cell.s = styleId;
-
-        parsedCellMap.set(`${rIdx}:${cIdx}`, { r: rIdx, c: cIdx, cell });
-        if (rIdx > maxRow) maxRow = rIdx;
-        if (cIdx > maxCol) maxCol = cIdx;
-      }
-    }
+    // 7b. Data Validations
+    const dvRules = parseDataValidations(wsNode, entry.sheetId);
+    if (dvRules.length > 0) dvResource[entry.sheetId] = dvRules;
 
     // Fill any un-emitted cells inside Excel Tables so header/stripe backgrounds & borders are complete
     for (let ti = 0; ti < entry.tables.length; ti++) {
@@ -2684,7 +3453,7 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       const wVal = hasCustomW ? Number(cn.attrs.width) : undefined;
       const wPx =
         wVal !== undefined && Number.isFinite(wVal)
-          ? Math.max(isHidden ? 0 : 4, Math.min(600, Math.round(wVal * styles.mdw)))
+          ? Math.max(isHidden ? 0 : 4, Math.min(600, Math.round(wVal * styles.mdw + 5)))
           : undefined;
       const csIdx = cn.attrs.style !== undefined ? Number(cn.attrs.style) : -1;
       const isTrailingSpan = rawMax >= 1000;
@@ -2698,7 +3467,7 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
         const cst = styles.cellXfs[csIdx].style;
         // Skip empty-only default font styles on huge trailing spans
         if (!isTrailingSpan || cst.bg || cst.bd) {
-          colStyleId = registerStyle(cst);
+          colStyleId = getCachedXfStyleId(csIdx);
         }
       }
       for (let c = min; c <= end; c++) {
@@ -2845,8 +3614,46 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
         const pic = findChild(targetNode, 'pic');
         const sp = findChild(targetNode, 'sp');
         const cxn = findChild(targetNode, 'cxnSp');
-        const nodeCNvPr = findDesc(pic ?? sp ?? cxn, 'cNvPr');
+        const graphicFrame = findChild(targetNode, 'graphicFrame');
+        const nodeCNvPr = findDesc(pic ?? sp ?? cxn ?? graphicFrame, 'cNvPr');
         if (nodeCNvPr?.attrs.hidden === '1' || nodeCNvPr?.attrs.hidden === 'true') continue;
+
+        // Native OOXML Chart import (<xdr:graphicFrame> -> <c:chart> -> xl/charts/chart*.xml -> SheetChartConfig)
+        if (graphicFrame) {
+          const chartRef = findDesc(graphicFrame, 'chart');
+          const chartRelId = chartRef?.attrs.id ?? chartRef?.attrs['r:id'];
+          const chartRel = chartRelId ? dRels.get(chartRelId) : undefined;
+          if (chartRel && !chartRel.external) {
+            const chartXml = await readZipText(zip, chartRel.target);
+            if (chartXml) {
+              const parsedChart = parseOoxmlChartXml({
+                chartXml,
+                chartId: `ch_${entry.sheetId}_${++dSeq}`,
+                sheetId: entry.sheetId,
+                fallbackName: nodeCNvPr?.attrs.name,
+                theme,
+                anchor: {
+                  anchorRow: from.row,
+                  anchorCol: from.column,
+                  anchorRowOffset: Math.max(0, Math.round(from.rowOffset)),
+                  anchorColOffset: Math.max(0, Math.round(from.columnOffset)),
+                  colSpan: Math.max(3, Math.min(20, to.column - from.column)),
+                  rowSpan: Math.max(6, Math.min(35, to.row - from.row)),
+                  customSized: anchor.name === 'oneCellAnchor' || anchor.name === 'absoluteAnchor',
+                  x: Math.max(0, Math.round(left)),
+                  y: Math.max(0, Math.round(top)),
+                  w: Math.max(240, Math.round(width)),
+                  h: Math.max(180, Math.round(height)),
+                },
+              });
+              if (parsedChart) {
+                importedCharts.push(parsedChart);
+                totalCharts++;
+              }
+            }
+          }
+          continue;
+        }
 
         const spPr = findChild(pic ?? sp ?? cxn, 'spPr');
         const xfrm = findChild(spPr, 'xfrm');
@@ -3040,7 +3847,7 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
     });
   }
 
-  // Assemble Univer resources array
+  // Assemble Univer plugin resources map
   const resources: WorkbookResourceEntry[] = [];
   if (Object.keys(drawingResource).length > 0) {
     resources.push({ name: 'SHEET_DRAWING_PLUGIN', data: JSON.stringify(drawingResource) });
@@ -3056,6 +3863,12 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
   }
   if (Object.keys(cfResource).length > 0) {
     resources.push({ name: 'SHEET_CONDITIONAL_FORMATTING_PLUGIN', data: JSON.stringify(cfResource) });
+  }
+  if (Object.keys(dvResource).length > 0) {
+    resources.push({ name: 'SHEET_DATA_VALIDATION_PLUGIN', data: JSON.stringify(dvResource) });
+  }
+  if (Object.keys(definedNameResource).length > 0) {
+    resources.push({ name: 'SHEET_DEFINED_NAME_PLUGIN', data: JSON.stringify(definedNameResource) });
   }
 
   // Write entire workbook into Y.Doc in a single fast atomic transaction
@@ -3114,17 +3927,34 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       sheetOrder.push([ps.sheetId]);
     }
 
-    if (Object.keys(stylesDict).length > 0) {
-      workbook.set('styles', stylesDict);
+    const styleEntries = Object.entries(stylesDict);
+    if (styleEntries.length > 0) {
+      const stylesYMap = new Y.Map<Record<string, unknown>>();
+      for (const [sid, st] of styleEntries) {
+        stylesYMap.set(sid, st as Record<string, unknown>);
+      }
+      workbook.set('styles', stylesYMap);
     }
     if (resources.length > 0) {
-      workbook.set('resources', resources);
+      const pluginResMap = new Y.Map<string>();
+      for (const res of resources) {
+        pluginResMap.set(res.name, res.data);
+      }
+      workbook.set('pluginResources', pluginResMap);
+    }
+    if (importedCharts.length > 0) {
+      const chartsYMap = new Y.Map<SheetChartConfig>();
+      for (const ch of importedCharts) {
+        chartsYMap.set(ch.id, ch);
+      }
+      workbook.set('charts', chartsYMap);
     }
   }, 'system-import');
 
   const extras: string[] = [];
   if (Object.keys(stylesDict).length > 0) extras.push(`${Object.keys(stylesDict).length} 套样式`);
   if (totalTables > 0) extras.push(`${totalTables} 个结构化表格`);
+  if (totalCharts > 0) extras.push(`${totalCharts} 张原生图表`);
   if (totalImages > 0) extras.push(`${totalImages} 张内嵌图片`);
   return `${preparedSheets.length} 个工作表，高保真导入 ${totalCells} 个单元格${extras.length ? `（含 ${extras.join('、')}）` : ''}`;
 }

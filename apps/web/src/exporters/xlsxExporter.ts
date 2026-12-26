@@ -98,11 +98,20 @@ function excelRangeRef(range: any): string {
   return `${excelColumnRef(Number(range.startColumn))}${Number(range.startRow) + 1}:${excelColumnRef(Number(range.endColumn))}${Number(range.endRow) + 1}`;
 }
 
+function excelAbsoluteRangeRef(range: any): string {
+  return `$${excelColumnRef(Number(range.startColumn))}$${Number(range.startRow) + 1}:$${excelColumnRef(Number(range.endColumn))}$${Number(range.endRow) + 1}`;
+}
+
+function excelTopLeftRef(range: any): string {
+  return `${excelColumnRef(Number(range.startColumn))}${Number(range.startRow) + 1}`;
+}
+
 /**
  * Converts Univer rich-text `cell.p` into a clean ExcelJS cell value:
- *  - Plain string (NOT `{ text: ... }` JSON object) when no textRuns & no hyperlink
- *  - `{ text, hyperlink }` when a hyperlink is present
- *  - `{ richText: [...] }` preserving ALL unstyled gaps between textRuns!
+ *  - ALWAYS preserves `{ text, hyperlink, tooltip? }` whenever a hyperlink is present
+ *    (even when the cell also carries blue/underline textRuns!)
+ *  - Plain string when no textRuns & no hyperlink
+ *  - `{ richText: [...] }` preserving ALL unstyled gaps between textRuns
  */
 function richCellValue(cell: SheetCellData): any | undefined {
   const doc = cell.p as any;
@@ -111,16 +120,23 @@ function richCellValue(cell: SheetCellData): any | undefined {
   const plain = stream.replace(/\r\n?$/, '').replace(/\r/g, '\n');
   if (!plain) return undefined;
 
+  const ranges = Array.isArray(body?.customRanges) ? body.customRanges : [];
+  const hyperlinkProps = ranges.find((range: any) => range?.properties?.url)?.properties as
+    | { url?: string; tooltip?: string }
+    | undefined;
+  const hyperlink = typeof hyperlinkProps?.url === 'string' && hyperlinkProps.url ? hyperlinkProps.url : undefined;
+  const tooltip = typeof hyperlinkProps?.tooltip === 'string' && hyperlinkProps.tooltip ? hyperlinkProps.tooltip : undefined;
+
+  if (hyperlink) {
+    return { text: plain, hyperlink, ...(tooltip ? { tooltip } : {}) };
+  }
+
   const textRuns = Array.isArray(body?.textRuns)
     ? [...body.textRuns].sort((a, b) => Number(a?.st ?? 0) - Number(b?.st ?? 0))
     : [];
-  const ranges = Array.isArray(body?.customRanges) ? body.customRanges : [];
-  const hyperlink = ranges.find((range: any) => range?.properties?.url)?.properties?.url as
-    | string
-    | undefined;
 
   if (textRuns.length === 0) {
-    return hyperlink ? { text: plain, hyperlink } : plain;
+    return plain;
   }
 
   const richText: Array<Record<string, any>> = [];
@@ -144,10 +160,7 @@ function richCellValue(cell: SheetCellData): any | undefined {
   if (cursor < plain.length) {
     richText.push({ text: plain.slice(cursor) });
   }
-  if (richText.length === 0) return hyperlink ? { text: plain, hyperlink } : plain;
-  if (hyperlink && richText.length === 1 && !richText[0].font) {
-    return { text: plain, hyperlink };
-  }
+  if (richText.length === 0) return plain;
   return { richText };
 }
 
@@ -164,6 +177,12 @@ function coerceExportCellScalar(cell: SheetCellData): string | number | boolean 
   return null;
 }
 
+const PRIMITIVE_ICON_SETS = new Set([
+  '3Arrows', '3ArrowsGray', '3Flags', '3TrafficLights1', '3TrafficLights2', '3Signs',
+  '3Symbols', '3Symbols2', '4Arrows', '4ArrowsGray', '4RedToBlack', '4Rating',
+  '4TrafficLights', '5Arrows', '5ArrowsGray', '5Rating', '5Quarters',
+]);
+
 function applyConditionalFormattingResource(ws: any, resource: any): void {
   if (!resource || typeof ws.addConditionalFormatting !== 'function') return;
   for (const item of Array.isArray(resource) ? resource : []) {
@@ -172,6 +191,10 @@ function applyConditionalFormattingResource(ws: any, resource: any): void {
     const rule = item?.rule;
     if (!ref || !rule) continue;
     const style = univerStyleToExcel(rule.style);
+    const primaryRange = ranges[0];
+    const tlCell = excelTopLeftRef(primaryRange);
+    const absRange = excelAbsoluteRangeRef(primaryRange);
+
     let mapped: any;
     if (rule.type === 'colorScale') {
       const cfg = Array.isArray(rule.config) ? rule.config : [];
@@ -190,9 +213,15 @@ function applyConditionalFormattingResource(ws: any, resource: any): void {
       const maxCfg = rule.config?.max;
       const toCfvo = (v: any, fallbackType: 'min' | 'max') => {
         if (!v || !v.type) return { type: fallbackType };
-        const t = v.type === 'min' || v.type === 'max' || v.type === 'num' || v.type === 'percent' || v.type === 'percentile' || v.type === 'formula'
-          ? v.type
-          : fallbackType;
+        const t =
+          v.type === 'min' ||
+          v.type === 'max' ||
+          v.type === 'num' ||
+          v.type === 'percent' ||
+          v.type === 'percentile' ||
+          v.type === 'formula'
+            ? v.type
+            : fallbackType;
         return t === 'min' || t === 'max'
           ? { type: t }
           : { type: t, ...(v.value !== undefined ? { value: v.value } : {}) };
@@ -204,15 +233,100 @@ function applyConditionalFormattingResource(ws: any, resource: any): void {
         cfvo: [toCfvo(minCfg, 'min'), toCfvo(maxCfg, 'max')],
         ...(toExcelColor(rule.config?.positiveColor) ? { color: toExcelColor(rule.config?.positiveColor) } : {}),
       };
+    } else if (rule.type === 'iconSet') {
+      const cfg = Array.isArray(rule.config) ? rule.config : [];
+      if (cfg.length >= 2) {
+        const rawIconType = String(cfg[0]?.iconType ?? '3TrafficLights1');
+        // Map extended-only icon names (3Stars/3Triangles/5Boxes) to primitive OOXML equivalents so ExcelJS renders valid <iconSet>
+        const iconSet = PRIMITIVE_ICON_SETS.has(rawIconType)
+          ? rawIconType
+          : cfg.length === 5
+            ? '5Rating'
+            : cfg.length === 4
+              ? '4Rating'
+              : '3TrafficLights1';
+        // Univer stores iconSet config highest-to-lowest; OOXML expects lowest-to-highest
+        const cfvo = [...cfg].reverse().map((entry: any) => ({
+          type: entry?.value?.type ?? 'percent',
+          ...(entry?.value?.value !== undefined ? { value: Number(entry.value.value) } : {}),
+        }));
+        mapped = {
+          type: 'iconSet',
+          iconSet,
+          showValue: rule.isShowValue !== false,
+          cfvo,
+        };
+      }
     } else if (rule.type === 'highlightCell') {
       const sub = rule.subType;
-      if (sub === 'number') mapped = { type: 'cellIs', operator: rule.operator, formulae: Array.isArray(rule.value) ? rule.value : [rule.value] };
-      else if (sub === 'formula') mapped = { type: 'expression', formulae: [String(rule.value ?? '')] };
-      else if (sub === 'text') mapped = { type: 'containsText', operator: rule.operator === 'notContainsText' ? 'notContains' : 'containsText', text: String(rule.value ?? '') };
+      if (sub === 'number') {
+        mapped = {
+          type: 'cellIs',
+          operator: rule.operator,
+          formulae: Array.isArray(rule.value) ? rule.value : [rule.value],
+        };
+      } else if (sub === 'formula') {
+        mapped = { type: 'expression', formulae: [String(rule.value ?? '').replace(/^=/, '')] };
+      } else if (sub === 'rank') {
+        mapped = {
+          type: 'top10',
+          rank: Math.max(1, Number(rule.value ?? 10)),
+          percent: Boolean(rule.isPercent),
+          bottom: Boolean(rule.isBottom),
+        };
+      } else if (sub === 'average') {
+        mapped = {
+          type: 'aboveAverage',
+          aboveAverage: rule.operator !== 'lessThan' && rule.operator !== 'lessThanOrEqual',
+        };
+      } else if (sub === 'duplicateValues') {
+        mapped = {
+          type: 'expression',
+          formulae: [`COUNTIF(${absRange},${tlCell})>1`],
+        };
+      } else if (sub === 'uniqueValues') {
+        mapped = {
+          type: 'expression',
+          formulae: [`COUNTIF(${absRange},${tlCell})=1`],
+        };
+      } else if (sub === 'text') {
+        const op = rule.operator;
+        const textVal = String(rule.value ?? '');
+        const esc = textVal.replace(/"/g, '""');
+        if (op === 'beginsWith') {
+          mapped = {
+            type: 'containsText',
+            operator: 'beginsWith',
+            text: textVal,
+            formulae: [`LEFT(${tlCell},${textVal.length})="${esc}"`],
+          };
+        } else if (op === 'endsWith') {
+          mapped = {
+            type: 'containsText',
+            operator: 'endsWith',
+            text: textVal,
+            formulae: [`RIGHT(${tlCell},${textVal.length})="${esc}"`],
+          };
+        } else if (op === 'notContainsText') {
+          mapped = {
+            type: 'containsText',
+            operator: 'notContains',
+            text: textVal,
+            formulae: [`ISERROR(SEARCH("${esc}",${tlCell}))`],
+          };
+        } else if (op === 'containsBlanks' || op === 'notContainsBlanks') {
+          mapped = { type: 'containsText', operator: op };
+        } else {
+          mapped = { type: 'containsText', operator: 'containsText', text: textVal };
+        }
+      }
     }
     if (!mapped) continue;
     if (Object.keys(style).length > 0) mapped.style = style;
-    ws.addConditionalFormatting({ ref, rules: [{ priority: Number(item.priority ?? 1), stopIfTrue: Boolean(item.stopIfTrue), ...mapped }] });
+    ws.addConditionalFormatting({
+      ref,
+      rules: [{ priority: Number(item.priority ?? 1), stopIfTrue: Boolean(item.stopIfTrue), ...mapped }],
+    });
   }
 }
 
@@ -262,6 +376,8 @@ export async function exportXlsx(snap: WorkbookSnapshotView, options?: Parameter
   const noteResources = resources.get('SHEET_NOTE_PLUGIN') ?? {};
   const cfResources = resources.get('SHEET_CONDITIONAL_FORMATTING_PLUGIN') ?? {};
   const drawingResources = resources.get('SHEET_DRAWING_PLUGIN') ?? {};
+  const hyperlinkResources = resources.get('SHEET_HYPER_LINK_PLUGIN') ?? {};
+  const definedNameResource = resources.get('SHEET_DEFINED_NAME_PLUGIN') ?? {};
 
   // Cache converted ExcelJS styles per styleId for O(1) reuse across large sheets
   const styles = snap.styles ?? {};
@@ -303,6 +419,7 @@ export async function exportXlsx(snap: WorkbookSnapshotView, options?: Parameter
     }
     (ws as any).views = [sheetViewConfig];
 
+    let exportedRows = 0;
     for (const [rStr, cols] of Object.entries(sheetView.cellData)) {
       const rIdx = Number(rStr);
       const r = rIdx + 1;
@@ -326,12 +443,35 @@ export async function exportXlsx(snap: WorkbookSnapshotView, options?: Parameter
         const excelStyle = getCachedExcelStyle(cell.s);
         if (excelStyle) Object.assign(target, excelStyle);
       }
+      exportedRows++;
+      // Yield back to the event loop every 5,000 rows so large workbook exports never freeze the UI
+      if (exportedRows % 5000 === 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    }
+
+    // Apply Ribbon-created plugin hyperlinks for cells not already carrying rich-text hyperlink payloads
+    const sheetLinks = Array.isArray(hyperlinkResources[sid]) ? hyperlinkResources[sid] : [];
+    for (const link of sheetLinks) {
+      if (typeof link?.row !== 'number' || typeof link?.column !== 'number' || typeof link?.payload !== 'string') continue;
+      if (!link.payload) continue;
+      const target = ws.getCell(link.row + 1, link.column + 1);
+      if (target.value && typeof target.value === 'object' && 'hyperlink' in (target.value as any)) continue;
+      const text =
+        typeof link.display === 'string' && link.display
+          ? link.display
+          : target.value !== null && target.value !== undefined
+            ? String(target.value)
+            : link.payload;
+      target.value = { text, hyperlink: link.payload };
     }
 
     for (const [cStr, column] of Object.entries(sheetView.columnData ?? {})) {
       const target = ws.getColumn(Number(cStr) + 1);
       if (column.w !== undefined) target.width = Math.max(0, Number(column.w) / 7);
       if (column.hd !== undefined) target.hidden = column.hd === 1;
+      const colExcelStyle = getCachedExcelStyle(column.s);
+      if (colExcelStyle) Object.assign(target, { style: colExcelStyle });
     }
     for (const [rStr, row] of Object.entries(sheetView.rowData ?? {})) {
       const target = ws.getRow(Number(rStr) + 1);
@@ -342,13 +482,19 @@ export async function exportXlsx(snap: WorkbookSnapshotView, options?: Parameter
     }
     applyWorksheetMerges(ws, sheetView);
 
-    // Export embedded images from SHEET_DRAWING_PLUGIN!
+    // Export embedded images in parallel with exact EMU sub-cell offsets (nativeColOff / nativeRowOff)!
     const sheetDrawings = drawingResources[sid]?.data;
     if (sheetDrawings && typeof sheetDrawings === 'object') {
-      for (const drawing of Object.values<any>(sheetDrawings)) {
-        const src = drawing?.source;
-        if (typeof src !== 'string' || !src) continue;
-        const imgData = await fetchImageAsBase64ForExcel(src);
+      const drawingEntries = Object.values<any>(sheetDrawings).filter(
+        (d) => typeof d?.source === 'string' && d.source.length > 0,
+      );
+      const fetchedImages = await Promise.all(
+        drawingEntries.map(async (drawing) => ({
+          drawing,
+          imgData: await fetchImageAsBase64ForExcel(drawing.source),
+        })),
+      );
+      for (const { drawing, imgData } of fetchedImages) {
         if (!imgData) continue;
         try {
           const imgId = wb.addImage({
@@ -356,16 +502,35 @@ export async function exportXlsx(snap: WorkbookSnapshotView, options?: Parameter
             extension: imgData.extension,
           });
           const st = drawing?.sheetTransform;
+          const editAs =
+            drawing?.anchorType === '2' ? 'absolute' : drawing?.anchorType === '0' ? 'oneCell' : 'twoCell';
           if (st?.from && st?.to) {
             ws.addImage(imgId, {
-              tl: { col: Number(st.from.column ?? 0), row: Number(st.from.row ?? 0) },
-              br: { col: Number(st.to.column ?? 4), row: Number(st.to.row ?? 8) },
+              tl: {
+                nativeCol: Math.max(0, Math.floor(Number(st.from.column ?? 0))),
+                nativeColOff: Math.max(0, Math.round(Number(st.from.columnOffset ?? 0) * 9525)),
+                nativeRow: Math.max(0, Math.floor(Number(st.from.row ?? 0))),
+                nativeRowOff: Math.max(0, Math.round(Number(st.from.rowOffset ?? 0) * 9525)),
+              },
+              br: {
+                nativeCol: Math.max(0, Math.floor(Number(st.to.column ?? 4))),
+                nativeColOff: Math.max(0, Math.round(Number(st.to.columnOffset ?? 0) * 9525)),
+                nativeRow: Math.max(0, Math.floor(Number(st.to.row ?? 8))),
+                nativeRowOff: Math.max(0, Math.round(Number(st.to.rowOffset ?? 0) * 9525)),
+              },
+              editAs,
             } as any);
           } else {
             const t = drawing?.transform;
             ws.addImage(imgId, {
-              tl: { col: Number(st?.from?.column ?? 0), row: Number(st?.from?.row ?? 0) },
+              tl: {
+                nativeCol: Math.max(0, Math.floor(Number(st?.from?.column ?? 0))),
+                nativeColOff: Math.max(0, Math.round(Number(st?.from?.columnOffset ?? 0) * 9525)),
+                nativeRow: Math.max(0, Math.floor(Number(st?.from?.row ?? 0))),
+                nativeRowOff: Math.max(0, Math.round(Number(st?.from?.rowOffset ?? 0) * 9525)),
+              },
               ext: { width: Number(t?.width ?? 320), height: Number(t?.height ?? 200) },
+              editAs,
             } as any);
           }
         } catch {
@@ -500,6 +665,27 @@ export async function exportXlsx(snap: WorkbookSnapshotView, options?: Parameter
     }
     if (sheetView.headerFooter) ws.headerFooter = { ...sheetView.headerFooter } as any;
     fitNumericColumnWidths(ws);
+  }
+
+  // Export workbook Defined Names (cell/range references)
+  const allDefinedNames: Array<{ name: string; formulaOrRefString: string }> = [];
+  if (Array.isArray((snap as any).definedNames)) {
+    for (const dn of (snap as any).definedNames) {
+      if (dn?.name && dn?.formulaOrRefString) allDefinedNames.push(dn);
+    }
+  } else if (definedNameResource && typeof definedNameResource === 'object') {
+    for (const dn of Object.values<any>(definedNameResource)) {
+      if (dn?.name && dn?.formulaOrRefString) allDefinedNames.push(dn);
+    }
+  }
+  for (const dn of allDefinedNames) {
+    const rawRef = String(dn.formulaOrRefString).trim().replace(/^=/, '');
+    if (!rawRef) continue;
+    try {
+      wb.definedNames.add(rawRef, dn.name);
+    } catch {
+      // ExcelJS definedNames.add only accepts A1 cell/range locations; ignore pure formula constants cleanly
+    }
   }
 
   return writeXlsxWithCharts(wb, snap, options);
