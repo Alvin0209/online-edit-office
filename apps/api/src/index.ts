@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import cors from '@fastify/cors';
-import Fastify from 'fastify';
+import Fastify, { type FastifyReply } from 'fastify';
 import { Redis } from 'ioredis';
 import jwt from 'jsonwebtoken';
 import {
@@ -9,6 +9,8 @@ import {
   type DocRole,
   type DocType,
   EXCEL_TEMPLATES,
+  type OrgNodeAclEntryDto,
+  type OrgNodeAclResponseDto,
   type OrgNodeDto,
   type OrgNodeType,
   STATELESS_EVENTS,
@@ -27,12 +29,15 @@ import {
 } from './file-importer.js';
 import {
   DEFAULT_WORKSPACE_ID,
+  type OrgNodeAclInputRow,
+  type ResolvedOrgNodeAccess,
   SEED_USERS,
   callCollabInternal,
   createDocumentWithInitialSnapshot,
   downloadS3,
   downloadS3Range,
   duplicateDocument,
+  ensureOrgNodeAclSchema,
   loadLiveYDoc,
   loadSnapshotBytes,
   pool,
@@ -41,9 +46,13 @@ import {
   replaceDocDocumentFromFile,
   replacePptDocumentFromFile,
   replaceSheetDocumentFromFile,
+  resolveFolderAclScopeEntries,
+  resolveOrgNodeAccessMap,
   restoreSnapshotWithNewEpoch,
   storeAssetBlob,
   uploadS3,
+  validateOrgNodeAclDelete,
+  validateOrgNodeAclUpsert,
 } from './db.js';
 import type pg from 'pg';
 
@@ -134,8 +143,30 @@ interface AuthUser {
 }
 
 const VALID_DOC_TYPES: DocType[] = ['doc', 'sheet', 'slide', 'pdf'];
+const VALID_DOC_ROLES: DocRole[] = ['owner', 'editor', 'commenter', 'viewer'];
 const VALID_ORG_NODE_TYPES: OrgNodeType[] = ['department', 'team', 'folder'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const FOLDER_UPLOAD_DENIED_MESSAGE = '当前目录为只读或无访问权限，无法上传、创建或移入文件';
+
+const ROLE_RANK: Record<DocRole, number> = {
+  viewer: 1,
+  commenter: 2,
+  editor: 3,
+  owner: 4,
+};
+
+function highestDocRole(roles: Iterable<DocRole>): DocRole | null {
+  let best: DocRole | null = null;
+  let bestRank = 0;
+  for (const role of roles) {
+    const rank = ROLE_RANK[role] ?? 0;
+    if (rank > bestRank) {
+      bestRank = rank;
+      best = role;
+    }
+  }
+  return best;
+}
 
 interface RawOrgNodeRow {
   id: string;
@@ -143,21 +174,296 @@ interface RawOrgNodeRow {
   name: string;
   node_type: OrgNodeType;
   sort_order: number;
+  created_by: string;
   created_at: string;
   updated_at: string;
+}
+
+interface UserOrgAccessContext {
+  nodes: RawOrgNodeRow[];
+  aclRows: OrgNodeAclInputRow[];
+  accessMap: Map<string, ResolvedOrgNodeAccess>;
+  explicitFolderRoleMap: Map<string, DocRole>;
+  pathMap: Map<string, string[]>;
+  accessibleDocFolderIds: Set<string>;
+  userFallbackRole: DocRole | null;
+  highestWorkspaceRole: DocRole | null;
+  canCreateRootFolder: boolean;
+  canUploadUnassigned: boolean;
 }
 
 async function fetchWorkspaceOrgNodes(
   queryable: pg.Pool | pg.PoolClient = pool,
 ): Promise<RawOrgNodeRow[]> {
   const res = await queryable.query<RawOrgNodeRow>(
-    `SELECT id, parent_id, name, node_type, sort_order, created_at, updated_at
+    `SELECT id, parent_id, name, node_type, sort_order, created_by, created_at, updated_at
        FROM org_nodes
       WHERE workspace_id = $1
       ORDER BY sort_order ASC, created_at ASC`,
     [DEFAULT_WORKSPACE_ID],
   );
   return res.rows;
+}
+
+async function fetchWorkspaceOrgNodeAcls(
+  queryable: pg.Pool | pg.PoolClient = pool,
+): Promise<OrgNodeAclInputRow[]> {
+  try {
+    const res = await queryable.query<{
+      org_node_id: string;
+      user_id: string;
+      role: DocRole;
+    }>(
+      `SELECT a.org_node_id, a.user_id, a.role
+         FROM org_node_acl a
+         JOIN org_nodes n ON n.id = a.org_node_id
+        WHERE n.workspace_id = $1`,
+      [DEFAULT_WORKSPACE_ID],
+    );
+    return res.rows.map((r) => ({
+      orgNodeId: r.org_node_id,
+      userId: r.user_id,
+      role: r.role,
+    }));
+  } catch (err: unknown) {
+    if ((err as { code?: string })?.code === '42P01') {
+      await ensureOrgNodeAclSchema().catch(() => {});
+      return [];
+    }
+    throw err;
+  }
+}
+
+async function resolveUserOrgAccess(
+  userId: string,
+  queryable: pg.Pool | pg.PoolClient = pool,
+): Promise<UserOrgAccessContext> {
+  const [nodes, aclRows, docAccessRes] = await Promise.all([
+    fetchWorkspaceOrgNodes(queryable),
+    fetchWorkspaceOrgNodeAcls(queryable),
+    queryable.query<{
+      parent_folder_id: string | null;
+      role: DocRole | null;
+      is_user_row: boolean;
+    }>(
+      `SELECT d.parent_folder_id, a.role, TRUE AS is_user_row
+         FROM doc_acl a
+         JOIN documents d ON d.id = a.doc_id
+        WHERE a.user_id = $1
+          AND d.workspace_id = $2
+          AND d.deleted_at IS NULL
+        GROUP BY d.parent_folder_id, a.role
+       UNION ALL
+       SELECT NULL::uuid AS parent_folder_id, NULL::varchar AS role, FALSE AS is_user_row
+        WHERE EXISTS (
+          SELECT 1 FROM documents WHERE workspace_id = $2 AND deleted_at IS NULL
+        )`,
+      [userId, DEFAULT_WORKSPACE_ID],
+    ),
+  ]);
+
+  const accessibleDocFolderIds = new Set<string>();
+  const docRoles: DocRole[] = [];
+  let hasAnyActiveDocs = false;
+
+  for (const row of docAccessRes.rows) {
+    hasAnyActiveDocs = true;
+    if (row.is_user_row) {
+      if (row.parent_folder_id) {
+        accessibleDocFolderIds.add(row.parent_folder_id);
+      }
+      if (row.role) {
+        docRoles.push(row.role);
+      }
+    }
+  }
+
+  const userDocHighestRole = highestDocRole(docRoles);
+  const userOrgRoles = aclRows.filter((r) => r.userId === userId).map((r) => r.role);
+  const highestWorkspaceRole = highestDocRole([...docRoles, ...userOrgRoles]);
+  const hasAnyGovernance = hasAnyActiveDocs || aclRows.length > 0;
+
+  const userFallbackRole: DocRole | null =
+    userDocHighestRole ??
+    (!hasAnyGovernance ? (userId === SEED_USERS.ALICE ? 'owner' : 'editor') : null);
+
+  const accessMap = resolveOrgNodeAccessMap({
+    nodes: nodes.map((n) => ({
+      id: n.id,
+      parentId: n.parent_id,
+      name: n.name,
+      createdBy: n.created_by,
+    })),
+    aclRows,
+    userId,
+    userFallbackRole,
+    accessibleDocFolderIds,
+  });
+
+  const explicitFolderRoleMap = new Map<string, DocRole>();
+  for (const [nodeId, access] of accessMap.entries()) {
+    if (access.aclScopeNodeId !== null && access.myRole !== null) {
+      explicitFolderRoleMap.set(nodeId, access.myRole);
+    }
+  }
+
+  const pathMap = buildOrgPathMap(nodes);
+  const canCreateRootFolder = highestWorkspaceRole === 'owner' || !hasAnyGovernance;
+  const canUploadUnassigned =
+    highestWorkspaceRole === 'owner' ||
+    highestWorkspaceRole === 'editor' ||
+    !hasAnyGovernance;
+
+  return {
+    nodes,
+    aclRows,
+    accessMap,
+    explicitFolderRoleMap,
+    pathMap,
+    accessibleDocFolderIds,
+    userFallbackRole,
+    highestWorkspaceRole,
+    canCreateRootFolder,
+    canUploadUnassigned,
+  };
+}
+
+function collectVisibleSubtreeIds(
+  rootId: string,
+  orgAccess: UserOrgAccessContext,
+  opts?: { excludeTraverseOnly?: boolean },
+): string[] {
+  const childrenByParent = new Map<string, string[]>();
+  for (const n of orgAccess.nodes) {
+    if (n.parent_id && orgAccess.accessMap.get(n.id)?.visible) {
+      const arr = childrenByParent.get(n.parent_id) ?? [];
+      arr.push(n.id);
+      childrenByParent.set(n.parent_id, arr);
+    }
+  }
+  const out: string[] = [];
+  const visited = new Set<string>();
+  const queue: string[] = [rootId];
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    if (visited.has(id)) continue;
+    visited.add(id);
+    const access = orgAccess.accessMap.get(id);
+    if (!access?.visible) continue;
+    if (!opts?.excludeTraverseOnly || !access.isTraverseOnly) {
+      out.push(id);
+    }
+    for (const childId of childrenByParent.get(id) ?? []) {
+      if (!visited.has(childId)) {
+        queue.push(childId);
+      }
+    }
+  }
+  return out;
+}
+
+async function fetchAccessibleDocCounts(
+  userId: string,
+  explicitPermittedFolderIds: string[],
+  queryable: pg.Pool | pg.PoolClient = pool,
+): Promise<{
+  directCountMap: Map<string, number>;
+  allDocCount: number;
+  unassignedDocCount: number;
+}> {
+  const countRes = await queryable.query<{ parent_folder_id: string | null; cnt: string }>(
+    `SELECT d.parent_folder_id, COUNT(*)::text AS cnt
+       FROM documents d
+       LEFT JOIN doc_acl a ON a.doc_id = d.id AND a.user_id = $1
+      WHERE d.workspace_id = $2
+        AND d.deleted_at IS NULL
+        AND (a.role IS NOT NULL OR d.parent_folder_id = ANY($3::uuid[]))
+      GROUP BY d.parent_folder_id`,
+    [userId, DEFAULT_WORKSPACE_ID, explicitPermittedFolderIds],
+  );
+
+  const directCountMap = new Map<string, number>();
+  let unassignedDocCount = 0;
+  let allDocCount = 0;
+
+  for (const row of countRes.rows) {
+    const c = Number(row.cnt) || 0;
+    allDocCount += c;
+    if (row.parent_folder_id) {
+      directCountMap.set(row.parent_folder_id, c);
+    } else {
+      unassignedDocCount += c;
+    }
+  }
+  return { directCountMap, allDocCount, unassignedDocCount };
+}
+
+function buildEnrichedOrgNodes(
+  orgAccess: UserOrgAccessContext,
+  directCountMap: Map<string, number>,
+): {
+  visibleNodes: OrgNodeDto[];
+  byId: Map<string, OrgNodeDto>;
+  visibleChildrenByParent: Map<string | null, OrgNodeDto[]>;
+} {
+  const visibleRaw = orgAccess.nodes.filter((n) => orgAccess.accessMap.get(n.id)?.visible);
+  const visibleChildrenIds = new Map<string, string[]>();
+  for (const n of visibleRaw) {
+    if (n.parent_id) {
+      const arr = visibleChildrenIds.get(n.parent_id) ?? [];
+      arr.push(n.id);
+      visibleChildrenIds.set(n.parent_id, arr);
+    }
+  }
+
+  const totalCache = new Map<string, number>();
+  const calcTotal = (id: string, guard = new Set<string>()): number => {
+    const hit = totalCache.get(id);
+    if (hit !== undefined) return hit;
+    if (guard.has(id)) return 0;
+    guard.add(id);
+    let sum = directCountMap.get(id) ?? 0;
+    for (const childId of visibleChildrenIds.get(id) ?? []) {
+      sum += calcTotal(childId, guard);
+    }
+    totalCache.set(id, sum);
+    return sum;
+  };
+
+  const visibleNodes: OrgNodeDto[] = [];
+  const byId = new Map<string, OrgNodeDto>();
+  const visibleChildrenByParent = new Map<string | null, OrgNodeDto[]>();
+
+  for (const n of visibleRaw) {
+    const access = orgAccess.accessMap.get(n.id)!;
+    const dto: OrgNodeDto = {
+      id: n.id,
+      parentId: n.parent_id,
+      name: n.name,
+      nodeType: n.node_type,
+      sortOrder: n.sort_order,
+      directDocCount: directCountMap.get(n.id) ?? 0,
+      totalDocCount: calcTotal(n.id),
+      myRole: access.myRole,
+      canWrite: access.canWrite,
+      canUpload: access.canUpload,
+      canManage: access.canManage,
+      isTraverseOnly: access.isTraverseOnly,
+      roleInherited: access.roleInherited,
+      inheritedFromId: access.inheritedFromId,
+      inheritedFromName: access.inheritedFromName,
+      childFolderCount: visibleChildrenIds.get(n.id)?.length ?? 0,
+      createdAt: n.created_at,
+      updatedAt: n.updated_at,
+    };
+    visibleNodes.push(dto);
+    byId.set(dto.id, dto);
+    const siblings = visibleChildrenByParent.get(dto.parentId) ?? [];
+    siblings.push(dto);
+    visibleChildrenByParent.set(dto.parentId, siblings);
+  }
+
+  return { visibleNodes, byId, visibleChildrenByParent };
 }
 
 async function publishCollabControl(msg: Record<string, unknown>): Promise<void> {
@@ -173,24 +479,8 @@ async function requireWorkspaceWritePermission(
   userId: string,
   actionLabel = '执行此写入操作',
 ): Promise<void> {
-  const res = await pool.query<{ has_write: boolean; has_any_docs: boolean }>(
-    `SELECT
-       EXISTS (
-         SELECT 1
-           FROM doc_acl a
-           JOIN documents d ON d.id = a.doc_id
-          WHERE a.user_id = $1
-            AND a.role IN ('owner', 'editor')
-            AND d.deleted_at IS NULL
-       ) AS has_write,
-       EXISTS (
-         SELECT 1 FROM documents WHERE workspace_id = $2 AND deleted_at IS NULL
-       ) AS has_any_docs`,
-    [userId, DEFAULT_WORKSPACE_ID],
-  );
-  const row = res.rows[0];
-  // Allow initial bootstrap only if the workspace has zero active documents
-  if (row?.has_write || !row?.has_any_docs) {
+  const orgAccess = await resolveUserOrgAccess(userId);
+  if (orgAccess.canUploadUnassigned) {
     return;
   }
   throw Object.assign(
@@ -199,8 +489,48 @@ async function requireWorkspaceWritePermission(
   );
 }
 
-async function requireWorkspaceOrgWritePermission(userId: string): Promise<void> {
-  return requireWorkspaceWritePermission(userId, '修改企业组织架构');
+async function requireFolderUploadPermission(
+  folderId: string | null,
+  userId: string,
+  opts?: { missingStatus?: 404 | 409 },
+): Promise<{
+  orgAccess: UserOrgAccessContext;
+  folderAclEntries: Array<{ userId: string; role: DocRole }>;
+}> {
+  const orgAccess = await resolveUserOrgAccess(userId);
+  if (folderId === null) {
+    if (!orgAccess.canUploadUnassigned) {
+      throw Object.assign(new Error(FOLDER_UPLOAD_DENIED_MESSAGE), { statusCode: 403 });
+    }
+    return { orgAccess, folderAclEntries: [] };
+  }
+
+  const access = orgAccess.accessMap.get(folderId);
+  if (!access) {
+    if (opts?.missingStatus === 409) {
+      throw Object.assign(
+        new Error('目标部门或目录刚被其他成员删除，请刷新组织架构后重试'),
+        { statusCode: 409, code: 'ORG_NODE_DELETED' },
+      );
+    }
+    throw Object.assign(new Error('指定的组织部门或目录不存在'), { statusCode: 404 });
+  }
+  if (!access.canUpload) {
+    throw Object.assign(new Error(FOLDER_UPLOAD_DENIED_MESSAGE), { statusCode: 403 });
+  }
+
+  const scope = resolveFolderAclScopeEntries({
+    nodeId: folderId,
+    nodes: orgAccess.nodes.map((n) => ({
+      id: n.id,
+      parentId: n.parent_id,
+      name: n.name,
+      createdBy: n.created_by,
+    })),
+    aclRows: orgAccess.aclRows,
+  });
+
+  return { orgAccess, folderAclEntries: scope.entries };
 }
 
 function buildOrgPathMap(nodes: RawOrgNodeRow[]): Map<string, string[]> {
@@ -256,20 +586,150 @@ async function resolveCurrentUser(userIdHeader?: string): Promise<AuthUser> {
   return res.rows[0];
 }
 
+async function resolveEffectiveDocRole(docId: string, userId: string): Promise<DocRole | null> {
+  if (!UUID_RE.test(docId)) return null;
+  const directRes = await pool.query<{ role: DocRole }>(
+    `SELECT role FROM doc_acl WHERE doc_id = $1 AND user_id = $2`,
+    [docId, userId],
+  );
+  if (directRes.rows[0]?.role) {
+    return directRes.rows[0].role;
+  }
+
+  try {
+    const folderRes = await pool.query<{ role: DocRole }>(
+      `WITH RECURSIVE chain AS (
+         SELECT n.id, n.parent_id, 0 AS depth, ARRAY[n.id] AS visited
+           FROM documents d
+           JOIN org_nodes n ON n.id = d.parent_folder_id
+          WHERE d.id = $1
+         UNION ALL
+         SELECT p.id, p.parent_id, c.depth + 1, c.visited || p.id
+           FROM chain c
+           JOIN org_nodes p ON p.id = c.parent_id
+          WHERE NOT (p.id = ANY(c.visited))
+       ),
+       nearest_scope AS (
+         SELECT c.id
+           FROM chain c
+          WHERE EXISTS (SELECT 1 FROM org_node_acl a WHERE a.org_node_id = c.id)
+          ORDER BY c.depth ASC
+          LIMIT 1
+       )
+       SELECT a.role
+         FROM nearest_scope s
+         JOIN org_node_acl a ON a.org_node_id = s.id AND a.user_id = $2`,
+      [docId, userId],
+    );
+    return folderRes.rows[0]?.role ?? null;
+  } catch (err: unknown) {
+    if ((err as { code?: string })?.code === '42P01') {
+      await ensureOrgNodeAclSchema().catch(() => {});
+      return null;
+    }
+    throw err;
+  }
+}
+
 async function requireDocRole(
   docId: string,
   userId: string,
   allowed: DocRole[],
 ): Promise<DocRole> {
-  const res = await pool.query<{ role: DocRole }>(
-    `SELECT role FROM doc_acl WHERE doc_id = $1 AND user_id = $2`,
-    [docId, userId],
-  );
-  const role = res.rows[0]?.role;
+  const role = await resolveEffectiveDocRole(docId, userId);
   if (!role || !allowed.includes(role)) {
     throw Object.assign(new Error('无权执行此操作'), { statusCode: 403 });
   }
   return role;
+}
+
+async function buildOrgNodeAclResponse(
+  nodeId: string,
+  userId: string,
+  queryable: pg.Pool | pg.PoolClient = pool,
+): Promise<OrgNodeAclResponseDto> {
+  const orgAccess = await resolveUserOrgAccess(userId, queryable);
+  const node = orgAccess.nodes.find((n) => n.id === nodeId);
+  if (!node) {
+    throw Object.assign(new Error('组织节点不存在'), { statusCode: 404 });
+  }
+  const access = orgAccess.accessMap.get(nodeId);
+  if (!access || access.myRole === null) {
+    throw Object.assign(new Error('无权查看该目录的权限配置'), { statusCode: 403 });
+  }
+
+  const scopeNodeId = access.aclScopeNodeId;
+  if (scopeNodeId) {
+    const inherited = scopeNodeId !== nodeId;
+    const rowsRes = await queryable.query<{
+      userId: string;
+      role: DocRole;
+      name: string;
+      email: string;
+      avatarColor: string;
+    }>(
+      `SELECT a.user_id AS "userId", a.role, u.name, u.email, u.avatar_color AS "avatarColor"
+         FROM org_node_acl a
+         JOIN users u ON u.id = a.user_id
+        WHERE a.org_node_id = $1
+        ORDER BY
+          CASE a.role WHEN 'owner' THEN 1 WHEN 'editor' THEN 2 WHEN 'commenter' THEN 3 ELSE 4 END ASC,
+          u.id ASC`,
+      [scopeNodeId],
+    );
+    const entries: OrgNodeAclEntryDto[] = rowsRes.rows.map((r) => ({
+      userId: r.userId,
+      role: r.role,
+      name: r.name,
+      email: r.email,
+      avatarColor: r.avatarColor,
+      source: inherited ? 'inherited' : 'direct',
+      inheritedFromId: inherited ? scopeNodeId : null,
+      inheritedFromName: inherited ? access.aclScopeNodeName : null,
+    }));
+    return {
+      nodeId: node.id,
+      nodeName: node.name,
+      myRole: access.myRole,
+      canManage: access.canManage,
+      inherited,
+      sourceNodeId: scopeNodeId,
+      sourceNodeName: access.aclScopeNodeName,
+      entries,
+    };
+  }
+
+  // Legacy folder without explicit org_node_acl rows on its ancestor chain
+  const legacyUserIds = Array.from(new Set([node.created_by, userId]));
+  const usersRes = await queryable.query<{
+    id: string;
+    name: string;
+    email: string;
+    avatar_color: string;
+  }>(
+    `SELECT id, name, email, avatar_color FROM users WHERE id = ANY($1::uuid[]) ORDER BY id ASC`,
+    [legacyUserIds],
+  );
+  const entries: OrgNodeAclEntryDto[] = usersRes.rows.map((u) => ({
+    userId: u.id,
+    role: u.id === node.created_by ? 'owner' : access.myRole!,
+    name: u.name,
+    email: u.email,
+    avatarColor: u.avatar_color,
+    source: 'direct',
+    inheritedFromId: null,
+    inheritedFromName: null,
+  }));
+  return {
+    nodeId: node.id,
+    nodeName: node.name,
+    myRole: access.myRole,
+    canManage: access.canManage,
+    inherited: false,
+    sourceNodeId: null,
+    sourceNodeName: null,
+    entries,
+  };
 }
 
 // Standalone stateless URL Preview module (/api/preview/*)
@@ -299,71 +759,25 @@ app.get('/api/users', async () => {
 });
 
 // ============================================================================
-// Organization Architecture Tree (Department -> Team -> Folder)
+// Organization Architecture Tree (Department -> Team -> Folder) + Folder RBAC
 // ============================================================================
 app.get('/api/org-nodes', async (req) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
-  const rawNodes = await fetchWorkspaceOrgNodes();
-
-  const countRes = await pool.query<{ parent_folder_id: string | null; cnt: string }>(
-    `SELECT d.parent_folder_id, COUNT(*)::text AS cnt
-       FROM documents d
-       JOIN doc_acl a ON a.doc_id = d.id AND a.user_id = $1
-      WHERE d.workspace_id = $2 AND d.deleted_at IS NULL
-      GROUP BY d.parent_folder_id`,
-    [user.id, DEFAULT_WORKSPACE_ID],
+  const orgAccess = await resolveUserOrgAccess(user.id);
+  const explicitPermittedFolderIds = Array.from(orgAccess.explicitFolderRoleMap.keys());
+  const { directCountMap, allDocCount, unassignedDocCount } = await fetchAccessibleDocCounts(
+    user.id,
+    explicitPermittedFolderIds,
   );
+  const { visibleNodes } = buildEnrichedOrgNodes(orgAccess, directCountMap);
 
-  const directCountMap = new Map<string, number>();
-  let unassignedDocCount = 0;
-  let allDocCount = 0;
-
-  for (const row of countRes.rows) {
-    const c = Number(row.cnt) || 0;
-    allDocCount += c;
-    if (row.parent_folder_id) {
-      directCountMap.set(row.parent_folder_id, c);
-    } else {
-      unassignedDocCount += c;
-    }
-  }
-
-  // Compute recursive subtree doc count cleanly in O(N)
-  const childrenMap = new Map<string, string[]>();
-  for (const n of rawNodes) {
-    if (n.parent_id) {
-      const arr = childrenMap.get(n.parent_id) ?? [];
-      arr.push(n.id);
-      childrenMap.set(n.parent_id, arr);
-    }
-  }
-  const totalCache = new Map<string, number>();
-  const calcTotal = (id: string, guard = new Set<string>()): number => {
-    const hit = totalCache.get(id);
-    if (hit !== undefined) return hit;
-    if (guard.has(id)) return 0;
-    guard.add(id);
-    let sum = directCountMap.get(id) ?? 0;
-    for (const childId of childrenMap.get(id) ?? []) {
-      sum += calcTotal(childId, guard);
-    }
-    totalCache.set(id, sum);
-    return sum;
+  return {
+    nodes: visibleNodes,
+    allDocCount,
+    unassignedDocCount,
+    canCreateRootFolder: orgAccess.canCreateRootFolder,
+    canUploadUnassigned: orgAccess.canUploadUnassigned,
   };
-
-  const nodes: OrgNodeDto[] = rawNodes.map((n) => ({
-    id: n.id,
-    parentId: n.parent_id,
-    name: n.name,
-    nodeType: n.node_type,
-    sortOrder: n.sort_order,
-    directDocCount: directCountMap.get(n.id) ?? 0,
-    totalDocCount: calcTotal(n.id),
-    createdAt: n.created_at,
-    updatedAt: n.updated_at,
-  }));
-
-  return { nodes, allDocCount, unassignedDocCount };
 });
 
 app.post<{
@@ -374,12 +788,27 @@ app.post<{
   };
 }>('/api/org-nodes', async (req, reply) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
-  await requireWorkspaceOrgWritePermission(user.id);
   const name = (req.body?.name ?? '').trim();
   if (!name) {
     throw Object.assign(new Error('组织/目录名称不能为空'), { statusCode: 400 });
   }
   const parentId = await normalizeValidOrgNodeId(req.body?.parentId ?? null);
+  const orgAccess = await resolveUserOrgAccess(user.id);
+
+  if (parentId === null) {
+    if (!orgAccess.canCreateRootFolder) {
+      throw Object.assign(new Error('越权拦截：仅工作区所有者可创建顶级组织部门'), {
+        statusCode: 403,
+      });
+    }
+  } else {
+    const parentAccess = orgAccess.accessMap.get(parentId);
+    if (!parentAccess?.canWrite) {
+      throw Object.assign(new Error('越权拦截：当前目录为只读或无访问权限，无法新建子目录'), {
+        statusCode: 403,
+      });
+    }
+  }
 
   let nodeType: OrgNodeType =
     req.body?.nodeType && VALID_ORG_NODE_TYPES.includes(req.body.nodeType)
@@ -387,30 +816,52 @@ app.post<{
       : 'department';
 
   if (!req.body?.nodeType && parentId) {
-    const parentRow = await pool.query<{ node_type: OrgNodeType }>(
-      `SELECT node_type FROM org_nodes WHERE id = $1`,
-      [parentId],
-    );
-    const pType = parentRow.rows[0]?.node_type;
-    nodeType = pType === 'department' ? 'team' : 'folder';
+    const parentNode = orgAccess.nodes.find((n) => n.id === parentId);
+    nodeType = parentNode?.node_type === 'department' ? 'team' : 'folder';
   }
 
-  const maxSortRes = await pool.query<{ max_sort: number }>(
-    `SELECT COALESCE(MAX(sort_order), 0) AS max_sort
-       FROM org_nodes
-      WHERE workspace_id = $1 AND parent_id IS NOT DISTINCT FROM $2`,
-    [DEFAULT_WORKSPACE_ID, parentId],
-  );
-  const sortOrder = (maxSortRes.rows[0]?.max_sort ?? 0) + 10;
-  const id = crypto.randomUUID();
+  const client = await pool.connect();
+  let row: RawOrgNodeRow;
+  try {
+    await client.query('BEGIN');
+    const maxSortRes = await client.query<{ max_sort: number }>(
+      `SELECT COALESCE(MAX(sort_order), 0) AS max_sort
+         FROM org_nodes
+        WHERE workspace_id = $1 AND parent_id IS NOT DISTINCT FROM $2`,
+      [DEFAULT_WORKSPACE_ID, parentId],
+    );
+    const sortOrder = (maxSortRes.rows[0]?.max_sort ?? 0) + 10;
+    const id = crypto.randomUUID();
 
-  const res = await pool.query<RawOrgNodeRow>(
-    `INSERT INTO org_nodes (id, workspace_id, parent_id, name, node_type, sort_order, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)
-     RETURNING id, parent_id, name, node_type, sort_order, created_at, updated_at`,
-    [id, DEFAULT_WORKSPACE_ID, parentId, name, nodeType, sortOrder, user.id],
-  );
-  const row = res.rows[0];
+    const res = await client.query<RawOrgNodeRow>(
+      `INSERT INTO org_nodes (id, workspace_id, parent_id, name, node_type, sort_order, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id, parent_id, name, node_type, sort_order, created_by, created_at, updated_at`,
+      [id, DEFAULT_WORKSPACE_ID, parentId, name, nodeType, sortOrder, user.id],
+    );
+    row = res.rows[0];
+
+    if (parentId === null) {
+      await ensureOrgNodeAclSchema();
+      await client.query(
+        `INSERT INTO org_node_acl (org_node_id, user_id, role, granted_by)
+         VALUES ($1, $2, 'owner', $2)
+         ON CONFLICT (org_node_id, user_id) DO NOTHING`,
+        [row.id, user.id],
+      );
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  const refreshedAccess = await resolveUserOrgAccess(user.id);
+  const createdAccess = refreshedAccess.accessMap.get(row.id);
+
   broadcastWorkspaceEvent({
     type: 'org.changed',
     action: 'created',
@@ -429,6 +880,15 @@ app.post<{
       sortOrder: row.sort_order,
       directDocCount: 0,
       totalDocCount: 0,
+      myRole: createdAccess?.myRole ?? 'owner',
+      canWrite: createdAccess?.canWrite ?? true,
+      canUpload: createdAccess?.canUpload ?? true,
+      canManage: createdAccess?.canManage ?? parentId === null,
+      isTraverseOnly: false,
+      roleInherited: createdAccess?.roleInherited ?? false,
+      inheritedFromId: createdAccess?.inheritedFromId ?? null,
+      inheritedFromName: createdAccess?.inheritedFromName ?? null,
+      childFolderCount: 0,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     } satisfies OrgNodeDto,
@@ -445,19 +905,21 @@ app.patch<{
   };
 }>('/api/org-nodes/:nodeId', async (req) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
-  await requireWorkspaceOrgWritePermission(user.id);
   const { nodeId } = req.params;
   if (!UUID_RE.test(nodeId)) {
     throw Object.assign(new Error('组织节点 ID 无效'), { statusCode: 400 });
   }
 
-  const existingRes = await pool.query<RawOrgNodeRow>(
-    `SELECT id, parent_id, name, node_type, sort_order, created_at, updated_at
-       FROM org_nodes WHERE id = $1 AND workspace_id = $2`,
-    [nodeId, DEFAULT_WORKSPACE_ID],
-  );
-  if (!existingRes.rows[0]) {
+  const orgAccess = await resolveUserOrgAccess(user.id);
+  const existing = orgAccess.nodes.find((n) => n.id === nodeId);
+  if (!existing) {
     throw Object.assign(new Error('组织节点不存在'), { statusCode: 404 });
+  }
+  const nodeAccess = orgAccess.accessMap.get(nodeId);
+  if (!nodeAccess?.canManage) {
+    throw Object.assign(new Error('越权拦截：仅目录所有者可修改或移动该组织节点'), {
+      statusCode: 403,
+    });
   }
 
   const sets: string[] = ['updated_at = now()'];
@@ -485,7 +947,19 @@ app.patch<{
     if (nextParentId === nodeId) {
       throw Object.assign(new Error('不能将节点移动到自身下方'), { statusCode: 400 });
     }
-    if (nextParentId) {
+    if (nextParentId === null) {
+      if (!orgAccess.canCreateRootFolder) {
+        throw Object.assign(new Error('越权拦截：仅工作区所有者可将目录提升为顶级组织部门'), {
+          statusCode: 403,
+        });
+      }
+    } else {
+      const targetParentAccess = orgAccess.accessMap.get(nextParentId);
+      if (!targetParentAccess?.canWrite) {
+        throw Object.assign(new Error('越权拦截：目标上级目录为只读或无访问权限，无法移入'), {
+          statusCode: 403,
+        });
+      }
       const cycleCheck = await pool.query(
         `WITH RECURSIVE descendants AS (
            SELECT id FROM org_nodes WHERE id = $1
@@ -506,7 +980,7 @@ app.patch<{
   const updated = await pool.query<RawOrgNodeRow>(
     `UPDATE org_nodes SET ${sets.join(', ')}
       WHERE id = $1
-      RETURNING id, parent_id, name, node_type, sort_order, created_at, updated_at`,
+      RETURNING id, parent_id, name, node_type, sort_order, created_by, created_at, updated_at`,
     values,
   );
   const row = updated.rows[0];
@@ -533,10 +1007,19 @@ app.patch<{
 
 app.delete<{ Params: { nodeId: string } }>('/api/org-nodes/:nodeId', async (req) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
-  await requireWorkspaceOrgWritePermission(user.id);
   const { nodeId } = req.params;
   if (!UUID_RE.test(nodeId)) {
     throw Object.assign(new Error('组织节点 ID 无效'), { statusCode: 400 });
+  }
+
+  const orgAccess = await resolveUserOrgAccess(user.id);
+  const existing = orgAccess.nodes.find((n) => n.id === nodeId);
+  if (!existing) {
+    throw Object.assign(new Error('组织节点不存在或已被删除'), { statusCode: 404 });
+  }
+  const nodeAccess = orgAccess.accessMap.get(nodeId);
+  if (!nodeAccess?.canManage) {
+    throw Object.assign(new Error('越权拦截：仅目录所有者可删除该组织节点'), { statusCode: 403 });
   }
 
   const client = await pool.connect();
@@ -598,6 +1081,693 @@ app.delete<{ Params: { nodeId: string } }>('/api/org-nodes/:nodeId', async (req)
   }
 });
 
+// ============================================================================
+// Folder-Level ACL Management (org_node_acl) with Copy-On-Write Inheritance
+// ============================================================================
+app.get<{ Params: { nodeId: string } }>('/api/org-nodes/:nodeId/acl', async (req) => {
+  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  const { nodeId } = req.params;
+  if (!UUID_RE.test(nodeId)) {
+    throw Object.assign(new Error('组织节点 ID 无效'), { statusCode: 400 });
+  }
+  return buildOrgNodeAclResponse(nodeId, user.id);
+});
+
+async function handleUpsertOrgNodeAcl(
+  nodeId: string,
+  user: AuthUser,
+  body: { userId?: string; role?: DocRole; applyToDocs?: boolean } | undefined,
+): Promise<{ ok: true; updatedDocCount: number } & OrgNodeAclResponseDto> {
+  if (!UUID_RE.test(nodeId)) {
+    throw Object.assign(new Error('组织节点 ID 无效'), { statusCode: 400 });
+  }
+  const targetUserId = (body?.userId ?? '').trim();
+  const role = body?.role;
+  const applyToDocs = Boolean(body?.applyToDocs);
+  if (!UUID_RE.test(targetUserId)) {
+    throw Object.assign(new Error('无效的用户编号'), { statusCode: 400 });
+  }
+  if (!role || !VALID_DOC_ROLES.includes(role)) {
+    throw Object.assign(new Error('无效角色'), { statusCode: 400 });
+  }
+
+  await ensureOrgNodeAclSchema();
+  const initialAccess = await resolveUserOrgAccess(user.id);
+  const existingNode = initialAccess.nodes.find((n) => n.id === nodeId);
+  if (!existingNode) {
+    throw Object.assign(new Error('组织节点不存在'), { statusCode: 404 });
+  }
+  const myAccess = initialAccess.accessMap.get(nodeId);
+  if (!myAccess?.canManage) {
+    throw Object.assign(new Error('越权拦截：仅目录所有者可管理目录权限'), { statusCode: 403 });
+  }
+
+  const targetUserCheck = await pool.query<{ id: string }>(
+    `SELECT id FROM users WHERE id = $1`,
+    [targetUserId],
+  );
+  if (targetUserCheck.rowCount === 0) {
+    throw Object.assign(new Error('目标成员不存在'), { statusCode: 404 });
+  }
+
+  const client = await pool.connect();
+  let nodeName = existingNode.name;
+  let affectedDocIds: string[] = [];
+  let updatedDocCount = 0;
+  try {
+    await client.query('BEGIN');
+    const lockRes = await client.query<{ id: string; name: string; created_by: string }>(
+      `SELECT id, name, created_by
+         FROM org_nodes
+        WHERE id = $1 AND workspace_id = $2
+        FOR UPDATE`,
+      [nodeId, DEFAULT_WORKSPACE_ID],
+    );
+    if (!lockRes.rows[0]) {
+      await client.query('ROLLBACK');
+      throw Object.assign(new Error('组织节点不存在'), { statusCode: 404 });
+    }
+    nodeName = lockRes.rows[0].name;
+
+    const [txNodes, txAclRows] = await Promise.all([
+      fetchWorkspaceOrgNodes(client),
+      fetchWorkspaceOrgNodeAcls(client),
+    ]);
+    const scope = resolveFolderAclScopeEntries({
+      nodeId,
+      nodes: txNodes.map((n) => ({
+        id: n.id,
+        parentId: n.parent_id,
+        name: n.name,
+        createdBy: n.created_by,
+      })),
+      aclRows: txAclRows,
+    });
+
+    const hasDirectRows = scope.scopeNodeId === nodeId && scope.entries.length > 0;
+    const currentEntries: Array<{ userId: string; role: DocRole }> =
+      scope.entries.length > 0
+        ? scope.entries
+        : Array.from(new Set([lockRes.rows[0].created_by, user.id])).map((uid) => ({
+            userId: uid,
+            role: 'owner' as DocRole,
+          }));
+
+    const check = validateOrgNodeAclUpsert({
+      currentEntries,
+      targetUserId,
+      nextRole: role,
+    });
+    if (!check.ok) {
+      await client.query('ROLLBACK');
+      throw Object.assign(new Error(check.message), { statusCode: 400, code: check.code });
+    }
+
+    // Copy-on-write materialization of inherited/legacy ACLs before modifying this node
+    if (!hasDirectRows) {
+      for (const entry of currentEntries) {
+        await client.query(
+          `INSERT INTO org_node_acl (org_node_id, user_id, role, granted_by)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (org_node_id, user_id) DO NOTHING`,
+          [nodeId, entry.userId, entry.role, user.id],
+        );
+      }
+    }
+
+    await client.query(
+      `INSERT INTO org_node_acl (org_node_id, user_id, role, granted_by)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (org_node_id, user_id)
+       DO UPDATE SET role = EXCLUDED.role, granted_by = EXCLUDED.granted_by, updated_at = now()`,
+      [nodeId, targetUserId, role, user.id],
+    );
+
+    const subtreeDocsRes = await client.query<{ id: string }>(
+      `WITH RECURSIVE subtree AS (
+         SELECT id, ARRAY[id] AS visited
+           FROM org_nodes
+          WHERE id = $1 AND workspace_id = $2
+         UNION ALL
+         SELECT o.id, s.visited || o.id
+           FROM org_nodes o
+           JOIN subtree s ON o.parent_id = s.id
+          WHERE NOT (o.id = ANY(s.visited))
+       )
+       SELECT d.id
+         FROM documents d
+        WHERE d.parent_folder_id IN (SELECT id FROM subtree)
+          AND d.deleted_at IS NULL`,
+      [nodeId, DEFAULT_WORKSPACE_ID],
+    );
+    affectedDocIds = subtreeDocsRes.rows.map((r) => r.id);
+
+    if (applyToDocs && affectedDocIds.length > 0) {
+      const syncRes = await client.query(
+        `INSERT INTO doc_acl (doc_id, user_id, role, granted_by)
+         SELECT doc_id, $2, $3, $4
+           FROM unnest($1::uuid[]) AS t(doc_id)
+         ON CONFLICT (doc_id, user_id)
+         DO UPDATE SET role = EXCLUDED.role, granted_by = EXCLUDED.granted_by, updated_at = now()`,
+        [affectedDocIds, targetUserId, role, user.id],
+      );
+      updatedDocCount = syncRes.rowCount ?? affectedDocIds.length;
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  if (affectedDocIds.length > 0) {
+    await Promise.allSettled(
+      affectedDocIds.map(async (docId) => {
+        await callCollabInternal(`/internal/docs/${docId}/revoke-user`, { userId: targetUserId });
+        await publishCollabControl({
+          type: STATELESS_EVENTS.ROLE_UPDATED,
+          docId,
+          userId: targetUserId,
+          role,
+          timestamp: Date.now(),
+        });
+      }),
+    );
+  }
+
+  broadcastWorkspaceEvent({
+    type: 'org.changed',
+    action: 'acl_updated',
+    nodeId,
+    nodeName,
+    actorId: user.id,
+    actorName: user.name,
+    ts: Date.now(),
+  });
+
+  const updatedAcl = await buildOrgNodeAclResponse(nodeId, user.id);
+  return { ok: true, updatedDocCount, ...updatedAcl };
+}
+
+app.put<{
+  Params: { nodeId: string };
+  Body: { userId?: string; role?: DocRole; applyToDocs?: boolean };
+}>('/api/org-nodes/:nodeId/acl', async (req) => {
+  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  return handleUpsertOrgNodeAcl(req.params.nodeId, user, req.body);
+});
+
+app.post<{
+  Params: { nodeId: string };
+  Body: { userId?: string; role?: DocRole; applyToDocs?: boolean };
+}>('/api/org-nodes/:nodeId/acl', async (req) => {
+  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  return handleUpsertOrgNodeAcl(req.params.nodeId, user, req.body);
+});
+
+app.delete<{ Params: { nodeId: string; targetUserId: string } }>(
+  '/api/org-nodes/:nodeId/acl/:targetUserId',
+  async (req) => {
+    const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+    const { nodeId, targetUserId } = req.params;
+    if (!UUID_RE.test(nodeId)) {
+      throw Object.assign(new Error('组织节点 ID 无效'), { statusCode: 400 });
+    }
+    if (!UUID_RE.test(targetUserId)) {
+      throw Object.assign(new Error('无效的用户编号'), { statusCode: 400 });
+    }
+
+    await ensureOrgNodeAclSchema();
+    const initialAccess = await resolveUserOrgAccess(user.id);
+    const existingNode = initialAccess.nodes.find((n) => n.id === nodeId);
+    if (!existingNode) {
+      throw Object.assign(new Error('组织节点不存在'), { statusCode: 404 });
+    }
+    const myAccess = initialAccess.accessMap.get(nodeId);
+    if (!myAccess?.canManage) {
+      throw Object.assign(new Error('越权拦截：仅目录所有者可管理目录权限'), { statusCode: 403 });
+    }
+
+    const client = await pool.connect();
+    let nodeName = existingNode.name;
+    let prunedDocCount = 0;
+    let revokeDocIds: string[] = [];
+    try {
+      await client.query('BEGIN');
+      const lockRes = await client.query<{ id: string; name: string; created_by: string }>(
+        `SELECT id, name, created_by
+           FROM org_nodes
+          WHERE id = $1 AND workspace_id = $2
+          FOR UPDATE`,
+        [nodeId, DEFAULT_WORKSPACE_ID],
+      );
+      if (!lockRes.rows[0]) {
+        await client.query('ROLLBACK');
+        throw Object.assign(new Error('组织节点不存在'), { statusCode: 404 });
+      }
+      nodeName = lockRes.rows[0].name;
+
+      const [txNodes, txAclRows] = await Promise.all([
+        fetchWorkspaceOrgNodes(client),
+        fetchWorkspaceOrgNodeAcls(client),
+      ]);
+      const scope = resolveFolderAclScopeEntries({
+        nodeId,
+        nodes: txNodes.map((n) => ({
+          id: n.id,
+          parentId: n.parent_id,
+          name: n.name,
+          createdBy: n.created_by,
+        })),
+        aclRows: txAclRows,
+      });
+
+      const hasDirectRows = scope.scopeNodeId === nodeId && scope.entries.length > 0;
+      const currentEntries: Array<{ userId: string; role: DocRole }> =
+        scope.entries.length > 0
+          ? scope.entries
+          : Array.from(new Set([lockRes.rows[0].created_by, user.id])).map((uid) => ({
+              userId: uid,
+              role: 'owner' as DocRole,
+            }));
+
+      const check = validateOrgNodeAclDelete({
+        currentEntries,
+        actorUserId: user.id,
+        targetUserId,
+      });
+      if (!check.ok) {
+        await client.query('ROLLBACK');
+        throw Object.assign(new Error(check.message), { statusCode: 400, code: check.code });
+      }
+
+      if (!currentEntries.some((e) => e.userId === targetUserId)) {
+        await client.query('ROLLBACK');
+        throw Object.assign(new Error('该成员不在目录权限列表中'), { statusCode: 404 });
+      }
+
+      // Copy-on-write materialization of inherited/legacy ACLs before deleting target user
+      if (!hasDirectRows) {
+        for (const entry of currentEntries) {
+          await client.query(
+            `INSERT INTO org_node_acl (org_node_id, user_id, role, granted_by)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (org_node_id, user_id) DO NOTHING`,
+            [nodeId, entry.userId, entry.role, user.id],
+          );
+        }
+      }
+
+      await client.query(
+        `DELETE FROM org_node_acl WHERE org_node_id = $1 AND user_id = $2`,
+        [nodeId, targetUserId],
+      );
+
+      // Prune non-owner doc_acl rows under this subtree and gather active docs for live WS revocation
+      const prunedRes = await client.query<{ doc_id: string }>(
+        `WITH RECURSIVE subtree AS (
+           SELECT id, ARRAY[id] AS visited
+             FROM org_nodes
+            WHERE id = $1 AND workspace_id = $2
+           UNION ALL
+           SELECT o.id, s.visited || o.id
+             FROM org_nodes o
+             JOIN subtree s ON o.parent_id = s.id
+            WHERE NOT (o.id = ANY(s.visited))
+         )
+         DELETE FROM doc_acl a
+          USING documents d
+          WHERE a.doc_id = d.id
+            AND d.parent_folder_id IN (SELECT id FROM subtree)
+            AND a.user_id = $3
+            AND a.role <> 'owner'
+         RETURNING a.doc_id`,
+        [nodeId, DEFAULT_WORKSPACE_ID, targetUserId],
+      );
+      prunedDocCount = prunedRes.rowCount ?? 0;
+
+      const activeDocsRes = await client.query<{ id: string }>(
+        `WITH RECURSIVE subtree AS (
+           SELECT id, ARRAY[id] AS visited
+             FROM org_nodes
+            WHERE id = $1 AND workspace_id = $2
+           UNION ALL
+           SELECT o.id, s.visited || o.id
+             FROM org_nodes o
+             JOIN subtree s ON o.parent_id = s.id
+            WHERE NOT (o.id = ANY(s.visited))
+         )
+         SELECT d.id
+           FROM documents d
+          WHERE d.parent_folder_id IN (SELECT id FROM subtree)
+            AND d.deleted_at IS NULL`,
+        [nodeId, DEFAULT_WORKSPACE_ID],
+      );
+
+      revokeDocIds = Array.from(
+        new Set([
+          ...prunedRes.rows.map((r) => r.doc_id),
+          ...activeDocsRes.rows.map((r) => r.id),
+        ]),
+      );
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    if (revokeDocIds.length > 0) {
+      await Promise.allSettled(
+        revokeDocIds.map(async (docId) => {
+          await callCollabInternal(`/internal/docs/${docId}/revoke-user`, { userId: targetUserId });
+          await publishCollabControl({
+            type: STATELESS_EVENTS.ROLE_UPDATED,
+            docId,
+            userId: targetUserId,
+            timestamp: Date.now(),
+          });
+        }),
+      );
+    }
+
+    broadcastWorkspaceEvent({
+      type: 'org.changed',
+      action: 'acl_revoked',
+      nodeId,
+      nodeName,
+      actorId: user.id,
+      actorName: user.name,
+      ts: Date.now(),
+    });
+
+    return { ok: true, prunedDocCount };
+  },
+);
+
+// ============================================================================
+// Enterprise Drive Browser API (/api/drive/browse)
+// ============================================================================
+type DriveSortMode =
+  | 'updated_desc'
+  | 'updated_asc'
+  | 'name_asc'
+  | 'name_desc'
+  | 'type_asc'
+  | 'size_desc';
+
+const VALID_DRIVE_SORTS: DriveSortMode[] = [
+  'updated_desc',
+  'updated_asc',
+  'name_asc',
+  'name_desc',
+  'type_asc',
+  'size_desc',
+];
+
+app.get<{
+  Querystring: {
+    folderId?: string;
+    q?: string;
+    docType?: string;
+    sort?: string;
+    includeSubtree?: string;
+  };
+}>('/api/drive/browse', async (req) => {
+  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  const rawFolderId = (req.query.folderId ?? 'root').trim() || 'root';
+  const search = (req.query.q ?? '').trim();
+  const docTypeFilter =
+    req.query.docType && VALID_DOC_TYPES.includes(req.query.docType as DocType)
+      ? (req.query.docType as DocType)
+      : null;
+  const sortMode: DriveSortMode =
+    req.query.sort && VALID_DRIVE_SORTS.includes(req.query.sort as DriveSortMode)
+      ? (req.query.sort as DriveSortMode)
+      : 'updated_desc';
+  const includeSubtree = req.query.includeSubtree === 'true';
+
+  const isVirtualScope =
+    rawFolderId === 'root' || rawFolderId === 'all' || rawFolderId === 'unassigned';
+  if (!isVirtualScope && !UUID_RE.test(rawFolderId)) {
+    throw Object.assign(new Error('目录编号格式无效'), { statusCode: 400 });
+  }
+
+  const orgAccess = await resolveUserOrgAccess(user.id);
+  const explicitPermittedFolderIds = Array.from(orgAccess.explicitFolderRoleMap.keys());
+  const { directCountMap, allDocCount, unassignedDocCount } = await fetchAccessibleDocCounts(
+    user.id,
+    explicitPermittedFolderIds,
+  );
+  const { byId, visibleChildrenByParent } = buildEnrichedOrgNodes(orgAccess, directCountMap);
+
+  let currentFolder: OrgNodeDto | null = null;
+  const breadcrumbs: OrgNodeDto[] = [];
+
+  if (!isVirtualScope) {
+    const rawExists = orgAccess.nodes.some((n) => n.id === rawFolderId);
+    if (!rawExists) {
+      throw Object.assign(new Error('指定的组织部门或目录不存在'), { statusCode: 404 });
+    }
+    const access = orgAccess.accessMap.get(rawFolderId);
+    if (!access?.visible) {
+      throw Object.assign(new Error('无权访问该目录'), { statusCode: 403 });
+    }
+    currentFolder = byId.get(rawFolderId) ?? null;
+
+    // Build root-to-current breadcrumbs (cycle-safe)
+    const chain: OrgNodeDto[] = [];
+    const seen = new Set<string>();
+    let cursorId: string | null = rawFolderId;
+    while (cursorId && !seen.has(cursorId)) {
+      seen.add(cursorId);
+      const dto = byId.get(cursorId);
+      if (!dto) break;
+      chain.push(dto);
+      cursorId = dto.parentId;
+    }
+    chain.reverse();
+    breadcrumbs.push(...chain);
+  }
+
+  // Visible direct child folders
+  let folders: OrgNodeDto[] = [];
+  if (rawFolderId === 'root') {
+    folders = [...(visibleChildrenByParent.get(null) ?? [])];
+  } else if (!isVirtualScope) {
+    folders = [...(visibleChildrenByParent.get(rawFolderId) ?? [])];
+  }
+
+  if (search) {
+    const qLower = search.toLowerCase();
+    folders = folders.filter((f) => f.name.toLowerCase().includes(qLower));
+  }
+
+  if (sortMode === 'name_asc') {
+    folders.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+  } else if (sortMode === 'name_desc') {
+    folders.sort((a, b) => b.name.localeCompare(a.name, 'zh-CN'));
+  } else if (sortMode === 'updated_desc') {
+    folders.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  } else if (sortMode === 'updated_asc') {
+    folders.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+  }
+
+  // Query ONLY accessible documents (strictly empty when currentFolder is traverse-only without subtree)
+  let shouldQueryDocs = true;
+  const params: unknown[] = [user.id, DEFAULT_WORKSPACE_ID, explicitPermittedFolderIds];
+  const conditions: string[] = [
+    'd.workspace_id = $2',
+    'd.deleted_at IS NULL',
+    '(a.role IS NOT NULL OR d.parent_folder_id = ANY($3::uuid[]))',
+  ];
+
+  if (docTypeFilter) {
+    params.push(docTypeFilter);
+    conditions.push(`d.doc_type = $${params.length}`);
+  }
+  if (search) {
+    params.push(`%${search}%`);
+    conditions.push(`d.title ILIKE $${params.length}`);
+  }
+
+  if (rawFolderId === 'unassigned') {
+    conditions.push('d.parent_folder_id IS NULL');
+  } else if (rawFolderId === 'root') {
+    if (!includeSubtree) {
+      conditions.push('d.parent_folder_id IS NULL');
+    }
+  } else if (rawFolderId !== 'all') {
+    if (currentFolder?.isTraverseOnly && !includeSubtree) {
+      shouldQueryDocs = false;
+    } else if (includeSubtree) {
+      const allowedSubtreeIds = collectVisibleSubtreeIds(rawFolderId, orgAccess, {
+        excludeTraverseOnly: true,
+      });
+      if (allowedSubtreeIds.length === 0) {
+        shouldQueryDocs = false;
+      } else {
+        params.push(allowedSubtreeIds);
+        conditions.push(`d.parent_folder_id = ANY($${params.length}::uuid[])`);
+      }
+    } else {
+      params.push(rawFolderId);
+      conditions.push(`d.parent_folder_id = $${params.length}`);
+    }
+  }
+
+  const orderByClause: Record<DriveSortMode, string> = {
+    updated_desc: 'd.updated_at DESC, d.title ASC',
+    updated_asc: 'd.updated_at ASC, d.title ASC',
+    name_asc: 'd.title ASC, d.updated_at DESC',
+    name_desc: 'd.title DESC, d.updated_at DESC',
+    type_asc: 'd.doc_type ASC, d.title ASC',
+    size_desc: 'COALESCE(ba.byte_size, hs.yjs_byte_size, 0) DESC, d.updated_at DESC',
+  };
+
+  interface DriveDocRow {
+    id: string;
+    docType: DocType;
+    title: string;
+    docEpoch: number;
+    latestVersionNo: number;
+    isStarred: boolean;
+    baseAssetId: string | null;
+    parentFolderId: string | null;
+    createdAt: string;
+    updatedAt: string;
+    deletedAt: string | null;
+    createdBy: string;
+    createdByName: string | null;
+    updatedBy: string;
+    updatedByName: string | null;
+    byteSize: string;
+    directRole: DocRole | null;
+  }
+
+  const documents: Array<{
+    id: string;
+    docType: DocType;
+    title: string;
+    docEpoch: number;
+    latestVersionNo: number;
+    isStarred: boolean;
+    baseAssetId: string | null;
+    parentFolderId: string | null;
+    orgPath: string[];
+    createdAt: string;
+    updatedAt: string;
+    deletedAt: string | null;
+    createdBy: string;
+    createdByName: string;
+    updatedBy: string;
+    updatedByName: string;
+    byteSize: number;
+    role: DocRole;
+    myRole: DocRole;
+    canEdit: boolean;
+    canMove: boolean;
+    canDelete: boolean;
+    canManageAcl: boolean;
+  }> = [];
+
+  if (shouldQueryDocs) {
+    const docRes = await pool.query<DriveDocRow>(
+      `SELECT d.id,
+              d.doc_type AS "docType",
+              d.title,
+              d.doc_epoch AS "docEpoch",
+              d.latest_version_no AS "latestVersionNo",
+              d.is_starred AS "isStarred",
+              d.base_asset_id AS "baseAssetId",
+              d.parent_folder_id AS "parentFolderId",
+              d.created_at AS "createdAt",
+              d.updated_at AS "updatedAt",
+              d.deleted_at AS "deletedAt",
+              d.created_by AS "createdBy",
+              cu.name AS "createdByName",
+              d.updated_by AS "updatedBy",
+              uu.name AS "updatedByName",
+              COALESCE(ba.byte_size, hs.yjs_byte_size, 0)::text AS "byteSize",
+              a.role AS "directRole"
+         FROM documents d
+         LEFT JOIN doc_acl a ON a.doc_id = d.id AND a.user_id = $1
+         LEFT JOIN users cu ON cu.id = d.created_by
+         LEFT JOIN users uu ON uu.id = d.updated_by
+         LEFT JOIN document_assets ba ON ba.id = d.base_asset_id
+         LEFT JOIN doc_snapshots hs ON hs.id = d.head_snapshot_id
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY ${orderByClause[sortMode]}`,
+      params,
+    );
+
+    for (const row of docRes.rows) {
+      const effectiveRole: DocRole | null =
+        row.directRole ??
+        (row.parentFolderId ? (orgAccess.explicitFolderRoleMap.get(row.parentFolderId) ?? null) : null);
+      if (!effectiveRole) continue;
+      const canWriteDoc = effectiveRole === 'owner' || effectiveRole === 'editor';
+      documents.push({
+        id: row.id,
+        docType: row.docType,
+        title: row.title,
+        docEpoch: row.docEpoch,
+        latestVersionNo: row.latestVersionNo,
+        isStarred: row.isStarred,
+        baseAssetId: row.baseAssetId,
+        parentFolderId: row.parentFolderId,
+        orgPath: row.parentFolderId ? (orgAccess.pathMap.get(row.parentFolderId) ?? []) : [],
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+        deletedAt: row.deletedAt,
+        createdBy: row.createdBy,
+        createdByName: row.createdByName ?? '未知成员',
+        updatedBy: row.updatedBy,
+        updatedByName: row.updatedByName ?? '未知成员',
+        byteSize: Number(row.byteSize) || 0,
+        role: effectiveRole,
+        myRole: effectiveRole,
+        canEdit: canWriteDoc,
+        canMove: canWriteDoc,
+        canDelete: canWriteDoc,
+        canManageAcl: effectiveRole === 'owner',
+      });
+    }
+  }
+
+  const canUploadHere = currentFolder
+    ? Boolean(currentFolder.canUpload)
+    : orgAccess.canUploadUnassigned;
+  const canCreateFolderHere = currentFolder
+    ? Boolean(currentFolder.canWrite)
+    : orgAccess.canCreateRootFolder;
+
+  return {
+    breadcrumbs,
+    currentFolder,
+    folder: currentFolder,
+    folders,
+    documents,
+    totalCount: documents.length,
+    canCreateFolder: canCreateFolderHere,
+    canUpload: canUploadHere,
+    stats: {
+      folderCount: folders.length,
+      documentCount: documents.length,
+      totalByteSize: documents.reduce((acc, doc) => acc + doc.byteSize, 0),
+      allDocCount,
+      unassignedDocCount,
+      canCreateRootFolder: orgAccess.canCreateRootFolder,
+      canUploadUnassigned: orgAccess.canUploadUnassigned,
+      canUploadHere,
+    },
+  };
+});
+
 app.get<{
   Querystring: {
     scope?: 'active' | 'trash';
@@ -619,9 +1789,14 @@ app.get<{
   const orgNodeId = (req.query.orgNodeId ?? '').trim();
   const includeSubtree = req.query.includeSubtree !== 'false';
 
-  const params: unknown[] = [user.id];
+  const orgAccess = await resolveUserOrgAccess(user.id);
+  const explicitPermittedFolderIds = Array.from(orgAccess.explicitFolderRoleMap.keys());
+
+  const params: unknown[] = [user.id, DEFAULT_WORKSPACE_ID, explicitPermittedFolderIds];
   const conditions: string[] = [
+    'd.workspace_id = $2',
     scope === 'trash' ? 'd.deleted_at IS NOT NULL' : 'd.deleted_at IS NULL',
+    '(a.role IS NOT NULL OR d.parent_folder_id = ANY($3::uuid[]))',
   ];
 
   if (docTypeFilter) {
@@ -636,49 +1811,91 @@ app.get<{
     conditions.push('d.is_starred = TRUE');
   }
 
-  let ctePrefix = '';
+  let emptyResult = false;
   if (scope === 'active' && orgNodeId) {
     if (orgNodeId === 'unassigned') {
       conditions.push('d.parent_folder_id IS NULL');
     } else if (UUID_RE.test(orgNodeId)) {
-      params.push(orgNodeId);
-      const pIdx = params.length;
+      const nodeExists = orgAccess.nodes.some((n) => n.id === orgNodeId);
+      if (!nodeExists) {
+        throw Object.assign(new Error('指定的组织部门或目录不存在'), { statusCode: 404 });
+      }
+      const nodeAccess = orgAccess.accessMap.get(orgNodeId);
+      if (!nodeAccess?.visible) {
+        throw Object.assign(new Error('无权访问该目录'), { statusCode: 403 });
+      }
       if (includeSubtree) {
-        ctePrefix = `WITH RECURSIVE org_subtree AS (
-          SELECT id FROM org_nodes WHERE id = $${pIdx}
-          UNION ALL
-          SELECT o.id FROM org_nodes o JOIN org_subtree s ON o.parent_id = s.id
-        ) `;
-        conditions.push('d.parent_folder_id IN (SELECT id FROM org_subtree)');
+        const visibleSubtreeIds = collectVisibleSubtreeIds(orgNodeId, orgAccess);
+        if (visibleSubtreeIds.length === 0) {
+          emptyResult = true;
+        } else {
+          params.push(visibleSubtreeIds);
+          conditions.push(`d.parent_folder_id = ANY($${params.length}::uuid[])`);
+        }
       } else {
-        conditions.push(`d.parent_folder_id = $${pIdx}`);
+        params.push(orgNodeId);
+        conditions.push(`d.parent_folder_id = $${params.length}`);
       }
     }
   }
 
-  const [res, orgNodes] = await Promise.all([
-    pool.query(
-      `${ctePrefix}SELECT d.id, d.doc_type AS "docType", d.title, d.doc_epoch AS "docEpoch",
-              d.latest_version_no AS "latestVersionNo", d.is_starred AS "isStarred",
-              d.base_asset_id AS "baseAssetId", d.parent_folder_id AS "parentFolderId",
-              d.updated_at AS "updatedAt", d.created_at AS "createdAt",
-              d.deleted_at AS "deletedAt", a.role,
-              u.name AS "updatedByName"
-         FROM documents d
-         JOIN doc_acl a ON a.doc_id = d.id AND a.user_id = $1
-         JOIN users u ON u.id = d.updated_by
-        WHERE ${conditions.join(' AND ')}
-        ORDER BY ${scope === 'trash' ? 'd.deleted_at DESC' : 'd.is_starred DESC, d.updated_at DESC'}`,
-      params,
-    ),
-    fetchWorkspaceOrgNodes(),
-  ]);
+  if (emptyResult) {
+    return { user, documents: [] };
+  }
 
-  const pathMap = buildOrgPathMap(orgNodes);
-  const documents = res.rows.map((row) => ({
-    ...row,
-    orgPath: row.parentFolderId ? (pathMap.get(row.parentFolderId) ?? []) : [],
-  }));
+  const res = await pool.query<{
+    id: string;
+    docType: DocType;
+    title: string;
+    docEpoch: number;
+    latestVersionNo: number;
+    isStarred: boolean;
+    baseAssetId: string | null;
+    parentFolderId: string | null;
+    updatedAt: string;
+    createdAt: string;
+    deletedAt: string | null;
+    directRole: DocRole | null;
+    updatedByName: string;
+  }>(
+    `SELECT d.id, d.doc_type AS "docType", d.title, d.doc_epoch AS "docEpoch",
+            d.latest_version_no AS "latestVersionNo", d.is_starred AS "isStarred",
+            d.base_asset_id AS "baseAssetId", d.parent_folder_id AS "parentFolderId",
+            d.updated_at AS "updatedAt", d.created_at AS "createdAt",
+            d.deleted_at AS "deletedAt", a.role AS "directRole",
+            u.name AS "updatedByName"
+       FROM documents d
+       LEFT JOIN doc_acl a ON a.doc_id = d.id AND a.user_id = $1
+       JOIN users u ON u.id = d.updated_by
+      WHERE ${conditions.join(' AND ')}
+      ORDER BY ${scope === 'trash' ? 'd.deleted_at DESC' : 'd.is_starred DESC, d.updated_at DESC'}`,
+    params,
+  );
+
+  const documents = res.rows
+    .map((row) => {
+      const role =
+        row.directRole ??
+        (row.parentFolderId ? (orgAccess.explicitFolderRoleMap.get(row.parentFolderId) ?? null) : null);
+      if (!role) return null;
+      return {
+        id: row.id,
+        docType: row.docType,
+        title: row.title,
+        docEpoch: row.docEpoch,
+        latestVersionNo: row.latestVersionNo,
+        isStarred: row.isStarred,
+        baseAssetId: row.baseAssetId,
+        parentFolderId: row.parentFolderId,
+        updatedAt: row.updatedAt,
+        createdAt: row.createdAt,
+        deletedAt: row.deletedAt,
+        role,
+        updatedByName: row.updatedByName,
+        orgPath: row.parentFolderId ? (orgAccess.pathMap.get(row.parentFolderId) ?? []) : [],
+      };
+    })
+    .filter((d): d is NonNullable<typeof d> => d !== null);
   return { user, documents };
 });
 
@@ -695,7 +1912,6 @@ app.post<{
   };
 }>('/api/docs', async (req, reply) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
-  await requireWorkspaceWritePermission(user.id, '新建工作区文档');
   let docType: DocType =
     req.body?.docType && VALID_DOC_TYPES.includes(req.body.docType)
       ? req.body.docType
@@ -714,6 +1930,7 @@ app.post<{
   }
 
   const parentFolderId = await normalizeValidOrgNodeId(req.body?.parentFolderId ?? null);
+  const { folderAclEntries } = await requireFolderUploadPermission(parentFolderId, user.id);
 
   const title =
     (req.body?.title ?? '').trim() ||
@@ -730,6 +1947,7 @@ app.post<{
     fileBase64: req.body?.fileBase64,
     templateId: req.body?.templateId,
     parentFolderId,
+    folderAclEntries,
   });
   broadcastWorkspaceEvent({
     type: 'doc.created',
@@ -759,7 +1977,6 @@ app.post<{
   };
 }>('/api/docs/import', async (req, reply) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
-  await requireWorkspaceWritePermission(user.id, '导入上传文档');
   const fileName = (req.body?.fileName ?? '').trim();
   const fileBase64 = req.body?.fileBase64 ?? '';
   if (!fileName || !fileBase64) {
@@ -779,6 +1996,7 @@ app.post<{
   }
 
   const parentFolderId = await normalizeValidOrgNodeId(req.body?.parentFolderId ?? null);
+  const { folderAclEntries } = await requireFolderUploadPermission(parentFolderId, user.id);
   const title = (req.body?.title ?? '').trim() || stripFileExtension(fileName) || DEFAULT_TITLES[docType];
 
   const created = await createDocumentWithInitialSnapshot({
@@ -788,6 +2006,7 @@ app.post<{
     fileName,
     fileBase64,
     parentFolderId,
+    folderAclEntries,
   });
   broadcastWorkspaceEvent({
     type: 'doc.created',
@@ -827,6 +2046,10 @@ app.post<{
   const expectedMap = req.body?.expectedParentFolders;
   const forceMove = Boolean(req.body?.forceMove);
 
+  const { orgAccess } = await requireFolderUploadPermission(targetNodeId, user.id, {
+    missingStatus: 409,
+  });
+
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -847,30 +2070,42 @@ app.post<{
       }
     }
 
-    // Lock rank 2: lock permitted documents in deterministic id order
-    const lockedDocs = await client.query<{
+    // Lock rank 2: lock target documents in deterministic id order and verify effective edit role
+    const lockedDocsRes = await client.query<{
       id: string;
       title: string;
       parent_folder_id: string | null;
       updated_by: string | null;
       updated_at: string;
       moved_by_name: string | null;
+      direct_role: DocRole | null;
     }>(
-      `SELECT d.id, d.title, d.parent_folder_id, d.updated_by, d.updated_at, u.name AS moved_by_name
+      `SELECT d.id, d.title, d.parent_folder_id, d.updated_by, d.updated_at,
+              u.name AS moved_by_name, a.role AS direct_role
          FROM documents d
-         JOIN doc_acl a ON d.id = a.doc_id
+         LEFT JOIN doc_acl a ON d.id = a.doc_id AND a.user_id = $1
          LEFT JOIN users u ON u.id = d.updated_by
-        WHERE a.user_id = $1
-          AND a.role IN ('owner', 'editor')
-          AND d.id = ANY($2::uuid[])
+        WHERE d.id = ANY($2::uuid[])
           AND d.deleted_at IS NULL
         ORDER BY d.id ASC
         FOR UPDATE OF d`,
       [user.id, docIds],
     );
 
+    const movableRows = lockedDocsRes.rows.filter((row) => {
+      const effectiveRole =
+        row.direct_role ??
+        (row.parent_folder_id ? (orgAccess.explicitFolderRoleMap.get(row.parent_folder_id) ?? null) : null);
+      return effectiveRole === 'owner' || effectiveRole === 'editor';
+    });
+
+    if (movableRows.length === 0) {
+      await client.query('ROLLBACK');
+      throw Object.assign(new Error('越权拦截：您没有所选文档的移动权限'), { statusCode: 403 });
+    }
+
     if (expectedMap && !forceMove) {
-      const mismatched = lockedDocs.rows.filter((row) => {
+      const mismatched = movableRows.filter((row) => {
         if (!(row.id in expectedMap)) return false;
         return (row.parent_folder_id ?? null) !== (expectedMap[row.id] ?? null);
       });
@@ -908,18 +2143,15 @@ app.post<{
       }
     }
 
-    const movableIds = lockedDocs.rows.map((r) => r.id);
-    const movableTitles = lockedDocs.rows.map((r) => r.title);
-    let movedCount = 0;
-    if (movableIds.length > 0) {
-      const upd = await client.query(
-        `UPDATE documents
-            SET parent_folder_id = $1, updated_by = $2, updated_at = now()
-          WHERE id = ANY($3::uuid[])`,
-        [targetNodeId, user.id, movableIds],
-      );
-      movedCount = upd.rowCount ?? 0;
-    }
+    const movableIds = movableRows.map((r) => r.id);
+    const movableTitles = movableRows.map((r) => r.title);
+    const upd = await client.query(
+      `UPDATE documents
+          SET parent_folder_id = $1, updated_by = $2, updated_at = now()
+        WHERE id = ANY($3::uuid[])`,
+      [targetNodeId, user.id, movableIds],
+    );
+    const movedCount = upd.rowCount ?? 0;
 
     await client.query('COMMIT');
 
@@ -1029,25 +2261,26 @@ app.get<{ Params: { docId: string } }>('/api/docs/:docId/open', async (req) => {
   };
 });
 
-app.patch<{
-  Params: { docId: string };
-  Body: {
-    title?: string;
-    isStarred?: boolean;
-    parentFolderId?: string | null;
-    expectedParentFolderId?: string | null;
-    forceMove?: boolean;
-  };
-}>('/api/docs/:docId', async (req, reply) => {
-  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
-  const { docId } = req.params;
+async function executeDocumentUpdateOrMove(params: {
+  docId: string;
+  user: AuthUser;
+  reply: FastifyReply;
+  title?: string;
+  isStarred?: boolean;
+  hasMove: boolean;
+  rawParentFolderId?: string | null;
+  hasExpectedFolder: boolean;
+  expectedParentFolderId?: string | null;
+  forceMove: boolean;
+}) {
+  const { docId, user, reply, hasMove, hasExpectedFolder, forceMove } = params;
   await requireDocRole(docId, user.id, ['owner', 'editor']);
 
   const sets: string[] = ['updated_by = $2', 'updated_at = now()'];
   const values: unknown[] = [docId, user.id];
 
-  if (typeof req.body?.title === 'string') {
-    const trimmed = req.body.title.trim();
+  if (typeof params.title === 'string') {
+    const trimmed = params.title.trim();
     if (!trimmed) {
       throw Object.assign(new Error('标题不能为空'), { statusCode: 400 });
     }
@@ -1055,25 +2288,22 @@ app.patch<{
     sets.push(`title = $${values.length}`);
   }
 
-  if (typeof req.body?.isStarred === 'boolean') {
-    values.push(req.body.isStarred);
+  if (typeof params.isStarred === 'boolean') {
+    values.push(params.isStarred);
     sets.push(`is_starred = $${values.length}`);
   }
 
-  const hasMove = Boolean(req.body && 'parentFolderId' in req.body);
   let nextParentId: string | null = null;
   if (hasMove) {
-    const rawTarget = req.body?.parentFolderId ?? null;
+    const rawTarget = params.rawParentFolderId ?? null;
     if (rawTarget !== null && rawTarget !== '' && !UUID_RE.test(rawTarget)) {
       throw Object.assign(new Error('组织节点 ID 格式无效'), { statusCode: 400 });
     }
     nextParentId = rawTarget === '' ? null : rawTarget;
+    await requireFolderUploadPermission(nextParentId, user.id, { missingStatus: 409 });
     values.push(nextParentId);
     sets.push(`parent_folder_id = $${values.length}`);
   }
-
-  const hasExpectedFolder = Boolean(req.body && 'expectedParentFolderId' in req.body);
-  const forceMove = Boolean(req.body?.forceMove);
 
   const client = await pool.connect();
   try {
@@ -1119,7 +2349,7 @@ app.patch<{
 
     // Optimistic concurrency guard for concurrent document migration
     if (hasMove && hasExpectedFolder && !forceMove) {
-      const expected = req.body?.expectedParentFolderId ?? null;
+      const expected = params.expectedParentFolderId ?? null;
       if ((cur.parent_folder_id ?? null) !== expected) {
         const allNodes = await fetchWorkspaceOrgNodes(client);
         const pathMap = buildOrgPathMap(allNodes);
@@ -1172,6 +2402,7 @@ app.patch<{
 
     return {
       ok: true,
+      docId,
       title: row.title,
       isStarred: row.is_starred,
       parentFolderId: row.parent_folder_id,
@@ -1191,6 +2422,53 @@ app.patch<{
   } finally {
     client.release();
   }
+}
+
+app.patch<{
+  Params: { docId: string };
+  Body: {
+    title?: string;
+    isStarred?: boolean;
+    parentFolderId?: string | null;
+    expectedParentFolderId?: string | null;
+    forceMove?: boolean;
+  };
+}>('/api/docs/:docId', async (req, reply) => {
+  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  return executeDocumentUpdateOrMove({
+    docId: req.params.docId,
+    user,
+    reply,
+    title: req.body?.title,
+    isStarred: req.body?.isStarred,
+    hasMove: Boolean(req.body && 'parentFolderId' in req.body),
+    rawParentFolderId: req.body?.parentFolderId ?? null,
+    hasExpectedFolder: Boolean(req.body && 'expectedParentFolderId' in req.body),
+    expectedParentFolderId: req.body?.expectedParentFolderId ?? null,
+    forceMove: Boolean(req.body?.forceMove),
+  });
+});
+
+// Dedicated single-document move endpoint sharing atomic lock/conflict logic with PATCH /api/docs/:docId
+app.post<{
+  Params: { docId: string };
+  Body: {
+    parentFolderId?: string | null;
+    expectedParentFolderId?: string | null;
+    forceMove?: boolean;
+  };
+}>('/api/docs/:docId/move', async (req, reply) => {
+  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  return executeDocumentUpdateOrMove({
+    docId: req.params.docId,
+    user,
+    reply,
+    hasMove: true,
+    rawParentFolderId: req.body?.parentFolderId ?? null,
+    hasExpectedFolder: Boolean(req.body && 'expectedParentFolderId' in req.body),
+    expectedParentFolderId: req.body?.expectedParentFolderId ?? null,
+    forceMove: Boolean(req.body?.forceMove),
+  });
 });
 
 // Soft delete -> move to Recycle Bin
@@ -1230,6 +2508,16 @@ app.post<{ Params: { docId: string } }>('/api/docs/:docId/recover', async (req) 
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
   const { docId } = req.params;
   await requireDocRole(docId, user.id, ['owner', 'editor']);
+
+  const docLookup = await pool.query<{ parent_folder_id: string | null }>(
+    `SELECT parent_folder_id FROM documents WHERE id = $1 AND deleted_at IS NOT NULL`,
+    [docId],
+  );
+  const trashedDoc = docLookup.rows[0];
+  if (!trashedDoc) {
+    throw Object.assign(new Error('回收站中未找到该文档'), { statusCode: 404 });
+  }
+  await requireFolderUploadPermission(trashedDoc.parent_folder_id, user.id);
 
   const res = await pool.query(
     `UPDATE documents
@@ -1278,12 +2566,25 @@ app.delete<{ Params: { docId: string } }>('/api/docs/:docId/permanent', async (r
   }
 });
 
-// Duplicate document (any suite type) — restricted to owner/editor to prevent viewer self-promotion
+// Duplicate document (any suite type) — restricted to owner/editor + target folder upload permission
 app.post<{ Params: { docId: string } }>('/api/docs/:docId/duplicate', async (req, reply) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
   const { docId } = req.params;
   await requireDocRole(docId, user.id, ['owner', 'editor']);
-  const created = await duplicateDocument({ sourceDocId: docId, actorId: user.id });
+  const docLookup = await pool.query<{ parent_folder_id: string | null }>(
+    `SELECT parent_folder_id FROM documents WHERE id = $1 AND deleted_at IS NULL`,
+    [docId],
+  );
+  const srcDoc = docLookup.rows[0];
+  if (!srcDoc) {
+    throw Object.assign(new Error('文档不存在或已被删除'), { statusCode: 404 });
+  }
+  const { folderAclEntries } = await requireFolderUploadPermission(srcDoc.parent_folder_id, user.id);
+  const created = await duplicateDocument({
+    sourceDocId: docId,
+    actorId: user.id,
+    folderAclEntries,
+  });
   return reply.code(201).send(created);
 });
 
@@ -1936,6 +3237,11 @@ app.post<{
 });
 
 async function start() {
+  try {
+    await ensureOrgNodeAclSchema();
+  } catch (err) {
+    app.log.warn({ err }, '[api] org_node_acl self-heal deferred until database is ready');
+  }
   await app.listen({ port: config.port, host: '0.0.0.0' });
   console.log(`[api] Fastify server listening on http://localhost:${config.port}`);
 }

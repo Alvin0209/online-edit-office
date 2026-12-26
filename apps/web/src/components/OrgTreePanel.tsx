@@ -8,8 +8,10 @@ import {
   FolderPlus,
   Inbox,
   Layers,
+  Lock,
   Pencil,
   Plus,
+  Shield,
   Trash2,
   Users,
 } from 'lucide-react';
@@ -80,11 +82,15 @@ interface OrgTreePanelProps {
   allDocCount: number;
   unassignedDocCount: number;
   selectedOrg: OrgSelection;
+  canCreateRootFolder?: boolean;
+  canUploadUnassigned?: boolean;
   onSelectOrg: (sel: OrgSelection) => void;
   onCreateNode: (parent: OrgNodeDto | null) => void;
   onRenameNode: (node: OrgNodeDto, nextName: string) => Promise<void>;
   onDeleteNode: (node: OrgNodeDto) => void;
+  onManageNodeAcl?: (node: OrgNodeDto) => void;
   onDropDocToOrg: (docId: string, targetOrgNodeId: string | null) => Promise<void>;
+  onForbiddenDrop?: (targetName: string) => void;
   onContextMenuNode?: (e: React.MouseEvent, node: OrgNodeDto) => void;
   renameRequest?: { nodeId: string; seq: number } | null;
 }
@@ -94,11 +100,15 @@ function OrgTreePanelImpl({
   allDocCount,
   unassignedDocCount,
   selectedOrg,
+  canCreateRootFolder = true,
+  canUploadUnassigned = true,
   onSelectOrg,
   onCreateNode,
   onRenameNode,
   onDeleteNode,
+  onManageNodeAcl,
   onDropDocToOrg,
+  onForbiddenDrop,
   onContextMenuNode,
   renameRequest,
 }: OrgTreePanelProps) {
@@ -108,7 +118,10 @@ function OrgTreePanelImpl({
   );
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
-  const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [dragOverState, setDragOverState] = useState<{
+    key: string;
+    state: 'allowed' | 'forbidden';
+  } | null>(null);
   const lastHandledRenameSeqRef = useRef<number>(0);
 
   useEffect(() => {
@@ -154,20 +167,31 @@ function OrgTreePanelImpl({
     return <Folder size={13} className="org-icon folder" />;
   };
 
-  const handleDragOver = (e: React.DragEvent, targetKey: string) => {
+  const handleDragOver = (e: React.DragEvent, targetKey: string, canWriteTarget: boolean) => {
     if (!e.dataTransfer.types.includes('application/x-office-doc-id')) return;
     e.preventDefault();
-    e.dataTransfer.dropEffect = 'move';
-    if (dragOverId !== targetKey) setDragOverId(targetKey);
+    e.dataTransfer.dropEffect = canWriteTarget ? 'move' : 'none';
+    const nextState: 'allowed' | 'forbidden' = canWriteTarget ? 'allowed' : 'forbidden';
+    if (dragOverState?.key !== targetKey || dragOverState.state !== nextState) {
+      setDragOverState({ key: targetKey, state: nextState });
+    }
   };
 
-  const handleDrop = (e: React.DragEvent, targetNodeId: string | null) => {
+  const handleDrop = (
+    e: React.DragEvent,
+    targetNodeId: string | null,
+    canWriteTarget: boolean,
+    targetLabel: string,
+  ) => {
     e.preventDefault();
-    setDragOverId(null);
+    setDragOverState(null);
     const docId = e.dataTransfer.getData('application/x-office-doc-id');
-    if (docId) {
-      void onDropDocToOrg(docId, targetNodeId);
+    if (!docId) return;
+    if (!canWriteTarget) {
+      onForbiddenDrop?.(targetLabel);
+      return;
     }
+    void onDropDocToOrg(docId, targetNodeId);
   };
 
   const renderTreeNodes = (parentId: string | null, depth: number) => {
@@ -179,12 +203,15 @@ function OrgTreePanelImpl({
       const hasChildren = children.length > 0;
       const isExpanded = expandedIds.has(node.id);
       const isSelected = selectedOrg === node.id;
-      const isDragOver = dragOverId === node.id;
+      const canWriteNode = node.canWrite !== false && !node.isTraverseOnly;
+      const canManageNode = node.canManage !== false && !node.isTraverseOnly;
+      const isReadOnlyNode = node.canWrite === false || node.isTraverseOnly === true;
+      const dropState = dragOverState?.key === node.id ? dragOverState.state : null;
 
       return (
         <div key={node.id} className="org-tree-branch">
           <div
-            className={`org-tree-row ${isSelected ? 'active' : ''} ${isDragOver ? 'drag-over' : ''}`}
+            className={`org-tree-row ${isSelected ? 'active' : ''} ${dropState === 'allowed' ? 'drag-over' : ''} ${dropState === 'forbidden' ? 'drag-forbidden' : ''}`}
             style={{ paddingLeft: 8 + depth * 14 }}
             onClick={() => {
               onSelectOrg(node.id);
@@ -198,12 +225,16 @@ function OrgTreePanelImpl({
               e.stopPropagation();
               onContextMenuNode(e, node);
             }}
-            onDragOver={(e) => handleDragOver(e, node.id)}
+            onDragOver={(e) => handleDragOver(e, node.id, canWriteNode)}
             onDragLeave={() => {
-              if (dragOverId === node.id) setDragOverId(null);
+              if (dragOverState?.key === node.id) setDragOverState(null);
             }}
-            onDrop={(e) => handleDrop(e, node.id)}
-            title={`${ORG_NODE_TYPE_LABELS[node.nodeType]}：${node.name}（共 ${node.totalDocCount} 份文档，支持拖拽文件到此归档）`}
+            onDrop={(e) => handleDrop(e, node.id, canWriteNode, node.name)}
+            title={
+              isReadOnlyNode
+                ? `${ORG_NODE_TYPE_LABELS[node.nodeType]}：${node.name}（只读权限 · 共 ${node.totalDocCount} 份可见文档）`
+                : `${ORG_NODE_TYPE_LABELS[node.nodeType]}：${node.name}（共 ${node.totalDocCount} 份文档，支持拖拽文件到此归档）`
+            }
           >
             <button
               type="button"
@@ -240,39 +271,61 @@ function OrgTreePanelImpl({
               <span className="org-node-name">{node.name}</span>
             )}
 
+            {isReadOnlyNode && (
+              <span className="org-readonly-lock" title="只读权限">
+                <Lock size={10} />
+              </span>
+            )}
+
             <span className="org-node-count">{node.totalDocCount}</span>
 
             <div className="org-node-actions" onClick={(e) => e.stopPropagation()}>
-              <button
-                type="button"
-                className="org-mini-btn"
-                title={`在「${node.name}」下新建子组织/目录`}
-                onClick={() => {
-                  setExpandedIds((prev) => new Set(prev).add(node.id));
-                  onCreateNode(node);
-                }}
-              >
-                <FolderPlus size={11} />
-              </button>
-              <button
-                type="button"
-                className="org-mini-btn"
-                title="重命名"
-                onClick={() => {
-                  setRenamingId(node.id);
-                  setRenameDraft(node.name);
-                }}
-              >
-                <Pencil size={11} />
-              </button>
-              <button
-                type="button"
-                className="org-mini-btn danger"
-                title="删除此节点（文档将自动保留）"
-                onClick={() => onDeleteNode(node)}
-              >
-                <Trash2 size={11} />
-              </button>
+              {onManageNodeAcl && !node.isTraverseOnly && (
+                <button
+                  type="button"
+                  className="org-mini-btn"
+                  title={canManageNode ? `管理「${node.name}」权限` : `查看「${node.name}」权限`}
+                  onClick={() => onManageNodeAcl(node)}
+                >
+                  <Shield size={11} />
+                </button>
+              )}
+              {canWriteNode && (
+                <button
+                  type="button"
+                  className="org-mini-btn"
+                  title={`在「${node.name}」下新建子组织/目录`}
+                  onClick={() => {
+                    setExpandedIds((prev) => new Set(prev).add(node.id));
+                    onCreateNode(node);
+                  }}
+                >
+                  <FolderPlus size={11} />
+                </button>
+              )}
+              {canManageNode && (
+                <button
+                  type="button"
+                  className="org-mini-btn"
+                  title="重命名"
+                  onClick={() => {
+                    setRenamingId(node.id);
+                    setRenameDraft(node.name);
+                  }}
+                >
+                  <Pencil size={11} />
+                </button>
+              )}
+              {canManageNode && (
+                <button
+                  type="button"
+                  className="org-mini-btn danger"
+                  title="删除此节点（文档将自动保留）"
+                  onClick={() => onDeleteNode(node)}
+                >
+                  <Trash2 size={11} />
+                </button>
+              )}
             </div>
           </div>
 
@@ -293,17 +346,19 @@ function OrgTreePanelImpl({
           {collapsedPanel ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
           <span>组织架构</span>
         </button>
-        <button
-          type="button"
-          className="org-add-root-btn"
-          title="新建一级部门"
-          onClick={() => {
-            setCollapsedPanel(false);
-            onCreateNode(null);
-          }}
-        >
-          <Plus size={12} /> 部门
-        </button>
+        {canCreateRootFolder && (
+          <button
+            type="button"
+            className="org-add-root-btn"
+            title="新建一级部门"
+            onClick={() => {
+              setCollapsedPanel(false);
+              onCreateNode(null);
+            }}
+          >
+            <Plus size={12} /> 部门
+          </button>
+        )}
       </div>
 
       {!collapsedPanel && (
@@ -318,17 +373,26 @@ function OrgTreePanelImpl({
           </div>
 
           <div
-            className={`org-tree-row root-shortcut ${selectedOrg === 'unassigned' ? 'active' : ''} ${dragOverId === 'unassigned' ? 'drag-over' : ''}`}
+            className={`org-tree-row root-shortcut ${selectedOrg === 'unassigned' ? 'active' : ''} ${dragOverState?.key === 'unassigned' && dragOverState.state === 'allowed' ? 'drag-over' : ''} ${dragOverState?.key === 'unassigned' && dragOverState.state === 'forbidden' ? 'drag-forbidden' : ''}`}
             onClick={() => onSelectOrg('unassigned')}
-            onDragOver={(e) => handleDragOver(e, 'unassigned')}
+            onDragOver={(e) => handleDragOver(e, 'unassigned', canUploadUnassigned)}
             onDragLeave={() => {
-              if (dragOverId === 'unassigned') setDragOverId(null);
+              if (dragOverState?.key === 'unassigned') setDragOverState(null);
             }}
-            onDrop={(e) => handleDrop(e, null)}
-            title="尚未分配到具体部门或小组的文档（拖拽文件至此可移出组织）"
+            onDrop={(e) => handleDrop(e, null, canUploadUnassigned, '未归类文档')}
+            title={
+              canUploadUnassigned
+                ? '尚未分配到具体部门或小组的文档（拖拽文件至此可移出组织）'
+                : '尚未分配到具体部门或小组的文档（当前身份为只读）'
+            }
           >
             <Inbox size={13} className="org-icon unassigned" />
             <span className="org-node-name">未归类文档</span>
+            {!canUploadUnassigned && (
+              <span className="org-readonly-lock" title="只读权限">
+                <Lock size={10} />
+              </span>
+            )}
             <span className="org-node-count">{unassignedDocCount}</span>
           </div>
 
@@ -337,7 +401,9 @@ function OrgTreePanelImpl({
           {renderTreeNodes(null, 0)}
 
           {nodes.length === 0 && (
-            <div className="org-empty-hint">点击右上角「+ 部门」搭建组织架构</div>
+            <div className="org-empty-hint">
+              {canCreateRootFolder ? '点击右上角「+ 部门」搭建组织架构' : '暂无可见组织架构'}
+            </div>
           )}
         </div>
       )}

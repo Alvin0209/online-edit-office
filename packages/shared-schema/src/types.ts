@@ -12,8 +12,46 @@ export interface OrgNodeDto {
   sortOrder: number;
   directDocCount: number;
   totalDocCount: number;
+  /** Effective role of the requesting user on this org node (`null` when traverse-only). */
+  myRole?: DocRole | null;
+  /** True when the requesting user can upload/create/move documents into this folder. */
+  canWrite?: boolean;
+  /** Alias of `canWrite` for Drive upload ergonomics. */
+  canUpload?: boolean;
+  /** True when the requesting user can manage folder ACLs, rename, or delete this node. */
+  canManage?: boolean;
+  /** True when shown solely as an ancestor breadcrumb leading to a permitted descendant. */
+  isTraverseOnly?: boolean;
+  /** True when `myRole` is inherited from an ancestor org node rather than set directly. */
+  roleInherited?: boolean;
+  inheritedFromId?: string | null;
+  inheritedFromName?: string | null;
+  /** Count of visible direct child org nodes/folders. */
+  childFolderCount?: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface OrgNodeAclEntryDto {
+  userId: string;
+  role: DocRole;
+  name: string;
+  email: string;
+  avatarColor: string;
+  source: 'direct' | 'inherited';
+  inheritedFromId?: string | null;
+  inheritedFromName?: string | null;
+}
+
+export interface OrgNodeAclResponseDto {
+  nodeId: string;
+  nodeName: string;
+  myRole: DocRole;
+  canManage: boolean;
+  inherited: boolean;
+  sourceNodeId?: string | null;
+  sourceNodeName?: string | null;
+  entries: OrgNodeAclEntryDto[];
 }
 
 export type SnapshotKind =

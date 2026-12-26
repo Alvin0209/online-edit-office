@@ -18,6 +18,7 @@ import { IndexeddbPersistence } from 'y-indexeddb';
 import * as Y from 'yjs';
 import {
   AlertTriangle,
+  ArrowLeft,
   Building2,
   CheckCircle2,
   CloudOff,
@@ -103,6 +104,8 @@ interface CollaborativeWorkspaceProps {
   workspaceUsers?: WorkspaceUser[];
   sidebarCollapsed?: boolean;
   onToggleSidebar?: () => void;
+  onBackToDrive?: (folderId?: string | null) => void;
+  onOpenDocAcl?: () => void;
   onCopyShareLink?: (docId: string, title: string) => void;
   onNotify?: (msg: string, tone?: ToastTone) => void;
   onEpochReloadRequired: (notice: string) => void;
@@ -126,6 +129,8 @@ function CollaborativeWorkspaceImpl({
   workspaceUsers = [],
   sidebarCollapsed = false,
   onToggleSidebar,
+  onBackToDrive,
+  onOpenDocAcl,
   onCopyShareLink,
   onNotify,
   onEpochReloadRequired,
@@ -829,6 +834,17 @@ function CollaborativeWorkspaceImpl({
       {/* 单行高质感顶部协同状态栏 */}
       <header className="doc-topbar">
         <div className="doc-title-group">
+          {onBackToDrive && (
+            <button
+              type="button"
+              className="back-to-drive-btn"
+              onClick={() => onBackToDrive(docMeta.parentFolderId ?? null)}
+              title="返回文件空间管理目录与文档"
+            >
+              <ArrowLeft size={14} />
+              <span>文件空间</span>
+            </button>
+          )}
           {onToggleSidebar && (
             <button
               type="button"
@@ -1059,7 +1075,8 @@ function CollaborativeWorkspaceImpl({
                   role="menuitem"
                   onClick={() => {
                     setMoreMenuOpen(false);
-                    setShowAcl(true);
+                    if (onOpenDocAcl) onOpenDocAcl();
+                    else setShowAcl(true);
                   }}
                 >
                   <Shield size={14} />
@@ -1441,6 +1458,8 @@ function CollaborativeWorkspaceImpl({
           docTitle={titleDraft}
           currentUserId={user.id}
           isOwner={role === 'owner'}
+          workspaceUsers={workspaceUsers}
+          onChanged={onDocMetaChanged}
           onClose={() => setShowAcl(false)}
         />
       )}

@@ -7,6 +7,7 @@ import './styles/excel-polish.css';
 import './styles/word-polish.css';
 import './styles/ppt-polish.css';
 import './styles/pdf-polish.css';
+import './styles/drive.css';
 
 const StandalonePreviewPage = lazy(() =>
   import('./components/StandalonePreviewPage').then((m) => ({

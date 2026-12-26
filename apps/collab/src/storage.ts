@@ -88,7 +88,42 @@ export class CollabStorage {
       `SELECT role FROM doc_acl WHERE doc_id = $1 AND user_id = $2`,
       [docId, userId],
     );
-    return res.rows[0]?.role ?? null;
+    if (res.rows[0]?.role) {
+      return res.rows[0].role;
+    }
+
+    try {
+      const folderRes = await this.pool.query<{ role: string }>(
+        `WITH RECURSIVE chain AS (
+           SELECT n.id, n.parent_id, 0 AS depth, ARRAY[n.id] AS visited
+             FROM documents d
+             JOIN org_nodes n ON n.id = d.parent_folder_id
+            WHERE d.id = $1 AND d.deleted_at IS NULL
+           UNION ALL
+           SELECT p.id, p.parent_id, c.depth + 1, c.visited || p.id
+             FROM chain c
+             JOIN org_nodes p ON p.id = c.parent_id
+            WHERE NOT (p.id = ANY(c.visited))
+         ),
+         nearest_scope AS (
+           SELECT c.id
+             FROM chain c
+            WHERE EXISTS (SELECT 1 FROM org_node_acl a WHERE a.org_node_id = c.id)
+            ORDER BY c.depth ASC
+            LIMIT 1
+         )
+         SELECT a.role
+           FROM nearest_scope s
+           JOIN org_node_acl a ON a.org_node_id = s.id AND a.user_id = $2`,
+        [docId, userId],
+      );
+      return folderRes.rows[0]?.role ?? null;
+    } catch (err: unknown) {
+      if ((err as { code?: string })?.code === '42P01') {
+        return null;
+      }
+      throw err;
+    }
   }
 
   private async downloadS3Buffer(objectKey: string): Promise<Buffer> {

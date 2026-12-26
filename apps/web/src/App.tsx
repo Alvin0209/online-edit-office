@@ -14,6 +14,7 @@ import {
   FolderInput,
   FolderOpen,
   FolderPlus,
+  HardDrive,
   LayoutTemplate,
   Link2,
   Moon,
@@ -24,6 +25,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Shield,
   ShieldCheck,
   Square,
   Star,
@@ -43,8 +45,12 @@ import {
 import type { BatchCreatedDoc } from './components/BatchUploadModal';
 import { CollaborativeWorkspace } from './components/CollaborativeWorkspace';
 import { ContextMenu, type ContextMenuItem } from './components/ContextMenu';
+import { FileDrivePage } from './components/FileDrivePage';
 import type { MoveConflictState } from './components/MoveDocModal';
 
+const AclModal = lazy(() =>
+  import('./components/AclModal').then((m) => ({ default: m.AclModal })),
+);
 const BatchUploadModal = lazy(() =>
   import('./components/BatchUploadModal').then((m) => ({ default: m.BatchUploadModal })),
 );
@@ -59,6 +65,9 @@ const CreateDocModal = lazy(() =>
 );
 const ExcelTemplatesModal = lazy(() =>
   import('./components/ExcelTemplatesModal').then((m) => ({ default: m.ExcelTemplatesModal })),
+);
+const FolderAclModal = lazy(() =>
+  import('./components/FolderAclModal').then((m) => ({ default: m.FolderAclModal })),
 );
 const MoveDocModal = lazy(() =>
   import('./components/MoveDocModal').then((m) => ({ default: m.MoveDocModal })),
@@ -76,43 +85,100 @@ import { DOC_TYPE_LABELS, DOC_TYPE_SHORT_LABELS, ROLE_LABELS, formatRelativeTime
 
 type FilterTab = 'all' | 'starred' | DocType;
 type SortKey = 'updated' | 'title' | 'created';
+type ViewMode = 'drive' | 'workspace';
 
-function readDocIdFromUrl(): string | null {
-  if (typeof window === 'undefined') return null;
-  const params = new URLSearchParams(window.location.search);
-  return params.get('doc');
+interface UrlRouteState {
+  viewMode: ViewMode;
+  docId: string | null;
+  folder: OrgSelection;
 }
 
-function writeDocIdToUrl(docId: string | null, replace = false): void {
+function readRouteFromUrl(): UrlRouteState {
+  if (typeof window === 'undefined') {
+    return { viewMode: 'drive', docId: null, folder: 'all' };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const docId = params.get('doc');
+  const viewParam = params.get('view');
+  const folderParam = params.get('folder');
+  const folder: OrgSelection =
+    folderParam === 'unassigned'
+      ? 'unassigned'
+      : folderParam && folderParam !== 'all'
+        ? folderParam
+        : 'all';
+  if (docId) {
+    return { viewMode: 'workspace', docId, folder };
+  }
+  if (viewParam === 'workspace') {
+    return { viewMode: 'workspace', docId: null, folder };
+  }
+  return { viewMode: 'drive', docId: null, folder };
+}
+
+function writeRouteToUrl(
+  next: { viewMode: ViewMode; docId?: string | null; folder?: OrgSelection },
+  replace = false,
+): void {
   if (typeof window === 'undefined') return;
   const url = new URL(window.location.href);
-  if (docId) url.searchParams.set('doc', docId);
-  else url.searchParams.delete('doc');
+  if (next.viewMode === 'workspace') {
+    url.searchParams.delete('folder');
+    if (next.docId) {
+      url.searchParams.set('doc', next.docId);
+      url.searchParams.delete('view');
+    } else {
+      url.searchParams.delete('doc');
+      url.searchParams.set('view', 'workspace');
+    }
+  } else {
+    url.searchParams.delete('doc');
+    url.searchParams.set('view', 'drive');
+    if (next.folder && next.folder !== 'all') {
+      url.searchParams.set('folder', next.folder);
+    } else {
+      url.searchParams.delete('folder');
+    }
+  }
   if (url.toString() === window.location.href) return;
-  if (replace) window.history.replaceState({ docId }, '', url.toString());
-  else window.history.pushState({ docId }, '', url.toString());
+  if (replace) window.history.replaceState(next, '', url.toString());
+  else window.history.pushState(next, '', url.toString());
 }
 
 export function App() {
+  const initialRoute = useMemo(() => readRouteFromUrl(), []);
+  const [viewMode, setViewMode] = useState<ViewMode>(initialRoute.viewMode);
   const [users, setUsers] = useState<WorkspaceUser[]>([]);
   const [currentUserId, setCurrentUserId] = useState<string>(
     () => localStorage.getItem('office_demo_user') ?? '11111111-1111-4111-8111-111111111111',
   );
   const [scope, setScope] = useState<'active' | 'trash'>('active');
-  const [selectedOrg, setSelectedOrg] = useState<OrgSelection>('all');
+  const [selectedOrg, setSelectedOrg] = useState<OrgSelection>(initialRoute.folder);
+  const [includeSubtree, setIncludeSubtree] = useState<boolean>(true);
   const [orgNodes, setOrgNodes] = useState<OrgNodeDto[]>([]);
   const [allOrgDocCount, setAllOrgDocCount] = useState(0);
   const [unassignedDocCount, setUnassignedDocCount] = useState(0);
+  const [canCreateRootFolder, setCanCreateRootFolder] = useState(true);
+  const [canUploadUnassigned, setCanUploadUnassigned] = useState(true);
   const [filterTab, setFilterTab] = useState<FilterTab>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [docs, setDocs] = useState<DocListItem[]>([]);
-  const [selectedDocId, setSelectedDocId] = useState<string | null>(() => readDocIdFromUrl());
+  const [selectedDocId, setSelectedDocId] = useState<string | null>(initialRoute.docId);
   const [activeSession, setActiveSession] = useState<OpenDocResponse | null>(null);
   const [demoResetKey, setDemoResetKey] = useState(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [backendError, setBackendError] = useState<string | null>(null);
   const [orgRenameReq, setOrgRenameReq] = useState<{ nodeId: string; seq: number } | null>(null);
+  const [folderAclTarget, setFolderAclTarget] = useState<OrgNodeDto | null>(null);
+  const [docAclTarget, setDocAclTarget] = useState<{
+    docId: string;
+    docTitle: string;
+    isOwner: boolean;
+  } | null>(null);
+  const [createDefaultFolderOverride, setCreateDefaultFolderOverride] = useState<
+    string | null | undefined
+  >(undefined);
 
   // Commercial Workspace UX: Theme, Resizable & Collapsible Sidebar, Sort, Command Palette, Context Menu
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
@@ -277,16 +343,76 @@ export function App() {
     return () => window.removeEventListener('keydown', onAppKeyDown);
   }, []);
 
-  const loadOrgNodes = useCallback(async (uid: string) => {
-    try {
-      const res = await api.listOrgNodes(uid);
-      setOrgNodes(res.nodes);
-      setAllOrgDocCount(res.allDocCount);
-      setUnassignedDocCount(res.unassignedDocCount);
-    } catch (err) {
-      console.warn('[org-nodes] load failed:', err);
+  const viewModeRef = useRef(viewMode);
+  viewModeRef.current = viewMode;
+  const selectedOrgRef = useRef(selectedOrg);
+  selectedOrgRef.current = selectedOrg;
+
+  const navigateToDrive = useCallback(
+    (folder?: OrgSelection, opts?: { replace?: boolean; skipHistory?: boolean }) => {
+      if (selectedDocRef.current) {
+        window.dispatchEvent(new CustomEvent('office:flush-pending'));
+      }
+      const nextFolder = folder !== undefined ? folder : selectedOrgRef.current;
+      setViewMode('drive');
+      if (folder !== undefined) {
+        setSelectedOrg(folder);
+      }
+      if (!opts?.skipHistory) {
+        writeRouteToUrl({ viewMode: 'drive', folder: nextFolder }, opts?.replace ?? false);
+      }
+    },
+    [],
+  );
+
+  const navigateToWorkspace = useCallback(
+    (opts?: { replace?: boolean; skipHistory?: boolean }) => {
+      setViewMode('workspace');
+      if (!opts?.skipHistory) {
+        writeRouteToUrl(
+          { viewMode: 'workspace', docId: selectedDocRef.current },
+          opts?.replace ?? false,
+        );
+      }
+    },
+    [],
+  );
+
+  const handleSelectOrg = useCallback((sel: OrgSelection) => {
+    setSelectedOrg(sel);
+    setCheckedDocIds(new Set());
+    if (viewModeRef.current === 'drive') {
+      writeRouteToUrl({ viewMode: 'drive', folder: sel }, false);
     }
   }, []);
+
+  const loadOrgNodes = useCallback(
+    async (uid: string) => {
+      try {
+        const res = await api.listOrgNodes(uid);
+        setOrgNodes(res.nodes);
+        setAllOrgDocCount(res.allDocCount);
+        setUnassignedDocCount(res.unassignedDocCount);
+        setCanCreateRootFolder(res.canCreateRootFolder !== false);
+        setCanUploadUnassigned(res.canUploadUnassigned !== false);
+        const curSel = selectedOrgRef.current;
+        if (
+          curSel !== 'all' &&
+          curSel !== 'unassigned' &&
+          !res.nodes.some((n) => n.id === curSel)
+        ) {
+          setSelectedOrg('all');
+          if (viewModeRef.current === 'drive') {
+            writeRouteToUrl({ viewMode: 'drive', folder: 'all' }, true);
+            pushToast('当前身份无权访问原目录，已自动返回全部空间', 'info');
+          }
+        }
+      } catch (err) {
+        console.warn('[org-nodes] load failed:', err);
+      }
+    },
+    [pushToast],
+  );
 
   const loadDocs = useCallback(
     async (
@@ -296,12 +422,19 @@ export function App() {
         filter?: FilterTab;
         q?: string;
         org?: OrgSelection;
+        includeSubtree?: boolean;
       },
     ) => {
       const targetScope = opts?.scope ?? scope;
       const targetFilter = opts?.filter ?? filterTab;
       const targetQuery = opts?.q ?? searchQuery;
       const targetOrg = opts?.org ?? selectedOrg;
+      const targetSubtree =
+        opts?.includeSubtree !== undefined
+          ? opts.includeSubtree
+          : viewModeRef.current === 'drive'
+            ? includeSubtree
+            : true;
       const res = await api.listDocs(uid, {
         scope: targetScope,
         docType:
@@ -309,11 +442,12 @@ export function App() {
         starred: targetFilter === 'starred',
         q: targetQuery,
         orgNodeId: targetScope === 'active' && targetOrg !== 'all' ? targetOrg : undefined,
+        includeSubtree: targetSubtree,
       });
       setDocs(res.documents);
       return res.documents;
     },
-    [scope, filterTab, searchQuery, selectedOrg],
+    [scope, filterTab, searchQuery, selectedOrg, includeSubtree],
   );
 
   const refreshSidebarAll = useCallback(
@@ -324,6 +458,7 @@ export function App() {
         filter?: FilterTab;
         q?: string;
         org?: OrgSelection;
+        includeSubtree?: boolean;
       },
     ) => {
       const [list] = await Promise.all([loadDocs(uid, opts), loadOrgNodes(uid)]);
@@ -334,12 +469,15 @@ export function App() {
 
   const openSeqRef = useRef(0);
   const openDocument = useCallback(
-    async (uid: string, docId: string, opts?: { skipHistory?: boolean }) => {
+    async (uid: string, docId: string, opts?: { skipHistory?: boolean; enterWorkspace?: boolean }) => {
       // Flush any debounced local edits in the currently mounted editor before switching docs
       if (selectedDocRef.current && selectedDocRef.current !== docId) {
         window.dispatchEvent(new CustomEvent('office:flush-pending'));
       }
       const seq = ++openSeqRef.current;
+      if (opts?.enterWorkspace) {
+        setViewMode('workspace');
+      }
       setLoading(true);
       try {
         const session = await api.openDoc(uid, docId);
@@ -347,11 +485,24 @@ export function App() {
         setActiveSession(session);
         setSelectedDocId(docId);
         if (!opts?.skipHistory) {
-          writeDocIdToUrl(docId, false);
+          writeRouteToUrl({ viewMode: 'workspace', docId }, false);
         }
       } catch (err) {
         if (seq === openSeqRef.current) {
-          setGlobalBanner(`打开文档失败：${(err as Error).message}`);
+          if (err instanceof ApiError && (err.statusCode === 403 || err.statusCode === 404)) {
+            setActiveSession(null);
+            setSelectedDocId(null);
+            setViewMode('drive');
+            writeRouteToUrl({ viewMode: 'drive', folder: 'all' }, true);
+            pushToast(
+              err.statusCode === 403
+                ? '当前身份无权访问该文档，已自动返回文件空间'
+                : '该文档不存在或已被移除，已返回文件空间',
+              'warning',
+            );
+          } else {
+            setGlobalBanner(`打开文档失败：${(err as Error).message}`);
+          }
         }
       } finally {
         if (seq === openSeqRef.current) {
@@ -359,7 +510,7 @@ export function App() {
         }
       }
     },
-    [setGlobalBanner],
+    [pushToast, setGlobalBanner],
   );
 
   // Real-time multi-tab / multi-user workspace SSE sync (org tree, doc moves, renames, deletes)
@@ -405,7 +556,7 @@ export function App() {
           }
         }
         if (isRemote) scheduleRefresh();
-      } else if (ev.type === 'org.changed') {
+      } else if (ev.type === 'org.changed' || ev.type === 'org.acl.changed') {
         if (isRemote) {
           scheduleRefresh();
           if (ev.action === 'deleted' && ev.nodeName) {
@@ -429,22 +580,27 @@ export function App() {
     };
   }, [pushToast]);
 
-  // Sync browser Back/Forward navigation with active document
+  // Sync browser Back/Forward navigation with Drive folder and active Workspace document
   useEffect(() => {
     const onPopState = () => {
-      const targetId = readDocIdFromUrl();
-      if (targetId && targetId !== selectedDocId) {
-        void openDocument(currentUserId, targetId, { skipHistory: true });
+      const route = readRouteFromUrl();
+      setViewMode(route.viewMode);
+      if (route.viewMode === 'drive') {
+        setSelectedOrg(route.folder);
+      } else if (route.docId && route.docId !== selectedDocRef.current) {
+        void openDocument(currentUserRef.current, route.docId, { skipHistory: true });
       }
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [currentUserId, selectedDocId, openDocument]);
+  }, [openDocument]);
 
   const handleCopyShareLink = useCallback(
     (docId: string, title: string) => {
       const url = new URL(window.location.href);
       url.searchParams.set('doc', docId);
+      url.searchParams.delete('view');
+      url.searchParams.delete('folder');
       url.searchParams.delete('perf');
       const link = url.toString();
       if (navigator.clipboard?.writeText) {
@@ -485,20 +641,39 @@ export function App() {
 
   useEffect(() => {
     localStorage.setItem('office_demo_user', currentUserId);
-    // If user identity switched while viewing Trash, never leave previous user's session mounted
-    if (scope === 'trash' && activeSessionRef.current && activeSessionRef.current.user.id !== currentUserId) {
+    // If user identity switched while viewing Trash in Workspace, never leave previous user's session mounted
+    if (
+      viewMode === 'workspace' &&
+      scope === 'trash' &&
+      activeSessionRef.current &&
+      activeSessionRef.current.user.id !== currentUserId
+    ) {
       const openId = activeSessionRef.current.document.id;
       setActiveSession(null);
       void openDocument(currentUserId, openId, { skipHistory: true });
     }
     let cancelled = false;
     const timer = setTimeout(() => {
-      loadDocs(currentUserId, { scope, filter: filterTab, q: searchQuery, org: selectedOrg })
+      loadDocs(currentUserId, {
+        scope,
+        filter: filterTab,
+        q: searchQuery,
+        org: selectedOrg,
+        includeSubtree: viewMode === 'drive' ? includeSubtree : true,
+      })
         .then((list) => {
           if (cancelled || scope === 'trash') {
             return;
           }
-          const desiredDocId = selectedDocRef.current ?? readDocIdFromUrl();
+          // In File Drive mode, never auto-open list[0] — stay cleanly in File Drive!
+          if (viewMode === 'drive') {
+            if (activeSessionRef.current && activeSessionRef.current.user.id !== currentUserId) {
+              setActiveSession(null);
+              setSelectedDocId(null);
+            }
+            return;
+          }
+          const desiredDocId = selectedDocRef.current ?? readRouteFromUrl().docId;
           const curSession = activeSessionRef.current;
           if (desiredDocId && list.some((d) => d.id === desiredDocId)) {
             if (curSession?.user.id !== currentUserId || curSession?.document.id !== desiredDocId) {
@@ -522,7 +697,7 @@ export function App() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [currentUserId, scope, filterTab, searchQuery, selectedOrg]);
+  }, [currentUserId, scope, filterTab, searchQuery, selectedOrg, viewMode, includeSubtree]);
 
   const handleCreateSubmit = async (payload: {
     title: string;
@@ -536,6 +711,7 @@ export function App() {
     try {
       const created = await api.createDoc(currentUserId, payload);
       setCreateModalType(null);
+      setCreateDefaultFolderOverride(undefined);
       setExcelTemplatesOpen(false);
       setScope('active');
       setFilterTab('all');
@@ -543,7 +719,7 @@ export function App() {
       const nextOrg: OrgSelection = created.parentFolderId ?? (selectedOrg === 'unassigned' ? 'unassigned' : 'all');
       setSelectedOrg(nextOrg);
       await refreshSidebarAll(currentUserId, { scope: 'active', filter: 'all', q: '', org: nextOrg });
-      await openDocument(currentUserId, created.id);
+      await openDocument(currentUserId, created.id, { enterWorkspace: true });
       setGlobalBanner(
         created.importSummary
           ? `已创建${DOC_TYPE_LABELS[created.docType]}「${created.title}」（${created.importSummary}）`
@@ -712,10 +888,7 @@ export function App() {
           ? activeSession.document.parentFolderId
           : undefined;
     try {
-      const res = await api.updateDoc(currentUserId, docId, {
-        parentFolderId: targetNodeId,
-        ...(expectedParentFolderId !== undefined ? { expectedParentFolderId } : {}),
-      });
+      const res = await api.moveDoc(currentUserId, docId, targetNodeId, expectedParentFolderId);
       const targetName =
         res.orgPath && res.orgPath.length > 0
           ? res.orgPath.join(' / ')
@@ -792,11 +965,80 @@ export function App() {
     }
   };
 
+  const handleRenameDocDirect = async (docId: string, nextTitle: string) => {
+    const trimmed = nextTitle.trim();
+    if (!trimmed) return;
+    try {
+      await api.updateDoc(currentUserId, docId, { title: trimmed });
+      await loadDocs(currentUserId);
+      if (selectedDocId === docId && viewMode === 'workspace') {
+        await openDocument(currentUserId, docId, { skipHistory: true });
+      }
+      pushToast(`已将文档重命名为「${trimmed}」`, 'success');
+    } catch (err) {
+      setGlobalBanner(`重命名文档失败：${(err as Error).message}`);
+    }
+  };
+
+  const handleBatchDeleteDocs = async (targetDocs: DocListItem[]) => {
+    if (targetDocs.length === 0) return;
+    let deletedCount = 0;
+    for (const d of targetDocs) {
+      try {
+        await api.deleteDoc(currentUserId, d.id);
+        deletedCount++;
+        if (selectedDocId === d.id) {
+          setActiveSession(null);
+          setSelectedDocId(null);
+        }
+      } catch (err) {
+        pushToast(`删除「${d.title}」失败：${(err as Error).message}`, 'error');
+      }
+    }
+    if (deletedCount > 0) {
+      await refreshSidebarAll(currentUserId);
+      pushToast(`已将 ${deletedCount} 份文档移入回收站`, 'warning');
+    }
+  };
+
+  const handleResetDemo = async () => {
+    try {
+      // Unmount active workspace FIRST so LocalBroadcastProvider.destroy()
+      // cannot overwrite freshly reset IndexedDB state on teardown!
+      setActiveSession(null);
+      setSelectedDocId(null);
+      await new Promise((r) => setTimeout(r, 30));
+      await resetDemoWorkspace();
+      setDemoResetKey((k) => k + 1);
+      setSelectedOrg('all');
+      setScope('active');
+      setFilterTab('all');
+      setSearchQuery('');
+      const fresh = await refreshSidebarAll(currentUserId, {
+        scope: 'active',
+        filter: 'all',
+        q: '',
+        org: 'all',
+      });
+      if (viewModeRef.current === 'workspace' && fresh[0]) {
+        await openDocument(currentUserId, fresh[0].id, { skipHistory: true });
+        writeRouteToUrl({ viewMode: 'workspace', docId: fresh[0].id }, true);
+      } else {
+        writeRouteToUrl({ viewMode: 'drive', folder: 'all' }, true);
+      }
+      pushToast('演示工作区已重置为初始示例数据', 'success');
+    } catch (err) {
+      pushToast(`重置演示数据失败：${(err as Error).message}`, 'error');
+    }
+  };
+
   const handleSidebarDuplicate = async (doc: DocListItem) => {
     try {
       const copy = await api.duplicateDoc(currentUserId, doc.id);
       await refreshSidebarAll(currentUserId);
-      await openDocument(currentUserId, copy.id);
+      if (viewModeRef.current === 'workspace') {
+        await openDocument(currentUserId, copy.id);
+      }
       setGlobalBanner(`已复制生成「${copy.title}」`);
     } catch (err) {
       setGlobalBanner(`复制文档失败：${(err as Error).message}`);
@@ -867,11 +1109,11 @@ export function App() {
 
   const handleDocDeletedFromEditor = useCallback(
     (deletedId: string) => {
-      setGlobalBanner('文档已移入回收站，可在左侧回收站随时恢复。');
+      setGlobalBanner('文档已移入回收站，可在回收站中随时恢复。');
       if (selectedDocId === deletedId) {
         setActiveSession(null);
         setSelectedDocId(null);
-        writeDocIdToUrl(null, true);
+        writeRouteToUrl({ viewMode: viewModeRef.current, docId: null, folder: selectedOrgRef.current }, true);
       }
       void refreshSidebarAll(currentUserId);
     },
@@ -898,99 +1140,188 @@ export function App() {
   };
 
   return (
-    <div className={`app-shell ${resizingSidebar ? 'resizing-sidebar' : ''}`}>
-      {/* 左侧全家桶文档导航栏（支持一键折叠沉浸全屏 + 拖拽调宽） */}
-      {!sidebarCollapsed && (
-        <aside className="sidebar" style={{ width: sidebarWidth }}>
-          <div className="brand-header">
-            <div className="brand-logo">
-              <ShieldCheck size={20} />
-              <span>云协办公</span>
-            </div>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <button
-                type="button"
-                className="sidebar-header-icon-btn"
-                onClick={() => setCommandPaletteOpen(true)}
-                title="全局极速搜索与命令面板（Ctrl+K）"
-              >
-                <Command size={13} />
-              </button>
-              <button
-                type="button"
-                className="sidebar-header-icon-btn"
-                onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-                title={theme === 'dark' ? '切换明亮浅色主题' : '切换护眼深色主题'}
-              >
-                {theme === 'dark' ? <Sun size={13} /> : <Moon size={13} />}
-              </button>
-              <button
-                type="button"
-                className="sidebar-header-icon-btn"
-                onClick={() => setSidebarCollapsed(true)}
-                title="收起侧边栏进入沉浸编辑（Ctrl+\\）"
-              >
-                <PanelLeft size={13} />
-              </button>
-            </div>
-          </div>
+    <>
+      {viewMode === 'drive' ? (
+        <FileDrivePage
+          users={users}
+          currentUserId={currentUserId}
+          onSwitchUser={(uid) => setCurrentUserId(uid)}
+          theme={theme}
+          onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+          orgNodes={orgNodes}
+          allOrgDocCount={allOrgDocCount}
+          unassignedDocCount={unassignedDocCount}
+          canCreateRootFolder={canCreateRootFolder}
+          canUploadUnassigned={canUploadUnassigned}
+          selectedOrg={selectedOrg}
+          onSelectOrg={handleSelectOrg}
+          scope={scope}
+          onChangeScope={(s) => setScope(s)}
+          filterTab={filterTab}
+          onChangeFilterTab={(tab) => setFilterTab(tab)}
+          includeSubtree={includeSubtree}
+          onChangeIncludeSubtree={setIncludeSubtree}
+          searchQuery={searchQuery}
+          onChangeSearchQuery={setSearchQuery}
+          docs={docs}
+          loading={loading}
+          backendError={backendError}
+          hasActiveEditorSession={Boolean(activeSession)}
+          onSwitchToWorkspace={() => navigateToWorkspace()}
+          onOpenDoc={(docId) => void openDocument(currentUserId, docId, { enterWorkspace: true })}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+          onCreateDoc={(docType, targetFolderId) => {
+            setCreateDefaultFolderOverride(targetFolderId);
+            setCreateModalType(docType);
+          }}
+          onOpenExcelTemplates={(targetFolderId) => {
+            setCreateDefaultFolderOverride(targetFolderId);
+            setExcelTemplatesOpen(true);
+          }}
+          onCreateOrgNode={(parent) => setOrgCreateParent({ open: true, parent })}
+          onRenameOrgNode={handleRenameOrgNode}
+          onDeleteOrgNode={(node) => setConfirmTarget({ mode: 'delete_org_node', node })}
+          onManageFolderAcl={(node) => setFolderAclTarget(node)}
+          onManageDocAcl={(doc) =>
+            setDocAclTarget({
+              docId: doc.id,
+              docTitle: doc.title,
+              isOwner: doc.role === 'owner',
+            })
+          }
+          onDropDocToOrg={handleDropDocToOrg}
+          onRequestMoveDocs={(targetDocs) => {
+            if (targetDocs.length === 0) return;
+            const expectedParentFolders: Record<string, string | null> = {};
+            for (const d of targetDocs) {
+              expectedParentFolders[d.id] = d.parentFolderId ?? null;
+            }
+            setMoveTarget({
+              docIds: targetDocs.map((d) => d.id),
+              title:
+                targetDocs.length === 1
+                  ? `移动「${targetDocs[0].title}」`
+                  : `批量移动 ${targetDocs.length} 份文档`,
+              subtitle: '选择目标部门、小组或子目录完成组织归档',
+              initialNodeId: targetDocs[0].parentFolderId ?? activeOrgNodeId,
+              expectedParentFolders,
+            });
+          }}
+          onRenameDoc={handleRenameDocDirect}
+          onToggleStarDoc={handleSidebarStar}
+          onDuplicateDoc={handleSidebarDuplicate}
+          onDeleteDoc={(doc) => setConfirmTarget({ mode: 'soft_delete', doc })}
+          onBatchDeleteDocs={handleBatchDeleteDocs}
+          onRecoverDoc={handleRecoverDoc}
+          onPermanentDeleteDoc={(doc) => setConfirmTarget({ mode: 'permanent_delete', doc })}
+          onCopyShareLink={handleCopyShareLink}
+          onRefreshAll={async () => {
+            await refreshSidebarAll(currentUserId);
+          }}
+          onRetryConnection={() => {
+            void loadUsers();
+            void refreshSidebarAll(currentUserId);
+          }}
+          onResetDemo={IS_DEMO_MODE ? handleResetDemo : undefined}
+          onNotify={(msg, tone) => pushToast(msg, tone)}
+        />
+      ) : (
+        <div className={`app-shell ${resizingSidebar ? 'resizing-sidebar' : ''}`}>
+          {/* 左侧全家桶文档导航栏（支持一键折叠沉浸全屏 + 拖拽调宽） */}
+          {!sidebarCollapsed && (
+            <aside className="sidebar" style={{ width: sidebarWidth }}>
+              <div className="brand-header">
+                <div className="brand-logo">
+                  <ShieldCheck size={20} />
+                  <span>云协办公</span>
+                </div>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <button
+                    type="button"
+                    className="sidebar-header-icon-btn"
+                    onClick={() => setCommandPaletteOpen(true)}
+                    title="全局极速搜索与命令面板（Ctrl+K）"
+                  >
+                    <Command size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="sidebar-header-icon-btn"
+                    onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+                    title={theme === 'dark' ? '切换明亮浅色主题' : '切换护眼深色主题'}
+                  >
+                    {theme === 'dark' ? <Sun size={13} /> : <Moon size={13} />}
+                  </button>
+                  <button
+                    type="button"
+                    className="sidebar-header-icon-btn"
+                    onClick={() => setSidebarCollapsed(true)}
+                    title="收起侧边栏进入沉浸编辑（Ctrl+\\）"
+                  >
+                    <PanelLeft size={13} />
+                  </button>
+                </div>
+              </div>
 
-          {IS_DEMO_MODE && (
-            <div className="demo-mode-ribbon">
-              <span>🌐 在线演示版 · 多标签可测协同</span>
-              <button
-                type="button"
-                className="demo-reset-btn"
-                title="清空本地浏览器缓存并还原预置示例文档"
-                onClick={async () => {
-                  try {
-                    // Unmount active workspace FIRST so LocalBroadcastProvider.destroy()
-                    // cannot overwrite freshly reset IndexedDB state on teardown!
-                    setActiveSession(null);
-                    setSelectedDocId(null);
-                    writeDocIdToUrl(null, true);
-                    await new Promise((r) => setTimeout(r, 30));
-                    await resetDemoWorkspace();
-                    setDemoResetKey((k) => k + 1);
-                    setSelectedOrg('all');
-                    setScope('active');
-                    const fresh = await refreshSidebarAll(currentUserId, { scope: 'active', org: 'all' });
-                    if (fresh[0]) await openDocument(currentUserId, fresh[0].id);
-                    pushToast('演示工作区已重置为初始示例数据', 'success');
-                  } catch (err) {
-                    pushToast(`重置演示数据失败：${(err as Error).message}`, 'error');
-                  }
+              {IS_DEMO_MODE && (
+                <div className="demo-mode-ribbon">
+                  <span>🌐 在线演示版 · 多标签可测协同</span>
+                  <button
+                    type="button"
+                    className="demo-reset-btn"
+                    title="清空本地浏览器缓存并还原预置示例文档"
+                    onClick={() => void handleResetDemo()}
+                  >
+                    重置数据
+                  </button>
+                </div>
+              )}
+
+            <div className="user-switcher" title="切换演示协作者身份（多标签可测试多人实时协同）">
+              <span
+                className="user-switcher-dot"
+                style={{
+                  backgroundColor:
+                    users.find((u) => u.id === currentUserId)?.avatar_color ?? '#3b82f6',
                 }}
+              />
+              <select
+                aria-label="切换协作者身份"
+                value={currentUserId}
+                onChange={(e) => setCurrentUserId(e.target.value)}
               >
-                重置数据
+                {users.length === 0 ? (
+                  <option value={currentUserId}>连接协作者服务…</option>
+                ) : (
+                  users.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.name}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+
+            {/* 视图切换：文件空间 | 文档编辑 */}
+            <div className="sidebar-view-switch" role="tablist" aria-label="工作台视图切换">
+              <button
+                type="button"
+                role="tab"
+                aria-selected="false"
+                onClick={() => navigateToDrive(selectedOrg)}
+                title="进入全屏文件空间管理组织目录、权限与批量拖拽上传"
+              >
+                <HardDrive size={13} /> 文件空间
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected="true"
+                className="active"
+              >
+                <FileText size={13} /> 文档编辑
               </button>
             </div>
-          )}
-
-        <div className="user-switcher" title="切换演示协作者身份（多标签可测试多人实时协同）">
-          <span
-            className="user-switcher-dot"
-            style={{
-              backgroundColor:
-                users.find((u) => u.id === currentUserId)?.avatar_color ?? '#3b82f6',
-            }}
-          />
-          <select
-            aria-label="切换协作者身份"
-            value={currentUserId}
-            onChange={(e) => setCurrentUserId(e.target.value)}
-          >
-            {users.length === 0 ? (
-              <option value={currentUserId}>连接协作者服务…</option>
-            ) : (
-              users.map((u) => (
-                <option key={u.id} value={u.id}>
-                  {u.name}
-                </option>
-              ))
-            )}
-          </select>
-        </div>
 
         {/* 新建全家桶入口 + 外部批量上传 + 快捷引擎/模板入口 */}
         <div className="sidebar-create-block">
@@ -1055,56 +1386,80 @@ export function App() {
           </button>
         </div>
 
-        {/* 企业组织架构树（支持无限层级、新建/重命名/删除与文件拖拽归档） */}
+        {/* 企业组织架构树（支持无限层级、新建/重命名/删除、权限管理与文件拖拽归档） */}
         {scope === 'active' && (
           <OrgTreePanel
             nodes={orgNodes}
             allDocCount={allOrgDocCount}
             unassignedDocCount={unassignedDocCount}
             selectedOrg={selectedOrg}
-            onSelectOrg={(sel) => {
-              setSelectedOrg(sel);
-              setCheckedDocIds(new Set());
-            }}
+            canCreateRootFolder={canCreateRootFolder}
+            canUploadUnassigned={canUploadUnassigned}
+            onSelectOrg={handleSelectOrg}
             onCreateNode={(parent) => setOrgCreateParent({ open: true, parent })}
             onRenameNode={handleRenameOrgNode}
             onDeleteNode={(node) => setConfirmTarget({ mode: 'delete_org_node', node })}
+            onManageNodeAcl={(node) => setFolderAclTarget(node)}
             onDropDocToOrg={handleDropDocToOrg}
+            onForbiddenDrop={(targetName) =>
+              pushToast(`「${targetName}」为只读权限，禁止移入文档`, 'warning')
+            }
             renameRequest={orgRenameReq}
             onContextMenuNode={(e, node) => {
+              const writable = node.canWrite !== false && !node.isTraverseOnly;
+              const manageable = node.canManage !== false && !node.isTraverseOnly;
               setContextMenu({
                 x: e.clientX,
                 y: e.clientY,
                 items: [
-                  {
-                    id: 'org-new-doc',
-                    label: `在「${node.name}」新建文档`,
-                    icon: <Plus size={14} />,
-                    onClick: () => {
-                      setSelectedOrg(node.id);
-                      setCreateModalType('doc');
-                    },
-                  },
-                  {
-                    id: 'org-new-child',
-                    label: '新建下级小组 / 目录',
-                    icon: <FolderPlus size={14} />,
-                    onClick: () => setOrgCreateParent({ open: true, parent: node }),
-                  },
-                  {
-                    id: 'org-rename',
-                    label: '重命名节点',
-                    icon: <Pencil size={14} />,
-                    dividerBefore: true,
-                    onClick: () => setOrgRenameReq({ nodeId: node.id, seq: Date.now() }),
-                  },
-                  {
-                    id: 'org-delete',
-                    label: '删除节点（保留文档）',
-                    icon: <Trash2 size={14} />,
-                    danger: true,
-                    onClick: () => setConfirmTarget({ mode: 'delete_org_node', node }),
-                  },
+                  ...(!node.isTraverseOnly
+                    ? [
+                        {
+                          id: 'org-acl',
+                          label: manageable ? '管理目录权限...' : '查看目录权限',
+                          icon: <Shield size={14} />,
+                          onClick: () => setFolderAclTarget(node),
+                        },
+                      ]
+                    : []),
+                  ...(writable
+                    ? [
+                        {
+                          id: 'org-new-doc',
+                          label: `在「${node.name}」新建文档`,
+                          icon: <Plus size={14} />,
+                          dividerBefore: !node.isTraverseOnly,
+                          onClick: () => {
+                            setSelectedOrg(node.id);
+                            setCreateModalType('doc');
+                          },
+                        },
+                        {
+                          id: 'org-new-child',
+                          label: '新建下级小组 / 目录',
+                          icon: <FolderPlus size={14} />,
+                          onClick: () => setOrgCreateParent({ open: true, parent: node }),
+                        },
+                      ]
+                    : []),
+                  ...(manageable
+                    ? [
+                        {
+                          id: 'org-rename',
+                          label: '重命名节点',
+                          icon: <Pencil size={14} />,
+                          dividerBefore: true,
+                          onClick: () => setOrgRenameReq({ nodeId: node.id, seq: Date.now() }),
+                        },
+                        {
+                          id: 'org-delete',
+                          label: '删除节点（保留文档）',
+                          icon: <Trash2 size={14} />,
+                          danger: true,
+                          onClick: () => setConfirmTarget({ mode: 'delete_org_node', node }),
+                        },
+                      ]
+                    : []),
                 ],
               });
             }}
@@ -1299,6 +1654,17 @@ export function App() {
                       label: '复制协作链接',
                       icon: <Link2 size={14} />,
                       onClick: () => handleCopyShareLink(d.id, d.title),
+                    },
+                    {
+                      id: 'doc-acl',
+                      label: d.role === 'owner' ? '协作成员权限管理' : '查看文档权限',
+                      icon: <Shield size={14} />,
+                      onClick: () =>
+                        setDocAclTarget({
+                          docId: d.id,
+                          docTitle: d.title,
+                          isOwner: d.role === 'owner',
+                        }),
                     },
                     ...(canManage
                       ? [
@@ -1590,6 +1956,18 @@ export function App() {
             workspaceUsers={users}
             sidebarCollapsed={sidebarCollapsed}
             onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+            onBackToDrive={(folderId) => {
+              const targetFolder: OrgSelection =
+                folderId && orgNodes.some((n) => n.id === folderId) ? folderId : 'all';
+              navigateToDrive(targetFolder);
+            }}
+            onOpenDocAcl={() =>
+              setDocAclTarget({
+                docId: activeSession.document.id,
+                docTitle: activeSession.document.title,
+                isOwner: activeSession.role === 'owner',
+              })
+            }
             onCopyShareLink={handleCopyShareLink}
             onNotify={(msg, tone) => pushToast(msg, tone)}
             onEpochReloadRequired={handleEpochReload}
@@ -1643,6 +2021,8 @@ export function App() {
           </div>
         )}
       </main>
+        </div>
+      )}
 
       {/* 右上角非侵入式玻璃态悬浮通知栈 */}
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
@@ -1657,10 +2037,10 @@ export function App() {
           theme={theme}
           sidebarCollapsed={sidebarCollapsed}
           onClose={() => setCommandPaletteOpen(false)}
-          onOpenDoc={(docId) => void openDocument(currentUserId, docId)}
+          onOpenDoc={(docId) => void openDocument(currentUserId, docId, { enterWorkspace: true })}
           onSelectOrg={(orgNodeId) => {
             setScope('active');
-            setSelectedOrg(orgNodeId);
+            handleSelectOrg(orgNodeId);
             setSidebarCollapsed(false);
           }}
           onCreateDoc={(t) => setCreateModalType(t)}
@@ -1686,8 +2066,15 @@ export function App() {
           initialType={createModalType}
           creating={creating}
           orgNodes={orgNodes}
-          defaultOrgNodeId={activeOrgNodeId}
-          onClose={() => setCreateModalType(null)}
+          defaultOrgNodeId={
+            createDefaultFolderOverride !== undefined
+              ? createDefaultFolderOverride
+              : activeOrgNodeId
+          }
+          onClose={() => {
+            setCreateModalType(null);
+            setCreateDefaultFolderOverride(undefined);
+          }}
           onOpenExcelTemplates={() => setExcelTemplatesOpen(true)}
           onCreate={handleCreateSubmit}
         />
@@ -1697,8 +2084,15 @@ export function App() {
         <ExcelTemplatesModal
           creating={creating}
           orgNodes={orgNodes}
-          defaultOrgNodeId={activeOrgNodeId}
-          onClose={() => setExcelTemplatesOpen(false)}
+          defaultOrgNodeId={
+            createDefaultFolderOverride !== undefined
+              ? createDefaultFolderOverride
+              : activeOrgNodeId
+          }
+          onClose={() => {
+            setExcelTemplatesOpen(false);
+            setCreateDefaultFolderOverride(undefined);
+          }}
           onSelectTemplate={handleCreateFromExcelTemplate}
         />
       )}
@@ -1710,7 +2104,7 @@ export function App() {
           defaultOrgNodeId={activeOrgNodeId}
           onClose={() => setBatchModalOpen(false)}
           onBatchComplete={handleBatchComplete}
-          onOpenDoc={(docId) => void openDocument(currentUserId, docId)}
+          onOpenDoc={(docId) => void openDocument(currentUserId, docId, { enterWorkspace: true })}
         />
       )}
 
@@ -1749,6 +2143,32 @@ export function App() {
         />
       )}
 
+      {docAclTarget && (
+        <AclModal
+          docId={docAclTarget.docId}
+          docTitle={docAclTarget.docTitle}
+          currentUserId={currentUserId}
+          isOwner={docAclTarget.isOwner}
+          workspaceUsers={users}
+          onChanged={() => {
+            void refreshSidebarAll(currentUserId);
+          }}
+          onClose={() => setDocAclTarget(null)}
+        />
+      )}
+
+      {folderAclTarget && (
+        <FolderAclModal
+          node={folderAclTarget}
+          currentUserId={currentUserId}
+          workspaceUsers={users}
+          onChanged={() => {
+            void refreshSidebarAll(currentUserId);
+          }}
+          onClose={() => setFolderAclTarget(null)}
+        />
+      )}
+
       {confirmTarget && (
         <ConfirmModal
           title={
@@ -1779,6 +2199,6 @@ export function App() {
         />
       )}
       </Suspense>
-    </div>
+    </>
   );
 }

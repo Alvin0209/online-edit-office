@@ -5,7 +5,10 @@ import {
   type OrgNodeDto,
   type OrgNodeType,
   PdfYjsModel,
+  type SheetCellData,
+  type SlideElementData,
   SlidesYjsModel,
+  UniverYjsModel,
   YDOC_ROOTS,
   extractPlainTextExcerpt,
   initializeUnifiedYDoc,
@@ -21,12 +24,16 @@ import type {
   AiTestConnectionResponse,
   CollabTokenResponse,
   DocListItem,
+  DocMoveResponse,
   ImportWarning,
   McpAuditLogItem,
   McpCreateTokenResponse,
   McpTokenItem,
   McpToolsCatalogResponse,
   OpenDocResponse,
+  OrgNodeAclEntry,
+  OrgNodeAclResponse,
+  OrgNodesListResponse,
   SheetAgentRequest,
   SheetAgentResponse,
   SheetAgentTraceStep,
@@ -39,7 +46,7 @@ import { ApiError } from '../apiTypes';
 
 export const IS_DEMO_MODE = import.meta.env.VITE_DEMO_MODE === 'true';
 
-const STATE_KEY = 'online_office_gh_pages_demo_v1';
+const STATE_KEY = 'online_office_gh_pages_demo_v2';
 const IDB_NAME = 'online_office_gh_pages_blobs_v1';
 const IDB_STORE = 'blobs';
 
@@ -70,12 +77,15 @@ const DEMO_USERS: WorkspaceUser[] = [
   },
 ];
 
+type StoredOrgAclRole = DocRole | 'none';
+
 interface StoredOrgNode {
   id: string;
   parentId: string | null;
   name: string;
   nodeType: OrgNodeType;
   sortOrder: number;
+  acl: Record<string, StoredOrgAclRole>;
   createdAt: string;
   updatedAt: string;
 }
@@ -117,7 +127,7 @@ interface StoredDoc {
 }
 
 interface DemoPersistedState {
-  version: 1;
+  version: 2;
   orgNodes: StoredOrgNode[];
   docs: StoredDoc[];
 }
@@ -403,8 +413,10 @@ const SEED_IDS = {
   TEAM_OPS: 'a0000000-0000-4000-8000-000000000102',
   DEPT_PROD: 'a0000000-0000-4000-8000-000000000200',
   TEAM_DESIGN: 'a0000000-0000-4000-8000-000000000201',
+  TEAM_FE: 'a0000000-0000-4000-8000-000000000202',
   DEPT_ADMIN: 'a0000000-0000-4000-8000-000000000300',
   TEAM_FIN: 'a0000000-0000-4000-8000-000000000301',
+  TEAM_HR_LEGAL: 'a0000000-0000-4000-8000-000000000302',
 
   DOC_WORD_ARCH: 'd0000000-0000-4000-8000-000000000001',
   DOC_EXCEL_BUDGET: 'd0000000-0000-4000-8000-000000000002',
@@ -412,6 +424,8 @@ const SEED_IDS = {
   DOC_PDF_WHITEPAPER: 'd0000000-0000-4000-8000-000000000004',
   DOC_EXCEL_OEE: 'd0000000-0000-4000-8000-000000000005',
   DOC_WORD_MEETING: 'd0000000-0000-4000-8000-000000000006',
+  DOC_WORD_FE_ARCH: 'd0000000-0000-4000-8000-000000000007',
+  DOC_WORD_HR_LEGAL: 'd0000000-0000-4000-8000-000000000008',
   ASSET_DEMO_PDF: 'f0000000-0000-4000-8000-000000000001',
 };
 
@@ -696,7 +710,9 @@ function readRawState(): DemoPersistedState | null {
     const raw = localStorage.getItem(STATE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as DemoPersistedState;
-    if (parsed && parsed.version === 1 && Array.isArray(parsed.docs)) return parsed;
+    if (parsed && parsed.version === 2 && Array.isArray(parsed.docs) && Array.isArray(parsed.orgNodes)) {
+      return parsed;
+    }
   } catch {}
   return null;
 }
@@ -718,16 +734,147 @@ async function ensureSeeded(): Promise<DemoPersistedState> {
   if (!bootPromise) {
     bootPromise = (async () => {
       const now = new Date().toISOString();
+      const [uOwner, uEditor, uCommenter, uViewer] = DEMO_USERS;
       const orgNodes: StoredOrgNode[] = [
-        { id: SEED_IDS.DEPT_IT, parentId: null, name: '信息部', nodeType: 'department', sortOrder: 10, createdAt: now, updatedAt: now },
-        { id: SEED_IDS.TEAM_SW, parentId: SEED_IDS.DEPT_IT, name: '软件组', nodeType: 'team', sortOrder: 10, createdAt: now, updatedAt: now },
-        { id: SEED_IDS.DIR_ARCH, parentId: SEED_IDS.TEAM_SW, name: '需求与架构', nodeType: 'folder', sortOrder: 10, createdAt: now, updatedAt: now },
-        { id: SEED_IDS.DIR_DEV, parentId: SEED_IDS.TEAM_SW, name: '研发与交付', nodeType: 'folder', sortOrder: 20, createdAt: now, updatedAt: now },
-        { id: SEED_IDS.TEAM_OPS, parentId: SEED_IDS.DEPT_IT, name: '运维与安全组', nodeType: 'team', sortOrder: 20, createdAt: now, updatedAt: now },
-        { id: SEED_IDS.DEPT_PROD, parentId: null, name: '产品研发中心', nodeType: 'department', sortOrder: 20, createdAt: now, updatedAt: now },
-        { id: SEED_IDS.TEAM_DESIGN, parentId: SEED_IDS.DEPT_PROD, name: '产品设计组', nodeType: 'team', sortOrder: 10, createdAt: now, updatedAt: now },
-        { id: SEED_IDS.DEPT_ADMIN, parentId: null, name: '综合管理部', nodeType: 'department', sortOrder: 30, createdAt: now, updatedAt: now },
-        { id: SEED_IDS.TEAM_FIN, parentId: SEED_IDS.DEPT_ADMIN, name: '财务与预算组', nodeType: 'team', sortOrder: 10, createdAt: now, updatedAt: now },
+        {
+          id: SEED_IDS.DEPT_IT,
+          parentId: null,
+          name: '信息部',
+          nodeType: 'department',
+          sortOrder: 10,
+          acl: {
+            [uOwner.id]: 'owner',
+            [uEditor.id]: 'editor',
+            [uCommenter.id]: 'commenter',
+            [uViewer.id]: 'viewer',
+          },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: SEED_IDS.TEAM_SW,
+          parentId: SEED_IDS.DEPT_IT,
+          name: '软件组',
+          nodeType: 'team',
+          sortOrder: 10,
+          acl: {},
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: SEED_IDS.DIR_ARCH,
+          parentId: SEED_IDS.TEAM_SW,
+          name: '需求与架构',
+          nodeType: 'folder',
+          sortOrder: 10,
+          acl: {},
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: SEED_IDS.DIR_DEV,
+          parentId: SEED_IDS.TEAM_SW,
+          name: '研发与交付',
+          nodeType: 'folder',
+          sortOrder: 20,
+          acl: {},
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: SEED_IDS.TEAM_OPS,
+          parentId: SEED_IDS.DEPT_IT,
+          name: '运维与安全组',
+          nodeType: 'team',
+          sortOrder: 20,
+          acl: {
+            [uViewer.id]: 'none',
+          },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: SEED_IDS.DEPT_PROD,
+          parentId: null,
+          name: '产品研发中心',
+          nodeType: 'department',
+          sortOrder: 20,
+          acl: {
+            [uOwner.id]: 'owner',
+            [uEditor.id]: 'editor',
+            [uCommenter.id]: 'viewer',
+            [uViewer.id]: 'viewer',
+          },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: SEED_IDS.TEAM_DESIGN,
+          parentId: SEED_IDS.DEPT_PROD,
+          name: '产品设计组',
+          nodeType: 'team',
+          sortOrder: 10,
+          acl: {
+            [uCommenter.id]: 'editor',
+          },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: SEED_IDS.TEAM_FE,
+          parentId: SEED_IDS.DEPT_PROD,
+          name: '前端架构组',
+          nodeType: 'team',
+          sortOrder: 20,
+          acl: {
+            [uEditor.id]: 'owner',
+            [uViewer.id]: 'none',
+          },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: SEED_IDS.DEPT_ADMIN,
+          parentId: null,
+          name: '综合管理部',
+          nodeType: 'department',
+          sortOrder: 30,
+          acl: {
+            [uOwner.id]: 'owner',
+            [uEditor.id]: 'viewer',
+            [uCommenter.id]: 'viewer',
+            [uViewer.id]: 'none',
+          },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: SEED_IDS.TEAM_FIN,
+          parentId: SEED_IDS.DEPT_ADMIN,
+          name: '财务与预算组',
+          nodeType: 'team',
+          sortOrder: 10,
+          acl: {
+            [uEditor.id]: 'viewer',
+          },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: SEED_IDS.TEAM_HR_LEGAL,
+          parentId: SEED_IDS.DEPT_ADMIN,
+          name: '人事与法务机密',
+          nodeType: 'team',
+          sortOrder: 20,
+          acl: {
+            [uOwner.id]: 'owner',
+            [uEditor.id]: 'none',
+            [uCommenter.id]: 'none',
+            [uViewer.id]: 'none',
+          },
+          createdAt: now,
+          updatedAt: now,
+        },
       ];
 
       // Note: 3-page PDF binary is generated lazily on first click in loadDemoAssetBytes()
@@ -756,7 +903,7 @@ async function ensureSeeded(): Promise<DemoPersistedState> {
           deletedAt: null,
           updatedById: DEMO_USERS[0].id,
           updatedByName: DEMO_USERS[0].name,
-          acl: defaultAcl(),
+          acl: deriveDocAclFromFolder(orgNodes, params.parentFolderId, DEMO_USERS[0].id),
           snapshots: [
             {
               id: snapId,
@@ -787,7 +934,9 @@ async function ensureSeeded(): Promise<DemoPersistedState> {
         isStarred: boolean;
         baseAssetId: string | null;
         ydoc: Y.Doc;
+        creatorId?: string;
       }) => {
+        const creator = resolveUser(params.creatorId ?? DEMO_USERS[0].id);
         const stateV1 = Y.encodeStateAsUpdate(params.ydoc);
         const stateV2 = Y.encodeStateAsUpdateV2(params.ydoc);
         const snapId = makeUuid();
@@ -807,9 +956,9 @@ async function ensureSeeded(): Promise<DemoPersistedState> {
           createdAt: now,
           updatedAt: now,
           deletedAt: null,
-          updatedById: DEMO_USERS[0].id,
-          updatedByName: DEMO_USERS[0].name,
-          acl: defaultAcl(),
+          updatedById: creator.id,
+          updatedByName: creator.name,
+          acl: deriveDocAclFromFolder(orgNodes, params.parentFolderId, creator.id),
           snapshots: [
             {
               id: snapId,
@@ -825,7 +974,7 @@ async function ensureSeeded(): Promise<DemoPersistedState> {
               isPinned: false,
               restoredFromSnapshotId: null,
               createdAt: now,
-              createdByName: DEMO_USERS[0].name,
+              createdByName: creator.name,
               blobKey: snapBlobKey,
             },
           ],
@@ -906,7 +1055,47 @@ async function ensureSeeded(): Promise<DemoPersistedState> {
         ydoc: meetingDoc,
       });
 
-      writeRawState({ version: 1, orgNodes, docs });
+      // 7. Frontend Architecture Spec (owned by 李华 in 前端架构组, hidden from 赵敏)
+      const feArchDoc = new Y.Doc();
+      initializeUnifiedYDoc(feArchDoc, {
+        docId: SEED_IDS.DOC_WORD_FE_ARCH,
+        docType: 'doc',
+        title: '前端架构演进规范.docx',
+        initialText:
+          '本规范约定前端文件空间（File Drive）、目录级 RBAC 权限继承、双模拖拽引擎（本地文件直拖上传 + 内部文档归档）与多格式浏览器端无损导入的工程基线。李华作为前端架构组所有者，可直接管理本目录及成员权限。',
+      });
+      await registerSeedDoc({
+        id: SEED_IDS.DOC_WORD_FE_ARCH,
+        docType: 'doc',
+        title: '前端架构演进规范.docx',
+        parentFolderId: SEED_IDS.TEAM_FE,
+        isStarred: false,
+        baseAssetId: null,
+        ydoc: feArchDoc,
+        creatorId: uEditor.id,
+      });
+
+      // 8. Confidential HR & Legal Memo (ONLY visible to 张明 in 人事与法务机密)
+      const hrLegalDoc = new Y.Doc();
+      initializeUnifiedYDoc(hrLegalDoc, {
+        docId: SEED_IDS.DOC_WORD_HR_LEGAL,
+        docType: 'doc',
+        title: '2026 薪酬与法务备忘录.docx',
+        initialText:
+          '【机密文件 · 仅目录所有者可见】本文件存放于「综合管理部 / 人事与法务机密」，用于演示企业级目录隔离：切换为李华、王芳或赵敏后，该目录及文档将从目录树与文件列表中完全不可见。',
+      });
+      await registerSeedDoc({
+        id: SEED_IDS.DOC_WORD_HR_LEGAL,
+        docType: 'doc',
+        title: '2026 薪酬与法务备忘录.docx',
+        parentFolderId: SEED_IDS.TEAM_HR_LEGAL,
+        isStarred: false,
+        baseAssetId: null,
+        ydoc: hrLegalDoc,
+        creatorId: uOwner.id,
+      });
+
+      writeRawState({ version: 2, orgNodes, docs });
     })();
   }
 
@@ -1029,10 +1218,643 @@ function requireRole(doc: StoredDoc, userId: string, allowed: DocRole[]): DocRol
   return role;
 }
 
-function requireWorkspaceOrgEditor(userId: string): void {
-  if (userId !== DEMO_USERS[0].id && userId !== DEMO_USERS[1].id) {
-    throw new ApiError('仅工作区管理员或编辑者可维护组织架构节点', 403);
+interface EffectiveFolderRole {
+  role: DocRole | null;
+  inherited: boolean;
+  inheritedFromId: string | null;
+  inheritedFromName: string | null;
+}
+
+function resolveEffectiveFolderRole(
+  nodes: StoredOrgNode[],
+  nodeId: string,
+  userId: string,
+): EffectiveFolderRole {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const seen = new Set<string>();
+  let cur: StoredOrgNode | undefined = byId.get(nodeId);
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    const raw = cur.acl?.[userId];
+    if (raw === 'none') {
+      const inherited = cur.id !== nodeId;
+      return {
+        role: null,
+        inherited,
+        inheritedFromId: inherited ? cur.id : null,
+        inheritedFromName: inherited ? cur.name : null,
+      };
+    }
+    if (raw === 'owner' || raw === 'editor' || raw === 'commenter' || raw === 'viewer') {
+      const inherited = cur.id !== nodeId;
+      return {
+        role: raw,
+        inherited,
+        inheritedFromId: inherited ? cur.id : null,
+        inheritedFromName: inherited ? cur.name : null,
+      };
+    }
+    cur = cur.parentId ? byId.get(cur.parentId) : undefined;
   }
+  return { role: null, inherited: false, inheritedFromId: null, inheritedFromName: null };
+}
+
+function deriveDocAclFromFolder(
+  nodes: StoredOrgNode[],
+  folderId: string | null,
+  creatorUserId: string,
+): Record<string, DocRole> {
+  if (!folderId) {
+    return {
+      ...defaultAcl(),
+      [creatorUserId]: 'owner',
+    };
+  }
+  const acl: Record<string, DocRole> = {};
+  for (const u of DEMO_USERS) {
+    const eff = resolveEffectiveFolderRole(nodes, folderId, u.id);
+    if (eff.role) {
+      acl[u.id] = eff.role;
+    }
+  }
+  acl[creatorUserId] = 'owner';
+  return acl;
+}
+
+function canUserCreateRootFolder(userId: string): boolean {
+  return userId === DEMO_USERS[0].id || userId === DEMO_USERS[1].id;
+}
+
+function canUserUploadUnassigned(userId: string): boolean {
+  return userId === DEMO_USERS[0].id || userId === DEMO_USERS[1].id;
+}
+
+function requireFolderWrite(nodes: StoredOrgNode[], folderId: string | null, userId: string): void {
+  if (folderId === null) {
+    if (!canUserUploadUnassigned(userId)) {
+      throw new ApiError('当前身份对「未归类文档」为只读权限，请选择有编辑权限的目录后再操作', 403);
+    }
+    return;
+  }
+  const folder = nodes.find((n) => n.id === folderId);
+  if (!folder) {
+    throw new ApiError('目标目录不存在', 404);
+  }
+  const eff = resolveEffectiveFolderRole(nodes, folderId, userId);
+  if (eff.role !== 'owner' && eff.role !== 'editor') {
+    throw new ApiError(`「${folder.name}」为只读权限，禁止上传、新建或移入文件`, 403);
+  }
+}
+
+function requireFolderManage(nodes: StoredOrgNode[], folderId: string, userId: string): StoredOrgNode {
+  const folder = nodes.find((n) => n.id === folderId);
+  if (!folder) {
+    throw new ApiError('组织节点不存在', 404);
+  }
+  const eff = resolveEffectiveFolderRole(nodes, folderId, userId);
+  if (eff.role !== 'owner') {
+    throw new ApiError(`仅目录「${folder.name}」的所有者可执行此管理操作`, 403);
+  }
+  return folder;
+}
+
+function toOrgNodeDtoForUser(
+  nodes: StoredOrgNode[],
+  node: StoredOrgNode,
+  userId: string,
+  counts?: { directDocCount?: number; totalDocCount?: number; childFolderCount?: number },
+): OrgNodeDto {
+  const eff = resolveEffectiveFolderRole(nodes, node.id, userId);
+  const canWrite = eff.role === 'owner' || eff.role === 'editor';
+  const canManage = eff.role === 'owner';
+  return {
+    id: node.id,
+    parentId: node.parentId,
+    name: node.name,
+    nodeType: node.nodeType,
+    sortOrder: node.sortOrder,
+    directDocCount: counts?.directDocCount ?? 0,
+    totalDocCount: counts?.totalDocCount ?? 0,
+    myRole: eff.role,
+    canWrite,
+    canUpload: canWrite,
+    canManage,
+    isTraverseOnly: eff.role === null,
+    roleInherited: eff.inherited,
+    inheritedFromId: eff.inheritedFromId,
+    inheritedFromName: eff.inheritedFromName,
+    childFolderCount: counts?.childFolderCount ?? 0,
+    createdAt: node.createdAt,
+    updatedAt: node.updatedAt,
+  };
+}
+
+// ============================================================================
+// Client-Side Multi-Format File Importer (Demo Mode: .docx/.xlsx/.pptx/.csv/.md/.txt/.html/.pdf)
+// ============================================================================
+function parseDelimitedText(text: string, delimiter: ',' | '\t'): string[][] {
+  const clean = text.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (clean[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r') {
+      if (clean[i + 1] === '\n') i++;
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else if (ch === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows.filter((r) => r.some((cell) => cell.trim() !== ''));
+}
+
+function createEmptyWorkbookYDoc(docId: string, title: string): Y.Doc {
+  const ydoc = new Y.Doc();
+  ydoc.transact(() => {
+    const meta = ydoc.getMap<unknown>(YDOC_ROOTS.META);
+    meta.set('schemaVersion', '1.0');
+    meta.set('docId', docId);
+    meta.set('docType', 'sheet');
+    meta.set('title', title);
+    meta.set('docEpoch', 1);
+    ydoc.getMap(YDOC_ROOTS.COMMENTS);
+    ydoc.getMap(YDOC_ROOTS.ASSETS);
+    const wb = ydoc.getMap<unknown>(YDOC_ROOTS.WORKBOOK);
+    wb.set('id', docId);
+    wb.set('name', title);
+    wb.set('locale', 'zhCN');
+    wb.set('styles', {});
+    wb.set('sheetOrder', new Y.Array<string>());
+    wb.set('sheets', new Y.Map<Y.Map<unknown>>());
+  }, 'system-init');
+  return ydoc;
+}
+
+function populateWordFragmentFromBlocks(
+  ydoc: Y.Doc,
+  blocks: Array<{ kind: 'heading' | 'paragraph' | 'blockquote' | 'listItem'; level?: number; text: string }>,
+  fallbackTitle: string,
+): number {
+  const frag = ydoc.getXmlFragment(YDOC_ROOTS.PROSEMIRROR);
+  let count = 0;
+  ydoc.transact(() => {
+    frag.delete(0, frag.length);
+    const nodes: Y.XmlElement[] = [];
+    let pendingList: Y.XmlElement[] = [];
+
+    const flushList = () => {
+      if (pendingList.length === 0) return;
+      const ul = new Y.XmlElement('bulletList');
+      ul.insert(0, pendingList);
+      nodes.push(ul);
+      pendingList = [];
+    };
+
+    for (const blk of blocks) {
+      const trimmed = blk.text.trim();
+      if (!trimmed) continue;
+      count++;
+      if (blk.kind === 'listItem') {
+        const li = new Y.XmlElement('listItem');
+        const p = new Y.XmlElement('paragraph');
+        p.insert(0, [new Y.XmlText(trimmed)]);
+        li.insert(0, [p]);
+        pendingList.push(li);
+        continue;
+      }
+      flushList();
+      if (blk.kind === 'heading') {
+        const h = new Y.XmlElement('heading');
+        h.setAttribute('level', String(Math.min(6, Math.max(1, blk.level ?? 2))));
+        h.insert(0, [new Y.XmlText(trimmed)]);
+        nodes.push(h);
+      } else if (blk.kind === 'blockquote') {
+        const bq = new Y.XmlElement('blockquote');
+        const p = new Y.XmlElement('paragraph');
+        p.insert(0, [new Y.XmlText(trimmed)]);
+        bq.insert(0, [p]);
+        nodes.push(bq);
+      } else {
+        const p = new Y.XmlElement('paragraph');
+        p.insert(0, [new Y.XmlText(trimmed)]);
+        nodes.push(p);
+      }
+    }
+    flushList();
+
+    if (nodes.length === 0) {
+      const h = new Y.XmlElement('heading');
+      h.setAttribute('level', '1');
+      h.insert(0, [new Y.XmlText(fallbackTitle)]);
+      const p = new Y.XmlElement('paragraph');
+      nodes.push(h, p);
+    }
+    frag.insert(0, nodes);
+  }, 'system-init');
+  return count;
+}
+
+function parseExcelCellToSheetCellData(raw: unknown): SheetCellData | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number' || typeof raw === 'boolean') {
+    return { v: raw };
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith('=')) return { f: trimmed };
+    return { v: raw };
+  }
+  if (raw instanceof Date) {
+    return { v: raw.toISOString().slice(0, 10) };
+  }
+  if (typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.formula === 'string' && obj.formula.trim()) {
+      const f = obj.formula.trim().startsWith('=') ? obj.formula.trim() : `=${obj.formula.trim()}`;
+      const res = obj.result;
+      if (typeof res === 'string' || typeof res === 'number' || typeof res === 'boolean') {
+        return { f, v: res };
+      }
+      return { f };
+    }
+    if (Array.isArray(obj.richText)) {
+      const text = (obj.richText as Array<{ text?: string }>).map((r) => r?.text ?? '').join('');
+      return text ? { v: text } : null;
+    }
+    if (typeof obj.text === 'string') {
+      return { v: obj.text };
+    }
+    if (typeof obj.hyperlink === 'string') {
+      return { v: obj.hyperlink };
+    }
+    if (typeof obj.error === 'string') {
+      return { v: obj.error };
+    }
+  }
+  return { v: String(raw) };
+}
+
+async function buildClientImportedYDoc(params: {
+  docId: string;
+  docType: DocType;
+  title: string;
+  fileName: string;
+  bytes: Uint8Array;
+}): Promise<{
+  ydoc: Y.Doc;
+  baseAssetId: string | null;
+  importSummary: string;
+  importWarnings?: ImportWarning[];
+}> {
+  const ext = params.fileName.split('.').pop()?.toLowerCase() ?? '';
+  const { docId, title, bytes } = params;
+
+  if (ext === 'pdf' || params.docType === 'pdf') {
+    const assetId = makeUuid();
+    await putBlob(assetBlobKey(assetId), bytes);
+    const ydoc = new Y.Doc();
+    initializeUnifiedYDoc(ydoc, { docId, docType: 'pdf', title, baseAssetId: assetId });
+    const kb = Math.max(1, Math.round(bytes.byteLength / 1024));
+    return {
+      ydoc,
+      baseAssetId: assetId,
+      importSummary: `已导入本地 PDF（${kb >= 1024 ? `${(kb / 1024).toFixed(2)} MB` : `${kb} KB`}）`,
+    };
+  }
+
+  if (ext === 'docx') {
+    const JSZip = (await import('jszip')).default;
+    const zip = await JSZip.loadAsync(bytes);
+    const docXml = await zip.file('word/document.xml')?.async('string');
+    if (!docXml) {
+      throw new ApiError('无法读取 .docx 正文（缺少 word/document.xml）', 400);
+    }
+    const parsed = new DOMParser().parseFromString(docXml, 'application/xml');
+    const paragraphs = Array.from(parsed.getElementsByTagNameNS('*', 'p'));
+    const blocks: Array<{ kind: 'heading' | 'paragraph'; level?: number; text: string }> = [];
+    for (const pEl of paragraphs) {
+      const styleEl = pEl.getElementsByTagNameNS('*', 'pStyle')[0];
+      const styleVal = (styleEl?.getAttribute('w:val') ?? styleEl?.getAttribute('val') ?? '').toLowerCase();
+      let level: number | undefined;
+      if (styleVal.includes('title') || styleVal === 'heading1' || styleVal === '1') level = 1;
+      else if (styleVal === 'heading2' || styleVal === '2') level = 2;
+      else if (styleVal === 'heading3' || styleVal === '3') level = 3;
+
+      const textNodes = Array.from(pEl.getElementsByTagNameNS('*', 't'));
+      const text = textNodes.map((t) => t.textContent ?? '').join('');
+      if (text.trim()) {
+        blocks.push(level ? { kind: 'heading', level, text } : { kind: 'paragraph', text });
+      }
+    }
+    const ydoc = new Y.Doc();
+    initializeUnifiedYDoc(ydoc, { docId, docType: 'doc', title });
+    const count = populateWordFragmentFromBlocks(ydoc, blocks, title);
+    const sourceAssetId = makeUuid();
+    await putBlob(assetBlobKey(sourceAssetId), bytes);
+    ydoc.getMap<unknown>(YDOC_ROOTS.META).set('sourceFileName', params.fileName);
+    return {
+      ydoc,
+      baseAssetId: sourceAssetId,
+      importSummary: `浏览器端本地解析 .docx（${count} 段内容）`,
+    };
+  }
+
+  if (ext === 'html' || ext === 'htm') {
+    const htmlStr = new TextDecoder('utf-8').decode(bytes);
+    const dom = new DOMParser().parseFromString(htmlStr, 'text/html');
+    const blocks: Array<{ kind: 'heading' | 'paragraph' | 'blockquote' | 'listItem'; level?: number; text: string }> = [];
+    const elements = dom.body.querySelectorAll('h1,h2,h3,h4,h5,h6,p,blockquote,li,pre');
+    elements.forEach((el) => {
+      const text = (el.textContent ?? '').trim();
+      if (!text) return;
+      const tag = el.tagName.toLowerCase();
+      if (/^h[1-6]$/.test(tag)) {
+        blocks.push({ kind: 'heading', level: Number(tag[1]), text });
+      } else if (tag === 'blockquote') {
+        blocks.push({ kind: 'blockquote', text });
+      } else if (tag === 'li') {
+        blocks.push({ kind: 'listItem', text });
+      } else {
+        blocks.push({ kind: 'paragraph', text });
+      }
+    });
+    if (blocks.length === 0) {
+      const fallback = (dom.body.textContent ?? '').trim();
+      if (fallback) blocks.push({ kind: 'paragraph', text: fallback });
+    }
+    const ydoc = new Y.Doc();
+    initializeUnifiedYDoc(ydoc, { docId, docType: 'doc', title });
+    const count = populateWordFragmentFromBlocks(ydoc, blocks, title);
+    return {
+      ydoc,
+      baseAssetId: null,
+      importSummary: `已解析 HTML 文档（${count} 段内容）`,
+    };
+  }
+
+  if (ext === 'md' || ext === 'markdown' || ext === 'txt') {
+    const text = new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/, '');
+    const lines = text.split(/\r?\n/);
+    const blocks: Array<{ kind: 'heading' | 'paragraph' | 'blockquote' | 'listItem'; level?: number; text: string }> = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+      if (headingMatch && ext !== 'txt') {
+        blocks.push({ kind: 'heading', level: headingMatch[1].length, text: headingMatch[2] });
+      } else if (trimmed.startsWith('> ') && ext !== 'txt') {
+        blocks.push({ kind: 'blockquote', text: trimmed.slice(2) });
+      } else if (/^[-*+]\s+/.test(trimmed) && ext !== 'txt') {
+        blocks.push({ kind: 'listItem', text: trimmed.replace(/^[-*+]\s+/, '') });
+      } else {
+        blocks.push({ kind: 'paragraph', text: trimmed });
+      }
+    }
+    const ydoc = new Y.Doc();
+    initializeUnifiedYDoc(ydoc, { docId, docType: 'doc', title });
+    const count = populateWordFragmentFromBlocks(ydoc, blocks, title);
+    return {
+      ydoc,
+      baseAssetId: null,
+      importSummary: `已解析 ${ext.toUpperCase()} 文本（${count} 段内容）`,
+    };
+  }
+
+  if (ext === 'csv' || ext === 'tsv') {
+    const text = new TextDecoder('utf-8').decode(bytes);
+    const rows = parseDelimitedText(text, ext === 'tsv' ? '\t' : ',');
+    const ydoc = createEmptyWorkbookYDoc(docId, title);
+    const model = new UniverYjsModel(ydoc);
+    const sheetId = model.insertSheet({ id: 'sheet_01', name: title.slice(0, 28) || '工作表1' }, 'system-init');
+    const updates: Array<{ row: number; col: number; cell: SheetCellData }> = [];
+    let maxCols = 0;
+    const maxRows = Math.min(rows.length, 3000);
+    for (let r = 0; r < maxRows; r++) {
+      const cols = rows[r];
+      if (cols.length > maxCols) maxCols = cols.length;
+      for (let c = 0; c < Math.min(cols.length, 100); c++) {
+        const raw = cols[c];
+        if (raw === '') continue;
+        const trimmed = raw.trim();
+        if (trimmed.startsWith('=')) {
+          updates.push({ row: r, col: c, cell: { f: trimmed } });
+        } else if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+          const num = Number(trimmed);
+          updates.push({ row: r, col: c, cell: { v: Number.isFinite(num) ? num : raw } });
+        } else {
+          updates.push({ row: r, col: c, cell: { v: raw } });
+        }
+      }
+    }
+    if (updates.length > 0) {
+      model.setRangeCells(sheetId, updates, 'system-init');
+    }
+    return {
+      ydoc,
+      baseAssetId: null,
+      importSummary: `本地解析 ${ext.toUpperCase()}（${maxRows} 行 × ${maxCols} 列）`,
+    };
+  }
+
+  if (ext === 'xlsx' || ext === 'xlsm') {
+    const excelMod = (await import('exceljs')) as unknown as {
+      Workbook?: typeof import('exceljs').Workbook;
+      default?: { Workbook?: typeof import('exceljs').Workbook };
+    };
+    const WorkbookCtor = excelMod.Workbook ?? excelMod.default?.Workbook;
+    if (!WorkbookCtor) {
+      throw new ApiError('浏览器端 ExcelJS 解析器初始化失败', 500);
+    }
+    const wb = new WorkbookCtor();
+    const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    await wb.xlsx.load(arrayBuffer as ArrayBuffer);
+
+    const ydoc = createEmptyWorkbookYDoc(docId, title);
+    const model = new UniverYjsModel(ydoc);
+    let totalCells = 0;
+    let sheetCount = 0;
+
+    for (let sIdx = 0; sIdx < wb.worksheets.length; sIdx++) {
+      const ws = wb.worksheets[sIdx];
+      const sheetId = model.insertSheet(
+        { id: `sheet_${String(sIdx + 1).padStart(2, '0')}`, name: ws.name || `工作表${sIdx + 1}` },
+        'system-init',
+      );
+      sheetCount++;
+      const updates: Array<{ row: number; col: number; cell: SheetCellData }> = [];
+      const rowLimit = Math.min(ws.rowCount || 0, 3000);
+      for (let r = 1; r <= rowLimit; r++) {
+        const row = ws.getRow(r);
+        row.eachCell({ includeEmpty: false }, (cell, colNumber) => {
+          if (colNumber > 100) return;
+          const parsed = parseExcelCellToSheetCellData(cell.value);
+          if (parsed) {
+            updates.push({ row: r - 1, col: colNumber - 1, cell: parsed });
+          }
+        });
+      }
+      if (updates.length > 0) {
+        model.setRangeCells(sheetId, updates, 'system-init');
+        totalCells += updates.length;
+      }
+    }
+
+    if (sheetCount === 0) {
+      initializeUnifiedYDoc(ydoc, { docId, docType: 'sheet', title });
+    }
+    const sourceAssetId = makeUuid();
+    await putBlob(assetBlobKey(sourceAssetId), bytes);
+    ydoc.getMap<unknown>(YDOC_ROOTS.META).set('sourceFileName', params.fileName);
+    return {
+      ydoc,
+      baseAssetId: sourceAssetId,
+      importSummary: `浏览器端本地解析 .${ext}（${sheetCount} 张表 · ${totalCells} 个单元格）`,
+    };
+  }
+
+  if (ext === 'pptx') {
+    const JSZip = (await import('jszip')).default;
+    const zip = await JSZip.loadAsync(bytes);
+    const slideFiles = Object.keys(zip.files)
+      .filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
+      .sort((a, b) => {
+        const na = Number(/slide(\d+)\.xml$/i.exec(a)?.[1] ?? 0);
+        const nb = Number(/slide(\d+)\.xml$/i.exec(b)?.[1] ?? 0);
+        return na - nb;
+      });
+
+    const ydoc = new Y.Doc();
+    ydoc.transact(() => {
+      const meta = ydoc.getMap<unknown>(YDOC_ROOTS.META);
+      meta.set('schemaVersion', '1.0');
+      meta.set('docId', docId);
+      meta.set('docType', 'slide');
+      meta.set('title', title);
+      meta.set('docEpoch', 1);
+      meta.set('sourceFileName', params.fileName);
+      ydoc.getMap(YDOC_ROOTS.COMMENTS);
+      ydoc.getMap(YDOC_ROOTS.ASSETS);
+      ydoc.getMap(YDOC_ROOTS.SLIDES);
+    }, 'system-init');
+
+    const slidesModel = new SlidesYjsModel(ydoc);
+    let importedSlides = 0;
+
+    for (let i = 0; i < slideFiles.length; i++) {
+      const xmlStr = await zip.file(slideFiles[i])?.async('string');
+      if (!xmlStr) continue;
+      const dom = new DOMParser().parseFromString(xmlStr, 'application/xml');
+      const shapes = Array.from(dom.getElementsByTagNameNS('*', 'sp'));
+      const textBlocks: string[] = [];
+      for (const sp of shapes) {
+        const paras = Array.from(sp.getElementsByTagNameNS('*', 'p'));
+        const lines: string[] = [];
+        for (const p of paras) {
+          const runs = Array.from(p.getElementsByTagNameNS('*', 't'));
+          const line = runs.map((r) => r.textContent ?? '').join('').trim();
+          if (line) lines.push(line);
+        }
+        const block = lines.join('\n').trim();
+        if (block) textBlocks.push(block);
+      }
+
+      const slideTitle = (textBlocks[0]?.split('\n')[0] ?? `第 ${i + 1} 页`).slice(0, 60);
+      const elements: SlideElementData[] = [];
+      if (textBlocks.length > 0) {
+        elements.push({
+          id: `imp_s${i + 1}_title`,
+          type: 'title',
+          x: 56,
+          y: 38,
+          w: 848,
+          h: 68,
+          content: textBlocks[0],
+          textColor: '#0F172A',
+          fontSize: 28,
+          bold: true,
+        });
+      }
+      const bodyBlocks = textBlocks.slice(1, 7);
+      const stepY = bodyBlocks.length > 0 ? Math.min(115, Math.floor(380 / bodyBlocks.length)) : 100;
+      bodyBlocks.forEach((blk, bIdx) => {
+        elements.push({
+          id: `imp_s${i + 1}_b${bIdx + 1}`,
+          type: bodyBlocks.length <= 3 ? 'card' : 'text',
+          x: 56,
+          y: 124 + bIdx * stepY,
+          w: 848,
+          h: Math.max(60, stepY - 12),
+          content: blk,
+          bgColor: bodyBlocks.length <= 3 ? '#F8FAFC' : undefined,
+          textColor: '#1E293B',
+          fontSize: 16,
+        });
+      });
+
+      slidesModel.addSlide(
+        {
+          title: slideTitle,
+          background: '#FFFFFF',
+          elements,
+        },
+        i,
+        'system-init',
+      );
+      importedSlides++;
+    }
+
+    if (importedSlides === 0) {
+      initializeUnifiedYDoc(ydoc, { docId, docType: 'slide', title });
+    }
+    const sourceAssetId = makeUuid();
+    await putBlob(assetBlobKey(sourceAssetId), bytes);
+    return {
+      ydoc,
+      baseAssetId: sourceAssetId,
+      importSummary: `浏览器端本地解析 .pptx（${importedSlides} 页幻灯片）`,
+    };
+  }
+
+  const fallbackDoc = new Y.Doc();
+  initializeUnifiedYDoc(fallbackDoc, {
+    docId,
+    docType: params.docType,
+    title,
+    initialText: '已导入演示文档。',
+  });
+  return { ydoc: fallbackDoc, baseAssetId: null, importSummary: '已创建协同文档' };
 }
 
 // ============================================================================
@@ -1044,36 +1866,233 @@ export const demoApi = {
     return { users: DEMO_USERS };
   },
 
-  listOrgNodes: async (
-    _userId: string,
-  ): Promise<{ nodes: OrgNodeDto[]; allDocCount: number; unassignedDocCount: number }> => {
+  listOrgNodes: async (userId: string): Promise<OrgNodesListResponse> => {
     const state = await ensureSeeded();
-    const activeDocs = state.docs.filter((d) => !d.deletedAt);
+    const user = resolveUser(userId);
+    const byId = new Map(state.orgNodes.map((n) => [n.id, n]));
+
+    // 1. Determine direct visible folders + traverse-only ancestors
+    const roleMap = new Map<string, EffectiveFolderRole>();
+    const directVisible = new Set<string>();
+    const visibleIds = new Set<string>();
+
+    for (const n of state.orgNodes) {
+      const eff = resolveEffectiveFolderRole(state.orgNodes, n.id, user.id);
+      roleMap.set(n.id, eff);
+      if (eff.role !== null) {
+        directVisible.add(n.id);
+        visibleIds.add(n.id);
+      }
+    }
+
+    for (const id of Array.from(directVisible)) {
+      let cur = byId.get(id)?.parentId ?? null;
+      const guard = new Set<string>();
+      while (cur && !guard.has(cur)) {
+        guard.add(cur);
+        visibleIds.add(cur);
+        cur = byId.get(cur)?.parentId ?? null;
+      }
+    }
+
+    // 2. Count only visible active docs for this user
+    const visibleActiveDocs = state.docs.filter((d) => !d.deletedAt && Boolean(d.acl[user.id]));
     const directMap = new Map<string, number>();
     let unassignedDocCount = 0;
-    for (const d of activeDocs) {
+    for (const d of visibleActiveDocs) {
       if (!d.parentFolderId) {
         unassignedDocCount++;
-      } else {
+      } else if (visibleIds.has(d.parentFolderId)) {
         directMap.set(d.parentFolderId, (directMap.get(d.parentFolderId) ?? 0) + 1);
       }
     }
-    const nodes: OrgNodeDto[] = state.orgNodes
+
+    const visibleNodes = state.orgNodes
+      .filter((n) => visibleIds.has(n.id))
       .slice()
-      .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, 'zh-CN'))
-      .map((n) => {
-        const subIds = getSubtreeIds(state.orgNodes, n.id);
-        let total = 0;
-        subIds.forEach((sid) => {
-          total += directMap.get(sid) ?? 0;
-        });
-        return {
-          ...n,
-          directDocCount: directMap.get(n.id) ?? 0,
-          totalDocCount: total,
-        };
+      .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, 'zh-CN'));
+
+    const childCountMap = new Map<string, number>();
+    for (const n of visibleNodes) {
+      if (n.parentId && visibleIds.has(n.parentId)) {
+        childCountMap.set(n.parentId, (childCountMap.get(n.parentId) ?? 0) + 1);
+      }
+    }
+
+    const nodes: OrgNodeDto[] = visibleNodes.map((n) => {
+      const subIds = getSubtreeIds(visibleNodes, n.id);
+      let total = 0;
+      subIds.forEach((sid) => {
+        total += directMap.get(sid) ?? 0;
       });
-    return { nodes, allDocCount: activeDocs.length, unassignedDocCount };
+      const eff = roleMap.get(n.id) ?? {
+        role: null,
+        inherited: false,
+        inheritedFromId: null,
+        inheritedFromName: null,
+      };
+      const isTraverseOnly = !directVisible.has(n.id);
+      const canWrite = !isTraverseOnly && (eff.role === 'owner' || eff.role === 'editor');
+      const canManage = !isTraverseOnly && eff.role === 'owner';
+      return {
+        id: n.id,
+        parentId: n.parentId,
+        name: n.name,
+        nodeType: n.nodeType,
+        sortOrder: n.sortOrder,
+        directDocCount: directMap.get(n.id) ?? 0,
+        totalDocCount: total,
+        myRole: isTraverseOnly ? null : eff.role,
+        canWrite,
+        canUpload: canWrite,
+        canManage,
+        isTraverseOnly,
+        roleInherited: isTraverseOnly ? false : eff.inherited,
+        inheritedFromId: isTraverseOnly ? null : eff.inheritedFromId,
+        inheritedFromName: isTraverseOnly ? null : eff.inheritedFromName,
+        childFolderCount: childCountMap.get(n.id) ?? 0,
+        createdAt: n.createdAt,
+        updatedAt: n.updatedAt,
+      };
+    });
+
+    return {
+      nodes,
+      allDocCount: visibleActiveDocs.length,
+      unassignedDocCount,
+      canCreateRootFolder: canUserCreateRootFolder(user.id),
+      canUploadUnassigned: canUserUploadUnassigned(user.id),
+    };
+  },
+
+  listOrgNodeAcl: async (userId: string, nodeId: string): Promise<OrgNodeAclResponse> => {
+    const state = await ensureSeeded();
+    const user = resolveUser(userId);
+    const node = state.orgNodes.find((n) => n.id === nodeId);
+    if (!node) throw new ApiError('组织节点不存在', 404);
+    const myEff = resolveEffectiveFolderRole(state.orgNodes, nodeId, user.id);
+    if (!myEff.role) {
+      throw new ApiError('无权查看该目录的成员权限', 403);
+    }
+
+    const entries: OrgNodeAclEntry[] = [];
+    for (const u of DEMO_USERS) {
+      const eff = resolveEffectiveFolderRole(state.orgNodes, nodeId, u.id);
+      if (!eff.role) continue;
+      entries.push({
+        userId: u.id,
+        role: eff.role,
+        name: u.name,
+        email: u.email,
+        avatarColor: u.avatar_color,
+        source: eff.inherited ? 'inherited' : 'direct',
+        inheritedFromId: eff.inheritedFromId,
+        inheritedFromName: eff.inheritedFromName,
+      });
+    }
+
+    const hasDirectOverrides = Object.keys(node.acl ?? {}).length > 0;
+    let sourceNodeId: string | null = null;
+    let sourceNodeName: string | null = null;
+    if (!hasDirectOverrides && node.parentId) {
+      const byId = new Map(state.orgNodes.map((n) => [n.id, n]));
+      let cur = byId.get(node.parentId);
+      const seen = new Set<string>();
+      while (cur && !seen.has(cur.id)) {
+        seen.add(cur.id);
+        if (Object.keys(cur.acl ?? {}).length > 0) {
+          sourceNodeId = cur.id;
+          sourceNodeName = cur.name;
+          break;
+        }
+        cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+      }
+    }
+
+    return {
+      nodeId: node.id,
+      nodeName: node.name,
+      myRole: myEff.role,
+      canManage: myEff.role === 'owner',
+      inherited: !hasDirectOverrides && Boolean(sourceNodeId),
+      sourceNodeId,
+      sourceNodeName,
+      entries,
+    };
+  },
+
+  updateOrgNodeAcl: async (
+    userId: string,
+    nodeId: string,
+    targetUserId: string,
+    role: DocRole,
+    opts?: { applyToDocs?: boolean },
+  ): Promise<{ ok: boolean; updatedDocCount?: number }> => {
+    const state = await ensureSeeded();
+    const user = resolveUser(userId);
+    const node = requireFolderManage(state.orgNodes, nodeId, user.id);
+    if (!node.acl) node.acl = {};
+    node.acl[targetUserId] = role;
+    node.updatedAt = new Date().toISOString();
+
+    let updatedDocCount = 0;
+    if (opts?.applyToDocs) {
+      const subtreeIds = getSubtreeIds(state.orgNodes, nodeId);
+      for (const doc of state.docs) {
+        if (doc.deletedAt || !doc.parentFolderId || !subtreeIds.has(doc.parentFolderId)) continue;
+        const eff = resolveEffectiveFolderRole(state.orgNodes, doc.parentFolderId, targetUserId);
+        if (eff.role) {
+          doc.acl[targetUserId] = eff.role;
+          updatedDocCount++;
+        }
+      }
+    }
+
+    writeRawState(state);
+    emitDemoWorkspaceEvent({
+      type: 'org.acl.changed',
+      action: 'acl_updated',
+      nodeId: node.id,
+      nodeName: node.name,
+      actorId: user.id,
+      actorName: user.name,
+      ts: Date.now(),
+    });
+    return { ok: true, updatedDocCount };
+  },
+
+  revokeOrgNodeAcl: async (
+    userId: string,
+    nodeId: string,
+    targetUserId: string,
+  ): Promise<{ ok: boolean }> => {
+    const state = await ensureSeeded();
+    const user = resolveUser(userId);
+    const node = requireFolderManage(state.orgNodes, nodeId, user.id);
+    if (targetUserId === user.id) {
+      throw new ApiError('不能移除当前所有者自身的目录权限', 400);
+    }
+    if (!node.acl) node.acl = {};
+    const parentEff = node.parentId
+      ? resolveEffectiveFolderRole(state.orgNodes, node.parentId, targetUserId)
+      : { role: null };
+    if (parentEff.role) {
+      node.acl[targetUserId] = 'none';
+    } else {
+      delete node.acl[targetUserId];
+    }
+    node.updatedAt = new Date().toISOString();
+    writeRawState(state);
+    emitDemoWorkspaceEvent({
+      type: 'org.acl.changed',
+      action: 'acl_revoked',
+      nodeId: node.id,
+      nodeName: node.name,
+      actorId: user.id,
+      actorName: user.name,
+      ts: Date.now(),
+    });
+    return { ok: true };
   },
 
   createOrgNode: async (
@@ -1082,20 +2101,33 @@ export const demoApi = {
   ): Promise<{ node: OrgNodeDto }> => {
     const state = await ensureSeeded();
     const user = resolveUser(userId);
-    requireWorkspaceOrgEditor(user.id);
     const name = body.name.trim();
     if (!name) throw new ApiError('组织/目录名称不能为空', 400);
     const parentId = body.parentId || null;
-    if (parentId && !state.orgNodes.some((n) => n.id === parentId)) {
-      throw new ApiError('上级组织节点不存在', 404);
+    if (parentId) {
+      if (!state.orgNodes.some((n) => n.id === parentId)) {
+        throw new ApiError('上级组织节点不存在', 404);
+      }
+      requireFolderWrite(state.orgNodes, parentId, user.id);
+    } else if (!canUserCreateRootFolder(user.id)) {
+      throw new ApiError('当前身份无权新建一级部门，请在有编辑权限的目录下创建子目录', 403);
     }
     const now = new Date().toISOString();
+    const initialAcl: Record<string, StoredOrgAclRole> = parentId
+      ? resolveEffectiveFolderRole(state.orgNodes, parentId, user.id).role === 'owner'
+        ? {}
+        : { [user.id]: 'owner' }
+      : {
+          [DEMO_USERS[0].id]: 'owner',
+          [user.id]: 'owner',
+        };
     const node: StoredOrgNode = {
       id: makeUuid(),
       parentId,
       name,
       nodeType: body.nodeType ?? (parentId ? 'folder' : 'department'),
       sortOrder: (state.orgNodes.length + 1) * 10,
+      acl: initialAcl,
       createdAt: now,
       updatedAt: now,
     };
@@ -1110,7 +2142,7 @@ export const demoApi = {
       actorName: user.name,
       ts: Date.now(),
     });
-    return { node: { ...node, directDocCount: 0, totalDocCount: 0 } };
+    return { node: toOrgNodeDtoForUser(state.orgNodes, node, user.id) };
   },
 
   updateOrgNode: async (
@@ -1120,9 +2152,7 @@ export const demoApi = {
   ): Promise<{ ok: boolean; node: OrgNodeDto }> => {
     const state = await ensureSeeded();
     const user = resolveUser(userId);
-    requireWorkspaceOrgEditor(user.id);
-    const target = state.orgNodes.find((n) => n.id === nodeId);
-    if (!target) throw new ApiError('组织节点不存在', 404);
+    const target = requireFolderManage(state.orgNodes, nodeId, user.id);
     if (typeof patch.name === 'string') {
       const trimmed = patch.name.trim();
       if (!trimmed) throw new ApiError('组织/目录名称不能为空', 400);
@@ -1142,7 +2172,7 @@ export const demoApi = {
       actorName: user.name,
       ts: Date.now(),
     });
-    return { ok: true, node: { ...target, directDocCount: 0, totalDocCount: 0 } };
+    return { ok: true, node: toOrgNodeDtoForUser(state.orgNodes, target, user.id) };
   },
 
   deleteOrgNode: async (
@@ -1151,9 +2181,7 @@ export const demoApi = {
   ): Promise<{ ok: boolean; movedDocCount: number; fallbackParentId: string | null }> => {
     const state = await ensureSeeded();
     const user = resolveUser(userId);
-    requireWorkspaceOrgEditor(user.id);
-    const target = state.orgNodes.find((n) => n.id === nodeId);
-    if (!target) throw new ApiError('组织节点不存在', 404);
+    const target = requireFolderManage(state.orgNodes, nodeId, user.id);
     const subtreeIds = getSubtreeIds(state.orgNodes, nodeId);
     let movedDocCount = 0;
     const movedIds: string[] = [];
@@ -1250,26 +2278,44 @@ export const demoApi = {
   ) => {
     const state = await ensureSeeded();
     const user = resolveUser(userId);
+    const parentFolderId = body.parentFolderId ?? null;
+    requireFolderWrite(state.orgNodes, parentFolderId, user.id);
+
     const id = makeUuid();
     const now = new Date().toISOString();
-    const ydoc = new Y.Doc();
+    const cleanTitle = body.title.trim() || '未命名文档';
+    let ydoc = new Y.Doc();
     let baseAssetId: string | null = null;
     let importSummary: string | undefined;
+    let importWarnings: ImportWarning[] | undefined;
 
-    if (body.docType === 'pdf') {
+    if (body.fileBase64 && body.fileName) {
+      const bytes = base64ToBytes(body.fileBase64);
+      const imported = await buildClientImportedYDoc({
+        docId: id,
+        docType: body.docType,
+        title: cleanTitle,
+        fileName: body.fileName,
+        bytes,
+      });
+      ydoc = imported.ydoc;
+      baseAssetId = imported.baseAssetId;
+      importSummary = imported.importSummary;
+      importWarnings = imported.importWarnings;
+    } else if (body.docType === 'pdf') {
       baseAssetId = makeUuid();
       const pdfBytes =
         body.pdfBase64 || body.fileBase64
           ? base64ToBytes(body.pdfBase64 || body.fileBase64 || '')
           : await generateStarterDemoPdfBytes();
       await putBlob(assetBlobKey(baseAssetId), pdfBytes);
-      initializeUnifiedYDoc(ydoc, { docId: id, docType: 'pdf', title: body.title, baseAssetId });
+      initializeUnifiedYDoc(ydoc, { docId: id, docType: 'pdf', title: cleanTitle, baseAssetId });
     } else if (body.docType === 'sheet' && body.templateId) {
       const { populateYDocFromExcelTemplate } = await import('@online-office/shared-schema/excel-templates');
       const tpl = populateYDocFromExcelTemplate({
         ydoc,
         docId: id,
-        title: body.title,
+        title: cleanTitle,
         templateId: body.templateId,
       });
       importSummary = tpl.summary;
@@ -1277,7 +2323,7 @@ export const demoApi = {
       initializeUnifiedYDoc(ydoc, {
         docId: id,
         docType: body.docType,
-        title: body.title,
+        title: cleanTitle,
         initialText: '欢迎在云协办公在线演示版中编辑文档！所有更改自动保存在本地浏览器。',
       });
     }
@@ -1289,15 +2335,12 @@ export const demoApi = {
     await putBlob(docBlobKey(id, 1), stateV1);
     await putBlob(snapBlobKey, stateV2);
 
-    const parentFolderId =
-      body.parentFolderId && state.orgNodes.some((n) => n.id === body.parentFolderId)
-        ? body.parentFolderId
-        : null;
+    const docAcl = deriveDocAclFromFolder(state.orgNodes, parentFolderId, user.id);
 
     state.docs.unshift({
       id,
       docType: body.docType,
-      title: body.title.trim() || '未命名文档',
+      title: cleanTitle,
       docEpoch: 1,
       latestVersionNo: 1,
       isStarred: false,
@@ -1308,7 +2351,7 @@ export const demoApi = {
       deletedAt: null,
       updatedById: user.id,
       updatedByName: user.name,
-      acl: defaultAcl(),
+      acl: docAcl,
       snapshots: [
         {
           id: snapId,
@@ -1341,12 +2384,12 @@ export const demoApi = {
     return {
       id,
       docType: body.docType,
-      title: body.title.trim() || '未命名文档',
+      title: cleanTitle,
       docEpoch: 1,
       versionNo: 1,
       parentFolderId,
       importSummary,
-      importWarnings: undefined as ImportWarning[] | undefined,
+      importWarnings,
     };
   },
 
@@ -1360,20 +2403,25 @@ export const demoApi = {
       parentFolderId?: string | null;
     },
   ) => {
+    const state = await ensureSeeded();
+    const user = resolveUser(userId);
+    requireFolderWrite(state.orgNodes, body.parentFolderId ?? null, user.id);
+
     const ext = body.fileName.split('.').pop()?.toLowerCase() ?? '';
-    if (['docx', 'doc', 'xlsx', 'xlsm', 'xls', 'pptx', 'ppt'].includes(ext)) {
-      throw new ApiError(
-        `纯静态演示环境暂不支持在浏览器解析 .${ext} 二进制办公文件；请本地部署后端体验 1:1 OOXML 导入，或在演示版中上传 .pdf / .txt / .md 文件`,
-        400,
-      );
+    if (ext === 'doc' || ext === 'xls' || ext === 'ppt') {
+      const modern = ext === 'doc' ? '.docx' : ext === 'xls' ? '.xlsx' : '.pptx';
+      throw new ApiError(`暂不支持旧版 .${ext} 二进制格式，请先另存为 ${modern} 后上传导入`, 400);
     }
+
     const docType: DocType =
       body.docType ??
       (ext === 'pdf'
         ? 'pdf'
-        : ext === 'csv' || ext === 'tsv'
+        : ext === 'xlsx' || ext === 'xlsm' || ext === 'csv' || ext === 'tsv'
           ? 'sheet'
-          : 'doc');
+          : ext === 'pptx'
+            ? 'slide'
+            : 'doc');
     const title = body.title?.trim() || body.fileName.replace(/\.[^.]+$/, '') || '导入文档';
     return demoApi.createDoc(userId, {
       title,
@@ -1443,6 +2491,7 @@ export const demoApi = {
           message: '目标部门或目录刚被其他成员删除，请刷新组织架构后重试',
         });
       }
+      requireFolderWrite(state.orgNodes, nextTarget, user.id);
       if ('expectedParentFolderId' in patch && !patch.forceMove) {
         const expected = patch.expectedParentFolderId ?? null;
         if ((doc.parentFolderId ?? null) !== expected) {
@@ -1502,6 +2551,25 @@ export const demoApi = {
     };
   },
 
+  moveDoc: async (
+    userId: string,
+    docId: string,
+    parentFolderId: string | null,
+    expectedParentFolderId?: string | null,
+  ): Promise<DocMoveResponse> => {
+    const res = await demoApi.updateDoc(userId, docId, {
+      parentFolderId,
+      ...(expectedParentFolderId !== undefined ? { expectedParentFolderId } : {}),
+    });
+    return {
+      ok: res.ok,
+      docId,
+      parentFolderId: res.parentFolderId,
+      orgPath: res.orgPath,
+      updatedAt: res.updatedAt,
+    };
+  },
+
   batchMoveDocs: async (
     userId: string,
     docIds: string[],
@@ -1517,6 +2585,7 @@ export const demoApi = {
         message: '目标部门或目录刚被其他成员删除，请刷新组织架构后重试',
       });
     }
+    requireFolderWrite(state.orgNodes, parentFolderId, user.id);
     const targetDocs = state.docs.filter(
       (d) =>
         !d.deletedAt &&

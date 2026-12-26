@@ -11,6 +11,7 @@ import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import pg from 'pg';
 import * as Y from 'yjs';
 import {
+  type DocRole,
   type DocType,
   type ImportWarning,
   YDOC_ROOTS,
@@ -53,6 +54,310 @@ export const s3 = new S3Client({
     secretAccessKey: config.s3.secretAccessKey,
   },
 });
+
+let orgNodeAclSchemaPromise: Promise<void> | null = null;
+let orgNodeAclSchemaReady = false;
+
+/**
+ * Ensures `org_node_acl` and its indexes exist so existing local dev databases never
+ * crash with PostgreSQL 42P01 before `npm run db:migrate` applies migration 006.
+ */
+export async function ensureOrgNodeAclSchema(): Promise<void> {
+  if (orgNodeAclSchemaReady) return;
+  if (!orgNodeAclSchemaPromise) {
+    orgNodeAclSchemaPromise = (async () => {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS org_node_acl (
+          org_node_id  UUID NOT NULL REFERENCES org_nodes(id) ON DELETE CASCADE,
+          user_id      UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          role         VARCHAR(16) NOT NULL CHECK (role IN ('owner', 'editor', 'commenter', 'viewer')),
+          granted_by   UUID NOT NULL REFERENCES users(id),
+          created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+          updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+          PRIMARY KEY (org_node_id, user_id)
+        )
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_org_node_acl_user
+          ON org_node_acl (user_id, role, org_node_id)
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_org_node_acl_node
+          ON org_node_acl (org_node_id, role)
+      `);
+      orgNodeAclSchemaReady = true;
+    })().catch((err) => {
+      orgNodeAclSchemaPromise = null;
+      throw err;
+    });
+  }
+  await orgNodeAclSchemaPromise;
+}
+
+export interface OrgNodeAclInputNode {
+  id: string;
+  parentId: string | null;
+  name: string;
+  createdBy?: string | null;
+}
+
+export interface OrgNodeAclInputRow {
+  orgNodeId: string;
+  userId: string;
+  role: DocRole;
+}
+
+export interface ResolvedOrgNodeAccess {
+  nodeId: string;
+  myRole: DocRole | null;
+  visible: boolean;
+  isTraverseOnly: boolean;
+  canWrite: boolean;
+  canUpload: boolean;
+  canManage: boolean;
+  roleInherited: boolean;
+  inheritedFromId: string | null;
+  inheritedFromName: string | null;
+  /** Nearest ancestor (or self) defining explicit org_node_acl rows, or null when legacy fallback applies. */
+  aclScopeNodeId: string | null;
+  aclScopeNodeName: string | null;
+}
+
+export interface ResolveOrgNodeAccessParams {
+  nodes: OrgNodeAclInputNode[];
+  aclRows: OrgNodeAclInputRow[];
+  userId: string;
+  userFallbackRole: DocRole | null;
+  accessibleDocFolderIds?: Iterable<string>;
+}
+
+/**
+ * Resolves the nearest-ancestor explicit ACL scope (`S`) and its entries for a single org node.
+ * Walks `[node, parent, ..., root]` with cycle protection and stops at the first node having >= 1 row in `aclRows`.
+ */
+export function resolveFolderAclScopeEntries(params: {
+  nodeId: string;
+  nodes: OrgNodeAclInputNode[];
+  aclRows: OrgNodeAclInputRow[];
+}): {
+  scopeNodeId: string | null;
+  scopeNodeName: string | null;
+  inherited: boolean;
+  entries: Array<{ userId: string; role: DocRole }>;
+} {
+  const nodeById = new Map<string, OrgNodeAclInputNode>();
+  for (const n of params.nodes) {
+    nodeById.set(n.id, n);
+  }
+  const aclByNode = new Map<string, Map<string, DocRole>>();
+  for (const row of params.aclRows) {
+    let m = aclByNode.get(row.orgNodeId);
+    if (!m) {
+      m = new Map<string, DocRole>();
+      aclByNode.set(row.orgNodeId, m);
+    }
+    m.set(row.userId, row.role);
+  }
+
+  let curr = nodeById.get(params.nodeId);
+  const visited = new Set<string>();
+  while (curr && !visited.has(curr.id)) {
+    visited.add(curr.id);
+    const scopeMap = aclByNode.get(curr.id);
+    if (scopeMap && scopeMap.size > 0) {
+      return {
+        scopeNodeId: curr.id,
+        scopeNodeName: curr.name,
+        inherited: curr.id !== params.nodeId,
+        entries: Array.from(scopeMap.entries()).map(([userId, role]) => ({ userId, role })),
+      };
+    }
+    curr = curr.parentId ? nodeById.get(curr.parentId) : undefined;
+  }
+
+  return {
+    scopeNodeId: null,
+    scopeNodeName: null,
+    inherited: false,
+    entries: [],
+  };
+}
+
+/**
+ * Pure, unit-testable folder-level RBAC resolver supporting:
+ *  - Nearest-ancestor explicit ACL scope (`S`) with strict override isolation (no fallback if absent from `S`)
+ *  - Backward-compatible legacy fallback ONLY when no node on `[node ... root]` has any `org_node_acl` rows
+ *  - Traverse-only ancestor visibility (strictly non-writable & non-uploadable)
+ *  - Cycle guard against corrupt parent links
+ */
+export function resolveOrgNodeAccessMap(
+  params: ResolveOrgNodeAccessParams,
+): Map<string, ResolvedOrgNodeAccess> {
+  const nodeById = new Map<string, OrgNodeAclInputNode>();
+  for (const node of params.nodes) {
+    nodeById.set(node.id, node);
+  }
+
+  const aclByNode = new Map<string, Map<string, DocRole>>();
+  for (const row of params.aclRows) {
+    let map = aclByNode.get(row.orgNodeId);
+    if (!map) {
+      map = new Map<string, DocRole>();
+      aclByNode.set(row.orgNodeId, map);
+    }
+    map.set(row.userId, row.role);
+  }
+
+  const docFolderSet = new Set<string>(params.accessibleDocFolderIds ?? []);
+
+  // Pass 1: Resolve nearest-ancestor ACL scope & direct/inherited myRole (cycle-safe)
+  const baseMap = new Map<
+    string,
+    {
+      myRole: DocRole | null;
+      roleInherited: boolean;
+      inheritedFromId: string | null;
+      inheritedFromName: string | null;
+      aclScopeNodeId: string | null;
+      aclScopeNodeName: string | null;
+    }
+  >();
+
+  for (const node of params.nodes) {
+    let scopeNode: OrgNodeAclInputNode | null = null;
+    const visited = new Set<string>();
+    let curr: OrgNodeAclInputNode | undefined = node;
+    while (curr && !visited.has(curr.id)) {
+      visited.add(curr.id);
+      const nodeAcl = aclByNode.get(curr.id);
+      if (nodeAcl && nodeAcl.size > 0) {
+        scopeNode = curr;
+        break;
+      }
+      curr = curr.parentId ? nodeById.get(curr.parentId) : undefined;
+    }
+
+    if (scopeNode) {
+      const myRole = aclByNode.get(scopeNode.id)?.get(params.userId) ?? null;
+      const roleInherited = myRole !== null && scopeNode.id !== node.id;
+      baseMap.set(node.id, {
+        myRole,
+        roleInherited,
+        inheritedFromId: roleInherited ? scopeNode.id : null,
+        inheritedFromName: roleInherited ? scopeNode.name : null,
+        aclScopeNodeId: scopeNode.id,
+        aclScopeNodeName: scopeNode.name,
+      });
+    } else {
+      const myRole: DocRole | null =
+        node.createdBy && node.createdBy === params.userId ? 'owner' : params.userFallbackRole;
+      baseMap.set(node.id, {
+        myRole,
+        roleInherited: false,
+        inheritedFromId: null,
+        inheritedFromName: null,
+        aclScopeNodeId: null,
+        aclScopeNodeName: null,
+      });
+    }
+  }
+
+  // Pass 2: Propagate visibility upward from every node with `myRole !== null` or an accessible doc
+  const visibleSet = new Set<string>();
+  for (const node of params.nodes) {
+    const base = baseMap.get(node.id)!;
+    if (base.myRole !== null || docFolderSet.has(node.id)) {
+      let curr: OrgNodeAclInputNode | undefined = node;
+      const seen = new Set<string>();
+      while (curr && !seen.has(curr.id)) {
+        seen.add(curr.id);
+        visibleSet.add(curr.id);
+        curr = curr.parentId ? nodeById.get(curr.parentId) : undefined;
+      }
+    }
+  }
+
+  // Pass 3: Assemble final ResolvedOrgNodeAccess records
+  const result = new Map<string, ResolvedOrgNodeAccess>();
+  for (const node of params.nodes) {
+    const base = baseMap.get(node.id)!;
+    const visible = visibleSet.has(node.id);
+    const isTraverseOnly = visible && base.myRole === null;
+    const canWrite = !isTraverseOnly && (base.myRole === 'owner' || base.myRole === 'editor');
+    const canUpload = canWrite;
+    const canManage = !isTraverseOnly && base.myRole === 'owner';
+
+    result.set(node.id, {
+      nodeId: node.id,
+      myRole: base.myRole,
+      visible,
+      isTraverseOnly,
+      canWrite,
+      canUpload,
+      canManage,
+      roleInherited: base.roleInherited,
+      inheritedFromId: base.inheritedFromId,
+      inheritedFromName: base.inheritedFromName,
+      aclScopeNodeId: base.aclScopeNodeId,
+      aclScopeNodeName: base.aclScopeNodeName,
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Enforces the last-owner protection invariant before upserting a folder ACL entry.
+ */
+export function validateOrgNodeAclUpsert(params: {
+  currentEntries: Array<{ userId: string; role: DocRole }>;
+  targetUserId: string;
+  nextRole: DocRole;
+}): { ok: true } | { ok: false; code: 'LAST_OWNER_DEMOTION'; message: string } {
+  const existing = params.currentEntries.find((e) => e.userId === params.targetUserId);
+  if (existing?.role === 'owner' && params.nextRole !== 'owner') {
+    const ownerCount = params.currentEntries.filter((e) => e.role === 'owner').length;
+    if (ownerCount <= 1) {
+      return {
+        ok: false,
+        code: 'LAST_OWNER_DEMOTION',
+        message: '目录至少需要保留一名所有者，无法降级最后一位所有者',
+      };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Enforces self-revoke and last-owner protection invariants before deleting a folder ACL entry.
+ */
+export function validateOrgNodeAclDelete(params: {
+  currentEntries: Array<{ userId: string; role: DocRole }>;
+  actorUserId: string;
+  targetUserId: string;
+}):
+  | { ok: true }
+  | { ok: false; code: 'SELF_REVOKE' | 'LAST_OWNER_REMOVAL'; message: string } {
+  if (params.targetUserId === params.actorUserId) {
+    return {
+      ok: false,
+      code: 'SELF_REVOKE',
+      message: '不能撤销当前所有者自身的目录访问权限',
+    };
+  }
+  const existing = params.currentEntries.find((e) => e.userId === params.targetUserId);
+  if (existing?.role === 'owner') {
+    const ownerCount = params.currentEntries.filter((e) => e.role === 'owner').length;
+    if (ownerCount <= 1) {
+      return {
+        ok: false,
+        code: 'LAST_OWNER_REMOVAL',
+        message: '目录至少需要保留一名所有者，无法移除最后一位所有者',
+      };
+    }
+  }
+  return { ok: true };
+}
 
 let bucketReady = false;
 export async function ensureS3Bucket(): Promise<void> {
@@ -414,6 +719,7 @@ async function persistNewDocumentFromYDoc(params: {
   baseAssetId?: string | null;
   parentFolderId?: string | null;
   initialLabel?: string;
+  folderAclEntries?: Array<{ userId: string; role: DocRole }>;
 }): Promise<{
   id: string;
   docType: DocType;
@@ -484,13 +790,23 @@ async function persistNewDocumentFromYDoc(params: {
       ],
     );
 
-    const defaultAcls: Array<[string, string]> = [
-      [params.creatorId, 'owner'],
-      [SEED_USERS.ALICE, params.creatorId === SEED_USERS.ALICE ? 'owner' : 'editor'],
-      [SEED_USERS.BOB, params.creatorId === SEED_USERS.BOB ? 'owner' : 'editor'],
-      [SEED_USERS.CAROL, params.creatorId === SEED_USERS.CAROL ? 'owner' : 'commenter'],
-      [SEED_USERS.DAVE, params.creatorId === SEED_USERS.DAVE ? 'owner' : 'viewer'],
-    ];
+    const hasScopedFolderAcl =
+      Boolean(params.parentFolderId) &&
+      Array.isArray(params.folderAclEntries) &&
+      params.folderAclEntries.length > 0;
+
+    const defaultAcls: Array<[string, DocRole]> = hasScopedFolderAcl
+      ? [
+          [params.creatorId, 'owner'],
+          ...params.folderAclEntries!.map((e): [string, DocRole] => [e.userId, e.role]),
+        ]
+      : [
+          [params.creatorId, 'owner'],
+          [SEED_USERS.ALICE, params.creatorId === SEED_USERS.ALICE ? 'owner' : 'editor'],
+          [SEED_USERS.BOB, params.creatorId === SEED_USERS.BOB ? 'owner' : 'editor'],
+          [SEED_USERS.CAROL, params.creatorId === SEED_USERS.CAROL ? 'owner' : 'commenter'],
+          [SEED_USERS.DAVE, params.creatorId === SEED_USERS.DAVE ? 'owner' : 'viewer'],
+        ];
 
     const seen = new Set<string>();
     for (const [uid, role] of defaultAcls) {
@@ -536,6 +852,7 @@ export async function createDocumentWithInitialSnapshot(params: {
   fileBase64?: string;
   templateId?: string;
   parentFolderId?: string | null;
+  folderAclEntries?: Array<{ userId: string; role: DocRole }>;
 }): Promise<{
   id: string;
   docType: DocType;
@@ -669,6 +986,7 @@ export async function createDocumentWithInitialSnapshot(params: {
       baseAssetId,
       parentFolderId: params.parentFolderId ?? null,
       initialLabel,
+      folderAclEntries: params.folderAclEntries,
     });
     return { ...created, importSummary, ...(importWarnings?.length ? { importWarnings } : {}) };
   } finally {
@@ -682,6 +1000,7 @@ export async function createDocumentWithInitialSnapshot(params: {
 export async function duplicateDocument(params: {
   sourceDocId: string;
   actorId: string;
+  folderAclEntries?: Array<{ userId: string; role: DocRole }>;
 }): Promise<{ id: string; docType: DocType; title: string; docEpoch: number; versionNo: number }> {
   await callCollabInternal(`/internal/docs/${params.sourceDocId}/flush`, { freeze: false });
   const src = await reconstructLatestYDoc(params.sourceDocId);
@@ -705,6 +1024,7 @@ export async function duplicateDocument(params: {
       baseAssetId: src.baseAssetId,
       parentFolderId: src.parentFolderId,
       initialLabel: '由原文档复制创建',
+      folderAclEntries: params.folderAclEntries,
     });
   } finally {
     src.ydoc.destroy();

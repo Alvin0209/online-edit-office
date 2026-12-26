@@ -12,12 +12,15 @@ import {
   type AiUsageMetrics,
   type CollabTokenResponse,
   type DocListItem,
+  type DocMoveResponse,
   type McpAuditLogItem,
   type McpCreateTokenResponse,
   type McpTokenItem,
   type McpToolsCatalogResponse,
   type MoveConflictPayload,
   type OpenDocResponse,
+  type OrgNodeAclResponse,
+  type OrgNodesListResponse,
   type SheetAgentRequest,
   type SheetAgentResponse,
   type SheetAgentTraceStep,
@@ -106,10 +109,31 @@ const liveApi = {
   },
 
   listOrgNodes: (userId: string) =>
-    request<{ nodes: OrgNodeDto[]; allDocCount: number; unassignedDocCount: number }>(
-      '/api/org-nodes',
-      userId,
-    ),
+    request<OrgNodesListResponse>('/api/org-nodes', userId),
+
+  listOrgNodeAcl: (userId: string, nodeId: string) =>
+    request<OrgNodeAclResponse>(`/api/org-nodes/${nodeId}/acl`, userId),
+
+  updateOrgNodeAcl: (
+    userId: string,
+    nodeId: string,
+    targetUserId: string,
+    role: DocRole,
+    opts?: { applyToDocs?: boolean },
+  ) =>
+    request<{ ok: boolean; updatedDocCount?: number }>(`/api/org-nodes/${nodeId}/acl`, userId, {
+      method: 'PUT',
+      body: JSON.stringify({
+        userId: targetUserId,
+        role,
+        ...(opts?.applyToDocs !== undefined ? { applyToDocs: opts.applyToDocs } : {}),
+      }),
+    }),
+
+  revokeOrgNodeAcl: (userId: string, nodeId: string, targetUserId: string) =>
+    request<{ ok: boolean }>(`/api/org-nodes/${nodeId}/acl/${targetUserId}`, userId, {
+      method: 'DELETE',
+    }),
 
   createOrgNode: (
     userId: string,
@@ -230,6 +254,20 @@ const liveApi = {
     }>(`/api/docs/${docId}`, userId, {
       method: 'PATCH',
       body: JSON.stringify(patch),
+    }),
+
+  moveDoc: (
+    userId: string,
+    docId: string,
+    parentFolderId: string | null,
+    expectedParentFolderId?: string | null,
+  ) =>
+    request<DocMoveResponse>(`/api/docs/${docId}/move`, userId, {
+      method: 'POST',
+      body: JSON.stringify({
+        parentFolderId,
+        ...(expectedParentFolderId !== undefined ? { expectedParentFolderId } : {}),
+      }),
     }),
 
   batchMoveDocs: (

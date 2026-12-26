@@ -3,6 +3,9 @@ import type {
   DocRole,
   DocType,
   ImportWarning,
+  OrgNodeAclEntryDto,
+  OrgNodeAclResponseDto,
+  OrgNodeDto,
   PdfToolOperation,
   SheetBatchApplyResult,
   SheetToolOperation,
@@ -349,6 +352,47 @@ export interface AclEntry {
   avatarColor: string;
 }
 
+export type OrgNodeAclEntry = OrgNodeAclEntryDto;
+
+export type OrgNodeAclResponse = OrgNodeAclResponseDto;
+
+export interface OrgNodesListResponse {
+  nodes: OrgNodeDto[];
+  allDocCount: number;
+  unassignedDocCount: number;
+  canCreateRootFolder?: boolean;
+  canUploadUnassigned?: boolean;
+}
+
+export interface DriveBrowseResponse {
+  folder: OrgNodeDto | null;
+  currentFolder?: OrgNodeDto | null;
+  breadcrumbs: OrgNodeDto[];
+  folders: OrgNodeDto[];
+  documents: DocListItem[];
+  totalCount?: number;
+  canCreateFolder?: boolean;
+  canUpload?: boolean;
+  stats?: {
+    folderCount: number;
+    documentCount: number;
+    totalByteSize: number;
+    allDocCount: number;
+    unassignedDocCount: number;
+    canCreateRootFolder: boolean;
+    canUploadUnassigned: boolean;
+    canUploadHere: boolean;
+  };
+}
+
+export interface DocMoveResponse {
+  ok: boolean;
+  docId?: string;
+  parentFolderId: string | null;
+  orgPath?: string[];
+  updatedAt?: string;
+}
+
 export interface SnapshotListItem {
   id: string;
   docEpoch: number;
@@ -424,7 +468,14 @@ export class ApiError extends Error {
 }
 
 export interface WorkspaceStreamEvent {
-  type: 'doc.moved' | 'doc.updated' | 'doc.created' | 'doc.deleted' | 'doc.restored' | 'org.changed';
+  type:
+    | 'doc.moved'
+    | 'doc.updated'
+    | 'doc.created'
+    | 'doc.deleted'
+    | 'doc.restored'
+    | 'org.changed'
+    | 'org.acl.changed';
   actorId: string;
   actorName: string;
   ts: number;
