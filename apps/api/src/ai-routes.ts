@@ -1,5 +1,4 @@
-import net from 'node:net';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import * as Y from 'yjs';
 import {
   type DocRole,
@@ -19,106 +18,51 @@ import {
   applyWordOperations,
   getSheetOverview,
   normalizeSheetOperation,
+  normalizeSlideOperation,
   querySheetCells,
   readSheetRange,
 } from '@online-office/shared-schema';
 import { type AgentExpertId, buildAgentSystemPrompt, resolveAgentExperts } from './ai-skills.js';
+import {
+  callLlmWithRetryAndFallback,
+  discoverProviderModels,
+  getErrorPayload,
+  isLocalOrPrivateHost,
+  normalizeBaseUrl,
+  parseToolArguments,
+} from './llm/client.js';
+import {
+  AI_PROVIDER_PRESETS,
+  estimateUsageCostUsd,
+  resolveModelCapabilities,
+} from './llm/presets.js';
+import {
+  type AiDiscoveredModel,
+  type AiModelCapabilities,
+  type AiModelPresetInfo,
+  type AiProviderConfig,
+  type AiProviderPreset,
+  type AiProviderProtocol,
+  type AiReasoningEffort,
+  type AiUsageMetrics,
+  type LlmMessage,
+  type LlmToolCall,
+  type LlmToolSchema,
+  type LlmTurnResult,
+  VALID_AI_PROTOCOLS,
+} from './llm/types.js';
 
-export type AiProviderProtocol = 'openai' | 'anthropic' | 'gemini';
-
-export interface AiProviderConfig {
-  protocol: AiProviderProtocol;
-  baseUrl: string;
-  model: string;
-  apiKey?: string;
-}
-
-export interface AiProviderPreset {
-  id: string;
-  label: string;
-  protocol: AiProviderProtocol;
-  baseUrl: string;
-  defaultModel: string;
-  requiresKey: boolean;
-  isLocal?: boolean;
-  hint: string;
-}
-
-export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = [
-  {
-    id: 'deepseek',
-    label: 'DeepSeek',
-    protocol: 'openai',
-    baseUrl: 'https://api.deepseek.com/v1',
-    defaultModel: 'deepseek-chat',
-    requiresKey: true,
-    hint: '性价比高，表格公式与中文理解极强',
-  },
-  {
-    id: 'qwen',
-    label: '通义千问 (DashScope)',
-    protocol: 'openai',
-    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    defaultModel: 'qwen-plus',
-    requiresKey: true,
-    hint: '阿里云百炼 OpenAI 兼容接口',
-  },
-  {
-    id: 'gemini',
-    label: 'Google Gemini',
-    protocol: 'openai',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    defaultModel: 'gemini-2.5-flash',
-    requiresKey: true,
-    hint: '支持原生长上下文与精准工具调用',
-  },
-  {
-    id: 'openai',
-    label: 'OpenAI',
-    protocol: 'openai',
-    baseUrl: 'https://api.openai.com/v1',
-    defaultModel: 'gpt-4o',
-    requiresKey: true,
-    hint: '标准 OpenAI API 或兼容中转网关',
-  },
-  {
-    id: 'anthropic',
-    label: 'Anthropic Claude',
-    protocol: 'anthropic',
-    baseUrl: 'https://api.anthropic.com/v1',
-    defaultModel: 'claude-sonnet-4-20250514',
-    requiresKey: true,
-    hint: '原生 Messages + Tool Use 协议',
-  },
-  {
-    id: 'zhipu',
-    label: '智谱 GLM',
-    protocol: 'openai',
-    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
-    defaultModel: 'glm-4-plus',
-    requiresKey: true,
-    hint: '智谱开放平台 OpenAI 兼容接口',
-  },
-  {
-    id: 'kimi',
-    label: 'Moonshot Kimi',
-    protocol: 'openai',
-    baseUrl: 'https://api.moonshot.cn/v1',
-    defaultModel: 'moonshot-v1-32k',
-    requiresKey: true,
-    hint: '月之暗面长上下文接口',
-  },
-  {
-    id: 'ollama',
-    label: '本地 Ollama / vLLM (内网)',
-    protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:11434/v1',
-    defaultModel: 'qwen2.5:14b',
-    requiresKey: false,
-    isLocal: true,
-    hint: '100% 内网私有部署，数据不出本机/机房',
-  },
-];
+export type {
+  AiDiscoveredModel,
+  AiModelCapabilities,
+  AiModelPresetInfo,
+  AiProviderConfig,
+  AiProviderPreset,
+  AiProviderProtocol,
+  AiReasoningEffort,
+  AiUsageMetrics,
+};
+export { AI_PROVIDER_PRESETS, resolveModelCapabilities };
 
 export interface AiRouteUser {
   id: string;
@@ -192,6 +136,7 @@ export interface SheetAgentRequestBody {
   privacyMode?: 'full' | 'schema_only';
   stream?: boolean;
   provider?: Partial<AiProviderConfig>;
+  fallbackProviders?: Array<Partial<AiProviderConfig>>;
   /** Optional client-side live state snapshot (used when running against local edits or Demo) */
   yjsStateV2Base64?: string;
 }
@@ -213,6 +158,10 @@ export interface SheetAgentResponse {
   privacyMode: 'full' | 'schema_only';
   summary: string;
   assistantMessage: string;
+  reasoning?: string;
+  usage?: AiUsageMetrics;
+  truncated?: boolean;
+  fallbackUsed?: boolean;
   operations: SheetToolOperation[];
   wordOperations: WordToolOperation[];
   slideOperations: SlideToolOperation[];
@@ -225,7 +174,7 @@ export interface SheetAgentResponse {
 }
 
 const VALID_DOC_TYPES = new Set<DocType>(['doc', 'sheet', 'slide', 'pdf']);
-const VALID_PROTOCOLS = new Set<AiProviderProtocol>(['openai', 'anthropic', 'gemini']);
+const VALID_EFFORTS = new Set<AiReasoningEffort>(['low', 'medium', 'high']);
 const MAX_INSTRUCTION_CHARS = 4_000;
 const MAX_SELECTION_TEXT_CHARS = 32_000;
 const MAX_SELECTED_CELLS = 500;
@@ -241,14 +190,15 @@ function readAiConfig() {
   const allowClientByok =
     process.env.AI_ALLOW_CLIENT_BYOK !== '0' && process.env.AI_ALLOW_CLIENT_BYOK !== 'false';
   const rawProtocol = (process.env.AI_PROVIDER_PROTOCOL ?? 'openai').trim().toLowerCase();
-  const protocol: AiProviderProtocol = VALID_PROTOCOLS.has(rawProtocol as AiProviderProtocol)
+  const protocol: AiProviderProtocol = VALID_AI_PROTOCOLS.has(rawProtocol as AiProviderProtocol)
     ? (rawProtocol as AiProviderProtocol)
     : 'openai';
   const baseUrl = (process.env.AI_BASE_URL ?? 'http://127.0.0.1:11434/v1').trim();
   const model = (process.env.AI_MODEL ?? 'qwen2.5:7b').trim();
   const apiKey = (process.env.AI_API_KEY ?? '').trim();
+  const apiVersion = (process.env.AI_API_VERSION ?? '').trim() || undefined;
   const timeoutMs = Math.min(
-    120_000,
+    180_000,
     Math.max(5_000, Number(process.env.AI_TIMEOUT_MS ?? 60_000) || 60_000),
   );
   return {
@@ -260,68 +210,58 @@ function readAiConfig() {
     baseUrl,
     model,
     apiKey,
+    apiVersion,
     timeoutMs,
   };
 }
 
-function isIpv4LoopbackOrRfc1918(ip: string): boolean {
-  const parts = ip.split('.').map((p) => Number(p));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return false;
-  }
-  const [a, b] = parts;
-  if (a === 127) return true;
-  if (a === 10) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  return false;
-}
+function sanitizeOptionalProviderFields(
+  override: Partial<AiProviderConfig> | undefined,
+): Pick<
+  AiProviderConfig,
+  'apiVersion' | 'reasoningEffort' | 'thinkingBudgetTokens' | 'maxTokens' | 'enablePromptCache' | 'customHeaders'
+> {
+  if (!override) return {};
+  const apiVersion =
+    typeof override.apiVersion === 'string' && override.apiVersion.trim()
+      ? override.apiVersion.trim().slice(0, 64)
+      : undefined;
+  const rawEffort = typeof override.reasoningEffort === 'string' ? override.reasoningEffort.trim().toLowerCase() : '';
+  const reasoningEffort = VALID_EFFORTS.has(rawEffort as AiReasoningEffort)
+    ? (rawEffort as AiReasoningEffort)
+    : undefined;
+  const rawBudget = Number(override.thinkingBudgetTokens);
+  const thinkingBudgetTokens =
+    Number.isFinite(rawBudget) && rawBudget >= 1024 ? Math.min(65_536, Math.round(rawBudget)) : undefined;
+  const rawMax = Number(override.maxTokens);
+  const maxTokens =
+    Number.isFinite(rawMax) && rawMax >= 16 ? Math.min(131_072, Math.round(rawMax)) : undefined;
+  const enablePromptCache =
+    typeof override.enablePromptCache === 'boolean' ? override.enablePromptCache : undefined;
+  const customHeaders =
+    override.customHeaders && typeof override.customHeaders === 'object' && !Array.isArray(override.customHeaders)
+      ? override.customHeaders
+      : undefined;
 
-function isLocalOrPrivateHost(hostname: string): boolean {
-  const cleaned = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (!cleaned) return false;
-  if (cleaned === 'localhost' || cleaned.endsWith('.localhost')) return true;
-
-  const ipVer = net.isIP(cleaned);
-  if (ipVer === 4) {
-    return isIpv4LoopbackOrRfc1918(cleaned);
-  }
-  if (ipVer === 6) {
-    if (cleaned === '::1' || cleaned === '0:0:0:0:0:0:0:1') return true;
-    const v4Mapped = cleaned.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
-    if (v4Mapped) return isIpv4LoopbackOrRfc1918(v4Mapped[1]);
-    if (cleaned.startsWith('fc') || cleaned.startsWith('fd')) return true;
-    if (/^fe[89ab]/.test(cleaned)) return true;
-  }
-  return false;
-}
-
-function parseProviderUrl(baseUrl: string): URL {
-  let parsed: URL;
-  try {
-    parsed = new URL(baseUrl);
-  } catch {
-    throw Object.assign(new Error('模型服务地址 Base URL 格式无效'), { statusCode: 400 });
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw Object.assign(new Error('模型服务地址仅支持 http:// 或 https:// 协议'), {
-      statusCode: 400,
-    });
-  }
-  return parsed;
+  return {
+    ...(apiVersion ? { apiVersion } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(thinkingBudgetTokens !== undefined ? { thinkingBudgetTokens } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(enablePromptCache !== undefined ? { enablePromptCache } : {}),
+    ...(customHeaders ? { customHeaders } : {}),
+  };
 }
 
 function resolveEffectiveProvider(
   override: Partial<AiProviderConfig> | undefined,
   cfg: ReturnType<typeof readAiConfig>,
+  opts?: { requireModel?: boolean },
 ): { provider: AiProviderConfig; providerUrl: URL; isByok: boolean } {
-  const hasOverride = Boolean(
-    override &&
-      typeof override.baseUrl === 'string' &&
-      override.baseUrl.trim() &&
-      typeof override.model === 'string' &&
-      override.model.trim(),
-  );
+  const requireModel = opts?.requireModel !== false;
+  const hasBaseUrl = Boolean(override && typeof override.baseUrl === 'string' && override.baseUrl.trim());
+  const hasModel = Boolean(override && typeof override.model === 'string' && override.model.trim());
+  const hasOverride = hasBaseUrl && (requireModel ? hasModel : true);
 
   if (hasOverride) {
     if (!cfg.allowClientByok) {
@@ -331,13 +271,13 @@ function resolveEffectiveProvider(
       );
     }
     const rawProto = String(override?.protocol ?? 'openai').trim().toLowerCase();
-    const protocol: AiProviderProtocol = VALID_PROTOCOLS.has(rawProto as AiProviderProtocol)
+    const protocol: AiProviderProtocol = VALID_AI_PROTOCOLS.has(rawProto as AiProviderProtocol)
       ? (rawProto as AiProviderProtocol)
       : 'openai';
-    const baseUrl = override!.baseUrl!.trim();
-    const model = override!.model!.trim();
+    const rawBaseUrl = override!.baseUrl!.trim();
+    const model = hasModel ? override!.model!.trim() : '';
     const apiKey = typeof override?.apiKey === 'string' ? override.apiKey.trim() : '';
-    const providerUrl = parseProviderUrl(baseUrl);
+    const providerUrl = normalizeBaseUrl(protocol, rawBaseUrl);
     if (cfg.explicitLocalOnly && !isLocalOrPrivateHost(providerUrl.hostname)) {
       throw Object.assign(
         new Error(
@@ -347,7 +287,13 @@ function resolveEffectiveProvider(
       );
     }
     return {
-      provider: { protocol, baseUrl, model, apiKey },
+      provider: {
+        protocol,
+        baseUrl: providerUrl.toString(),
+        model,
+        apiKey,
+        ...sanitizeOptionalProviderFields(override),
+      },
       providerUrl,
       isByok: true,
     };
@@ -359,7 +305,7 @@ function resolveEffectiveProvider(
       { statusCode: 503 },
     );
   }
-  const providerUrl = parseProviderUrl(cfg.baseUrl);
+  const providerUrl = normalizeBaseUrl(cfg.protocol, cfg.baseUrl);
   if (cfg.localOnly && !isLocalOrPrivateHost(providerUrl.hostname)) {
     throw Object.assign(
       new Error(
@@ -371,40 +317,61 @@ function resolveEffectiveProvider(
   return {
     provider: {
       protocol: cfg.protocol,
-      baseUrl: cfg.baseUrl,
+      baseUrl: providerUrl.toString(),
       model: cfg.model,
       apiKey: cfg.apiKey,
+      ...(cfg.apiVersion ? { apiVersion: cfg.apiVersion } : {}),
     },
     providerUrl,
     isByok: false,
   };
 }
 
-// ============================================================================
-// Multi-Protocol Tool-Calling LLM Adapter (Zero External SDKs, Pure MIT)
-// ============================================================================
-
-interface LlmToolSchema {
-  name: string;
-  description: string;
-  parameters: Record<string, unknown>;
+function resolveFallbackProviders(
+  fallbacks: Array<Partial<AiProviderConfig>> | undefined,
+  cfg: ReturnType<typeof readAiConfig>,
+): AiProviderConfig[] {
+  if (!Array.isArray(fallbacks) || fallbacks.length === 0) return [];
+  const resolved: AiProviderConfig[] = [];
+  for (const item of fallbacks.slice(0, 3)) {
+    if (!item || typeof item !== 'object') continue;
+    const { provider } = resolveEffectiveProvider(item, cfg, { requireModel: true });
+    resolved.push(provider);
+  }
+  return resolved;
 }
 
-interface LlmToolCall {
-  id: string;
-  name: string;
-  arguments: Record<string, unknown>;
-}
-
-type LlmMessage =
-  | { role: 'system'; content: string }
-  | { role: 'user'; content: string }
-  | { role: 'assistant'; content: string; toolCalls?: LlmToolCall[] }
-  | { role: 'tool'; toolCallId: string; name: string; content: string };
-
-interface LlmTurnResult {
-  text: string;
-  toolCalls: LlmToolCall[];
+function mergeUsageMetrics(
+  acc: AiUsageMetrics | null,
+  turnUsage: AiUsageMetrics | undefined,
+  durationMs: number,
+  turns: number,
+  provider: AiProviderConfig,
+): AiUsageMetrics | null {
+  if (!acc && !turnUsage) return null;
+  const inputTokens = (acc?.inputTokens ?? 0) + (turnUsage?.inputTokens ?? 0);
+  const outputTokens = (acc?.outputTokens ?? 0) + (turnUsage?.outputTokens ?? 0);
+  const reasoningTokens = (acc?.reasoningTokens ?? 0) + (turnUsage?.reasoningTokens ?? 0);
+  const cachedInputTokens = (acc?.cachedInputTokens ?? 0) + (turnUsage?.cachedInputTokens ?? 0);
+  const cacheCreationTokens = (acc?.cacheCreationTokens ?? 0) + (turnUsage?.cacheCreationTokens ?? 0);
+  const caps = resolveModelCapabilities(provider.protocol, provider.baseUrl, provider.model);
+  const cost =
+    turnUsage?.estimatedCostUsd !== undefined || acc?.estimatedCostUsd !== undefined
+      ? Math.round(((acc?.estimatedCostUsd ?? 0) + (turnUsage?.estimatedCostUsd ?? 0)) * 1_000_000) / 1_000_000
+      : estimateUsageCostUsd({ inputTokens, outputTokens, cachedInputTokens }, caps);
+  return {
+    inputTokens,
+    outputTokens,
+    ...(reasoningTokens ? { reasoningTokens } : {}),
+    ...(cachedInputTokens ? { cachedInputTokens } : {}),
+    ...(cacheCreationTokens ? { cacheCreationTokens } : {}),
+    totalTokens: inputTokens + outputTokens,
+    ...(cost !== undefined ? { estimatedCostUsd: cost } : {}),
+    durationMs,
+    turns,
+    model: provider.model,
+    protocol: provider.protocol,
+  };
 }
 
 // Only require a chart plan for creation requests. Questions about charts can end in prose.
@@ -453,285 +420,7 @@ function combineDocumentPlans(calls: LlmToolCall[], docType: DocType, multiExper
 }
 
 function safeParseJsonObj(raw: string): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
-    // ignore
-  }
-  return {};
-}
-
-async function callLlmWithTools(params: {
-  provider: AiProviderConfig;
-  messages: LlmMessage[];
-  tools: LlmToolSchema[];
-  timeoutMs: number;
-  maxTokens?: number;
-}): Promise<LlmTurnResult> {
-  const { provider, messages, tools, timeoutMs } = params;
-  const base = provider.baseUrl.replace(/\/+$/, '');
-
-  if (provider.protocol === 'anthropic') {
-    const systemParts = messages
-      .filter((m): m is Extract<LlmMessage, { role: 'system' }> => m.role === 'system')
-      .map((m) => m.content)
-      .join('\n\n');
-
-    const anthMessages: Array<{ role: 'user' | 'assistant'; content: unknown }> = [];
-    for (const m of messages) {
-      if (m.role === 'system') continue;
-      if (m.role === 'user') {
-        anthMessages.push({ role: 'user', content: m.content });
-      } else if (m.role === 'assistant') {
-        const blocks: Array<Record<string, unknown>> = [];
-        if (m.content) blocks.push({ type: 'text', text: m.content });
-        if (m.toolCalls) {
-          for (const tc of m.toolCalls) {
-            blocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.arguments });
-          }
-        }
-        anthMessages.push({ role: 'assistant', content: blocks });
-      } else if (m.role === 'tool') {
-        const resultBlock = {
-          type: 'tool_result',
-          tool_use_id: m.toolCallId,
-          content: m.content,
-        };
-        const prev = anthMessages[anthMessages.length - 1];
-        if (prev && prev.role === 'user' && Array.isArray(prev.content)) {
-          (prev.content as unknown[]).push(resultBlock);
-        } else {
-          anthMessages.push({ role: 'user', content: [resultBlock] });
-        }
-      }
-    }
-
-    const endpoint = base.endsWith('/messages') ? base : `${base}/messages`;
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'anthropic-version': '2023-06-01',
-    };
-    if (provider.apiKey) headers['x-api-key'] = provider.apiKey;
-
-    const body: Record<string, unknown> = {
-      model: provider.model,
-      max_tokens: params.maxTokens ?? 4096,
-      temperature: 0.15,
-      ...(systemParts ? { system: systemParts } : {}),
-      messages: anthMessages,
-    };
-    if (tools.length > 0) {
-      body.tools = tools.map((t) => ({
-        name: t.name,
-        description: t.description,
-        input_schema: t.parameters,
-      }));
-    }
-
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok) {
-      const errText = (await res.text().catch(() => '')).slice(0, 260);
-      throw Object.assign(
-        new Error(`Anthropic 模型返回 HTTP ${res.status}${errText ? `: ${errText}` : ''}`),
-        { statusCode: 502 },
-      );
-    }
-    const json = (await res.json()) as {
-      content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
-    };
-    const textParts: string[] = [];
-    const toolCalls: LlmToolCall[] = [];
-    for (const block of json.content ?? []) {
-      if (block.type === 'text' && block.text) textParts.push(block.text);
-      if (block.type === 'tool_use' && block.name) {
-        toolCalls.push({
-          id: block.id || `tc_${toolCalls.length + 1}`,
-          name: block.name,
-          arguments: block.input ?? {},
-        });
-      }
-    }
-    return { text: textParts.join('\n').trim(), toolCalls };
-  }
-
-  if (provider.protocol === 'gemini') {
-    const systemText = messages
-      .filter((m): m is Extract<LlmMessage, { role: 'system' }> => m.role === 'system')
-      .map((m) => m.content)
-      .join('\n\n');
-
-    const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = [];
-    for (const m of messages) {
-      if (m.role === 'system') continue;
-      if (m.role === 'user') {
-        contents.push({ role: 'user', parts: [{ text: m.content }] });
-      } else if (m.role === 'assistant') {
-        const parts: Array<Record<string, unknown>> = [];
-        if (m.content) parts.push({ text: m.content });
-        if (m.toolCalls) {
-          for (const tc of m.toolCalls) {
-            parts.push({ functionCall: { name: tc.name, args: tc.arguments } });
-          }
-        }
-        contents.push({ role: 'model', parts });
-      } else if (m.role === 'tool') {
-        const respPart = {
-          functionResponse: {
-            name: m.name,
-            response: { result: m.content },
-          },
-        };
-        const prev = contents[contents.length - 1];
-        if (prev && prev.role === 'user' && prev.parts.some((p) => 'functionResponse' in p)) {
-          prev.parts.push(respPart);
-        } else {
-          contents.push({ role: 'user', parts: [respPart] });
-        }
-      }
-    }
-
-    const endpoint = `${base}/models/${encodeURIComponent(provider.model)}:generateContent${
-      provider.apiKey ? `?key=${encodeURIComponent(provider.apiKey)}` : ''
-    }`;
-    const body: Record<string, unknown> = {
-      contents,
-      generationConfig: { temperature: 0.15, maxOutputTokens: params.maxTokens ?? 4096 },
-      ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
-    };
-    if (tools.length > 0) {
-      body.tools = [
-        {
-          functionDeclarations: tools.map((t) => ({
-            name: t.name,
-            description: t.description,
-            parameters: t.parameters,
-          })),
-        },
-      ];
-    }
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok) {
-      const errText = (await res.text().catch(() => '')).slice(0, 260);
-      throw Object.assign(
-        new Error(`Gemini 模型返回 HTTP ${res.status}${errText ? `: ${errText}` : ''}`),
-        { statusCode: 502 },
-      );
-    }
-    const json = (await res.json()) as {
-      candidates?: Array<{
-        content?: {
-          parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }>;
-        };
-      }>;
-    };
-    const parts = json.candidates?.[0]?.content?.parts ?? [];
-    const textParts: string[] = [];
-    const toolCalls: LlmToolCall[] = [];
-    for (const part of parts) {
-      if (part.text) textParts.push(part.text);
-      if (part.functionCall?.name) {
-        toolCalls.push({
-          id: `gem_tc_${toolCalls.length + 1}`,
-          name: part.functionCall.name,
-          arguments: part.functionCall.args ?? {},
-        });
-      }
-    }
-    return { text: textParts.join('\n').trim(), toolCalls };
-  }
-
-  // Default: OpenAI-Compatible (/chat/completions — works for DeepSeek, Qwen, OpenAI, Gemini OpenAI-compat, Zhipu, Kimi, Ollama, vLLM)
-  const endpoint = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (provider.apiKey) headers.Authorization = `Bearer ${provider.apiKey}`;
-
-  const oaiMessages = messages.map((m) => {
-    if (m.role === 'tool') {
-      return { role: 'tool', tool_call_id: m.toolCallId, content: m.content };
-    }
-    if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
-      return {
-        role: 'assistant',
-        content: m.content || null,
-        tool_calls: m.toolCalls.map((tc) => ({
-          id: tc.id,
-          type: 'function',
-          function: {
-            name: tc.name,
-            arguments: JSON.stringify(tc.arguments),
-          },
-        })),
-      };
-    }
-    return { role: m.role, content: m.content };
-  });
-
-  const body: Record<string, unknown> = {
-    model: provider.model,
-    temperature: 0.15,
-    messages: oaiMessages,
-    ...(params.maxTokens ? { max_tokens: params.maxTokens } : {}),
-  };
-  if (tools.length > 0) {
-    body.tools = tools.map((t) => ({
-      type: 'function',
-      function: {
-        name: t.name,
-        description: t.description,
-        parameters: t.parameters,
-      },
-    }));
-    body.tool_choice = 'auto';
-  }
-
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!res.ok) {
-    const errText = (await res.text().catch(() => '')).slice(0, 260);
-    throw Object.assign(
-      new Error(`AI 模型服务返回异常状态码 HTTP ${res.status}${errText ? `: ${errText}` : ''}`),
-      { statusCode: 502 },
-    );
-  }
-  const json = (await res.json()) as {
-    choices?: Array<{
-      message?: {
-        content?: string | null;
-        tool_calls?: Array<{
-          id?: string;
-          function?: { name?: string; arguments?: string };
-        }>;
-      };
-    }>;
-  };
-  const msg = json.choices?.[0]?.message;
-  const text = typeof msg?.content === 'string' ? msg.content.trim() : '';
-  const toolCalls: LlmToolCall[] = (msg?.tool_calls ?? [])
-    .filter((tc) => Boolean(tc.function?.name))
-    .map((tc, idx) => ({
-      id: tc.id || `oai_tc_${idx + 1}`,
-      name: tc.function!.name!,
-      arguments: safeParseJsonObj(tc.function?.arguments ?? '{}'),
-    }));
-
-  return { text, toolCalls };
+  return parseToolArguments(raw);
 }
 
 // ============================================================================
@@ -942,7 +631,7 @@ function buildStagePlanTool(docType: DocType, role: DocRole): LlmToolSchema {
     props.slideOperations = {
       type: 'array',
       description:
-        'Ordered SlideToolOperation objects: add_slide{title,bodyText?,notes?,background?}, update_slide{slideIndex,title?,notes?,background?}, add_element{slideIndex,elementType?,content,x?,y?,w?,h?,bgColor?,textColor?}, duplicate_slide{slideIndex}, delete_slide{slideIndex}.',
+        'Ordered SlideToolOperation objects on a 960x540 (16:9) logical canvas (keep all elements within x:[32..928], y:[20..524], ZERO overlaps; do NOT set add_slide.bodyText when placing custom cards/charts/tables on the same slide): add_slide{title,subtitle?,bodyText?,notes?,background?,layout?}, add_chart{slideIndex?,chartType:"col|bar|line|area|pie|doughnut",title?,categories,series:[{name,values,color?}],x,y,w,h,showLegend?,showDataLabels?}, add_table{slideIndex?,headers,rows,x,y,w,h,headerBgColor?}, add_element{slideIndex?,elementType?:"title|text|card",content,x,y,w,h,bgColor?,borderColor?,textColor?,fontSize?,bold?,align?,valign?}, add_shape{slideIndex?,presetGeom?,content?,x,y,w,h,bgColor?,textColor?}, add_line{slideIndex?,presetGeom?,x,y,w,h,color?,endArrow?}, update_element{slideIndex,elementId,content?,x?,y?,w?,h?,...}, delete_element{slideIndex,elementId}, update_slide{slideIndex,title?,notes?,background?}, duplicate_slide{slideIndex}, delete_slide{slideIndex}.',
       items: { type: 'object' },
     };
   } else {
@@ -1023,8 +712,10 @@ function readSlideDeckForAgent(ydoc: Y.Doc) {
         .filter((e) => !e.fromMaster)
         .slice(0, 25)
         .map((e) => ({
+          id: e.id,
           type: e.type,
           x: e.x, y: e.y, w: e.w, h: e.h,
+          ...(e.presetGeom ? { presetGeom: e.presetGeom } : {}),
           content: (e.content ?? '').slice(0, 300),
           ...(e.table ? { tableRows: e.table.rows.length } : {}),
           ...(e.chart ? { chartTitle: e.chart.title, chartType: e.chart.chartType } : {}),
@@ -1142,10 +833,12 @@ function sanitizeProposedCells(input: unknown): ProposedCell[] | undefined {
 
 /**
  * Registers opt-in BYOK / Local Ollama AI endpoints:
- * - GET  /api/ai/status           (server config + built-in multi-provider preset catalog)
- * - POST /api/ai/test-connection  (verify any third-party LLM API key & endpoint)
+ * - GET  /api/ai/status           (server config + built-in 14-provider preset catalog)
+ * - POST /api/ai/models           (live model discovery across OpenAI/Anthropic/Gemini/Ollama/LM Studio/Azure)
+ * - POST /api/ai/test-connection  (reasoning-safe verify for any third-party LLM API key & endpoint)
  * - POST /api/ai/propose          (legacy single-shot read-only proposal endpoint for Doc/Slide/Sheet)
- * - POST /api/ai/sheet-agent      (multi-turn ReAct Tool-Calling Spreadsheet Agent with SSE & dry-run diff)
+ * - POST /api/ai/agent            (multi-turn ReAct Tool-Calling Office Agent with upstream SSE, retry & fallback)
+ * - POST /api/ai/sheet-agent      (spreadsheet alias for /api/ai/agent)
  */
 export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void {
   app.get('/api/ai/status', async () => {
@@ -1169,20 +862,52 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
   });
 
   app.post<{ Body: { provider?: Partial<AiProviderConfig> } }>(
+    '/api/ai/models',
+    { logLevel: 'silent' },
+    async (req, reply) => {
+      await deps.resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+      const cfg = readAiConfig();
+      const { provider, providerUrl } = resolveEffectiveProvider(req.body?.provider, cfg, {
+        requireModel: false,
+      });
+      try {
+        const discovered = await discoverProviderModels({
+          provider,
+          timeoutMs: Math.min(cfg.timeoutMs, 15_000),
+        });
+        return {
+          ok: true,
+          host: providerUrl.host,
+          protocol: provider.protocol,
+          source: discovered.source,
+          models: discovered.models,
+          ...(discovered.note ? { note: discovered.note } : {}),
+        };
+      } catch (err) {
+        const errPayload = getErrorPayload(err);
+        return reply.code(errPayload.statusCode).send(errPayload);
+      }
+    },
+  );
+
+  app.post<{ Body: { provider?: Partial<AiProviderConfig> } }>(
     '/api/ai/test-connection',
     { logLevel: 'silent' },
-    async (req) => {
+    async (req, reply) => {
       await deps.resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
       const cfg = readAiConfig();
       const { provider, providerUrl } = resolveEffectiveProvider(req.body?.provider, cfg);
+      const caps = resolveModelCapabilities(provider.protocol, provider.baseUrl, provider.model);
       const t0 = Date.now();
       try {
-        const res = await callLlmWithTools({
-          provider,
+        const { result } = await callLlmWithRetryAndFallback({
+          providers: [provider],
           messages: [{ role: 'user', content: 'Reply with OK only.' }],
           tools: [],
-          timeoutMs: Math.min(cfg.timeoutMs, 20_000),
-          maxTokens: 16,
+          timeoutMs: Math.min(cfg.timeoutMs, 25_000),
+          maxTokens: caps.minTestTokens,
+          isTestPing: true,
+          maxRetries: 0,
         });
         return {
           ok: true,
@@ -1190,18 +915,13 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
           protocol: provider.protocol,
           model: provider.model,
           latencyMs: Date.now() - t0,
-          replyExcerpt: res.text.slice(0, 60) || 'OK',
+          replyExcerpt: result.text.slice(0, 60) || (result.reasoning ? 'OK (reasoning)' : 'OK'),
+          capabilities: caps,
+          ...(result.usage ? { usage: result.usage } : {}),
         };
       } catch (err) {
-        const e = err as { statusCode?: number; message?: string; name?: string };
-        if (e.name === 'TimeoutError' || e.name === 'AbortError') {
-          throw Object.assign(new Error(`连接 ${providerUrl.host} 超时，请检查网络或模型地址`), {
-            statusCode: 504,
-          });
-        }
-        throw Object.assign(new Error(e.message || `无法连接 ${providerUrl.host}`), {
-          statusCode: e.statusCode ?? 502,
-        });
+        const errPayload = getErrorPayload(err);
+        return reply.code(errPayload.statusCode).send(errPayload);
       }
     },
   );
@@ -1210,8 +930,8 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
   // Unified Multi-Suite ReAct Tool-Calling AI Agent (/api/ai/agent + /api/ai/sheet-agent)
   // ==========================================================================
   const handleUnifiedAgent = async (
-    req: { body?: SheetAgentRequestBody; headers: Record<string, unknown> },
-    reply: import('fastify').FastifyReply,
+    req: FastifyRequest<{ Body: SheetAgentRequestBody }>,
+    reply: FastifyReply,
     forceSheetMode = false,
   ) => {
       const t0 = Date.now();
@@ -1262,7 +982,12 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
       }
 
       const cfg = readAiConfig();
-      const { provider, providerUrl } = resolveEffectiveProvider(req.body?.provider, cfg);
+      const { provider: primaryProvider, providerUrl: primaryProviderUrl } = resolveEffectiveProvider(
+        req.body?.provider,
+        cfg,
+      );
+      const fallbackProviders = resolveFallbackProviders(req.body?.fallbackProviders, cfg);
+      const providerChain: AiProviderConfig[] = [primaryProvider, ...fallbackProviders];
 
       let ydoc: Y.Doc;
       let docType: DocType =
@@ -1330,15 +1055,31 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
       }
       const mcp = createAgentMcpClient(app, user.id);
 
+      const runController = new AbortController();
+      const handleClientAbort = () => {
+        if (!reply.raw.writableEnded) {
+          runController.abort();
+        }
+      };
+      const handleReqClose = () => {
+        if (!req.raw.complete && !reply.raw.writableEnded) {
+          runController.abort();
+        }
+      };
+      req.raw.on('aborted', handleClientAbort);
+      req.raw.on('close', handleReqClose);
+      reply.raw.on('close', handleClientAbort);
+
       const sseWrite = (event: string, data: unknown) => {
-        if (!wantStream) return;
+        if (!wantStream || reply.raw.writableEnded || runController.signal.aborted) return;
         try {
           reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
         } catch {
-          // ignore client disconnect
+          runController.abort();
         }
       };
 
+      let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
       if (wantStream) {
         reply.hijack();
         reply.raw.writeHead(200, {
@@ -1348,6 +1089,16 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
           'X-Accel-Buffering': 'no',
           'Access-Control-Allow-Origin': String(req.headers.origin || '*'),
         });
+        heartbeatTimer = setInterval(() => {
+          if (!reply.raw.writableEnded && !runController.signal.aborted) {
+            try {
+              reply.raw.write(': ping\n\n');
+            } catch {
+              runController.abort();
+            }
+          }
+        }, 15_000);
+        heartbeatTimer.unref?.();
       }
 
       const steps: SheetAgentTraceStep[] = [];
@@ -1361,6 +1112,12 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
       let stagedSummaryLines: string[] = [];
       let stagedHighRisk = false;
       let finalAssistantText = '';
+      let activeProvider = primaryProvider;
+      let activeProviderUrl = primaryProviderUrl;
+      let fallbackUsed = false;
+      let anyTruncated = false;
+      let totalUsage: AiUsageMetrics | null = null;
+      const reasoningSegments: string[] = [];
 
       try {
         // Build doc-type-specific initial snapshot context
@@ -1491,13 +1248,14 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
         sseWrite('step', {
           step: 0,
           kind: 'tool_result',
-          summary: `已连接 ${provider.model}（${providerUrl.host}），正在分析「${contextLabel}」...`,
+          summary: `已连接 ${activeProvider.model}（${activeProviderUrl.host}），正在分析「${contextLabel}」...`,
         });
 
         let lastTurn = 0;
         let lastPlanError = '';
         let planningOnly = false;
         let hasPlan = false;
+        let llmTurnCount = 0;
         const recordStep = (step: SheetAgentTraceStep) => {
           steps.push(step);
           sseWrite('step', step);
@@ -1506,6 +1264,7 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
         // At most one extra planning turn. A progress message beside a tool call
         // is never a final answer, even when the read budget has been exhausted.
         for (let turn = 1; turn <= MAX_AGENT_TURNS + 1; turn++) {
+          if (runController.signal.aborted) break;
           lastTurn = turn;
           if (planningOnly) {
             recordStep({
@@ -1517,26 +1276,115 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
               content: `请完成原始制图任务。根据已读取的实际数据，现在一次调用 stage_plan，operations 数组中至少包含 ${chartCount} 个不同的 add_chart，标明 sheetName 和有效数据范围。不要再查询或只描述步骤。若资料不足，请说明具体缺少的范围或字段，不要编造数据或声称已经修改。`,
             });
           }
-          const turnRes = await callLlmWithTools({
-            provider,
+
+          // Prioritize whichever provider is currently active if fallback already succeeded on an earlier turn
+          const turnProviders = fallbackUsed
+            ? [activeProvider, ...providerChain.filter((p) => p !== activeProvider)]
+            : providerChain;
+
+          const callOutcome = await callLlmWithRetryAndFallback({
+            providers: turnProviders,
             messages,
             tools: planningOnly ? [stageTool] : docTools,
             timeoutMs: cfg.timeoutMs,
+            stream: wantStream,
+            signal: runController.signal,
+            callbacks: wantStream
+              ? {
+                  onReasoningDelta: (delta) => sseWrite('reasoning', { turn, delta }),
+                  onTextDelta: (delta) => sseWrite('token', { turn, delta }),
+                }
+              : undefined,
+            onRetry: ({ provider: retryProv, attempt, error, delayMs }) => {
+              recordStep({
+                step: turn,
+                kind: 'self_fix',
+                ok: false,
+                summary: `${retryProv.model} 触发${error.code === 'RATE_LIMITED' ? '限流' : '临时波动'}，${(delayMs / 1000).toFixed(1)}s 后进行第 ${attempt} 次重试…`,
+              });
+            },
+            onFallback: ({ from, to, error }) => {
+              recordStep({
+                step: turn,
+                kind: 'self_fix',
+                ok: false,
+                summary: `主模型 ${from.model} 不可用（${error.code}），已自动切换至备用模型 ${to.model}`,
+              });
+            },
           });
 
-          // Route direct JSON through the same permission, validation and preview path.
-          if (docType === 'sheet' && !turnRes.toolCalls.length && turnRes.text) {
+          const turnRes = callOutcome.result;
+          llmTurnCount += 1;
+          activeProvider = callOutcome.usedProvider;
+          activeProviderUrl = callOutcome.usedProviderUrl;
+          if (callOutcome.fallbackUsed) fallbackUsed = true;
+
+          if (turnRes.reasoning) {
+            reasoningSegments.push(turnRes.reasoning);
+          }
+          if (turnRes.usedTextToolFallback) {
+            recordStep({
+              step: turn,
+              kind: 'tool_result',
+              ok: true,
+              summary: '当前模型不支持原生工具调用，已自动启用兼容文本工具协议',
+            });
+          }
+          if (turnRes.truncated) {
+            anyTruncated = true;
+            recordStep({
+              step: turn,
+              kind: 'self_fix',
+              ok: false,
+              summary: '模型输出触及单次最大 Token 上限，部分内容可能不完整',
+            });
+          }
+          if (turnRes.usage) {
+            totalUsage = mergeUsageMetrics(
+              totalUsage,
+              turnRes.usage,
+              Date.now() - t0,
+              llmTurnCount,
+              activeProvider,
+            );
+            if (totalUsage) sseWrite('usage', totalUsage);
+          }
+
+          // Route direct JSON through the same permission, validation and preview path across all 4 suites.
+          if (!turnRes.toolCalls.length && turnRes.text) {
             const json = extractJsonObjectFromLlmText(turnRes.text);
-            if (json && Array.isArray(json.operations ?? json.sheetOperations)) {
-              turnRes.toolCalls = [{ name: 'stage_plan', id: `inline_${turn}`, arguments: {
-                operations: json.operations ?? json.sheetOperations,
-                summary: json.summary,
-              } }];
+            if (json) {
+              const hasSheetOps = docType === 'sheet' && Array.isArray(json.operations ?? json.sheetOperations);
+              const hasWordOps = docType === 'doc' && Array.isArray(json.wordOperations);
+              const hasSlideOps = docType === 'slide' && Array.isArray(json.slideOperations);
+              const hasPdfOps = docType === 'pdf' && Array.isArray(json.pdfOperations);
+              const hasWsActions = Array.isArray(json.workspaceActions) && json.workspaceActions.length > 0;
+              if (hasSheetOps || hasWordOps || hasSlideOps || hasPdfOps || hasWsActions) {
+                turnRes.toolCalls = [{
+                  name: 'stage_plan',
+                  id: `inline_${turn}`,
+                  arguments: {
+                    ...(hasSheetOps ? { operations: json.operations ?? json.sheetOperations } : {}),
+                    ...(hasWordOps ? { wordOperations: json.wordOperations } : {}),
+                    ...(hasSlideOps ? { slideOperations: json.slideOperations } : {}),
+                    ...(hasPdfOps ? { pdfOperations: json.pdfOperations } : {}),
+                    ...(hasWsActions ? { workspaceActions: json.workspaceActions } : {}),
+                    ...(typeof json.summary === 'string' ? { summary: json.summary } : {}),
+                  },
+                }];
+              }
             }
           }
           if (!turnRes.toolCalls.length) {
             if (chartCount && !planningOnly) {
-              if (turnRes.text) messages.push({ role: 'assistant', content: turnRes.text });
+              if (turnRes.text) {
+                messages.push({
+                  role: 'assistant',
+                  content: turnRes.text,
+                  ...(turnRes.reasoning ? { reasoningContent: turnRes.reasoning } : {}),
+                  ...(turnRes.thinkingBlocks?.length ? { thinkingBlocks: turnRes.thinkingBlocks } : {}),
+                });
+              }
               planningOnly = true;
               continue;
             }
@@ -1549,6 +1397,8 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
           messages.push({
             role: 'assistant',
             content: turnRes.text,
+            ...(turnRes.reasoning ? { reasoningContent: turnRes.reasoning } : {}),
+            ...(turnRes.thinkingBlocks?.length ? { thinkingBlocks: turnRes.thinkingBlocks } : {}),
             toolCalls: turnRes.toolCalls,
           });
 
@@ -1695,8 +1545,25 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
                     throw Object.assign(new Error('越权拦截：评论者无权修改 PPT 演示文稿'), { statusCode: 403 });
                   }
                   if (docType !== 'slide') throw new Error('当前文档不是 PPT 演示文稿');
-                  nextSlideOps = tc.arguments.slideOperations as SlideToolOperation[];
+                  nextSlideOps = tc.arguments.slideOperations.map((o) => normalizeSlideOperation(o));
                   const sRes = applySlideOperations(ydoc, nextSlideOps, { dryRun: true });
+                  // Self-correct out-of-bounds or overlapping slide elements before staging
+                  if (sRes.layoutIssues && sRes.layoutIssues.length > 0 && turn < MAX_AGENT_TURNS - 1) {
+                    throw new Error(
+                      `PPT 版面质检未通过（请修正坐标后重新调用 stage_plan）：\n- ${sRes.layoutIssues.join('\n- ')}`,
+                    );
+                  }
+                  // Encourage real native charts/tables when user asks for data statistics / dashboards
+                  const wantsDataViz = /统计|看板|仪表盘|图表|柱状|折线|饼图|趋势|分布|可视化|dashboard|chart/i.test(
+                    instruction,
+                  );
+                  const hasNativeDataViz = nextSlideOps.some((op) => op.op === 'add_chart' || op.op === 'add_table');
+                  const customBoxes = nextSlideOps.filter((op) => op.op === 'add_element' || op.op === 'add_shape').length;
+                  if (wantsDataViz && !hasNativeDataViz && customBoxes >= 3 && turn < MAX_AGENT_TURNS - 1) {
+                    throw new Error(
+                      '用户要求数据统计/可视化页面，当前方案全部由纯文本卡片组成，缺少原生图表或表格。请使用 add_chart（支持 col/bar/line/area/pie/doughnut）与 add_table 展示核心统计维度，再搭配顶部 KPI 卡片，并保持所有元素在 960×540 内零重叠。',
+                    );
+                  }
                   nextSummaryLines.push(...sRes.summaryLines);
                   highRisk = highRisk || sRes.isHighRisk;
                 }
@@ -1794,6 +1661,25 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
           }
         }
 
+        if (runController.signal.aborted) {
+          if (wantStream && !reply.raw.writableEnded) reply.raw.end();
+          return;
+        }
+
+        const totalDurationMs = Date.now() - t0;
+        const finalUsage: AiUsageMetrics | undefined = totalUsage
+          ? { ...totalUsage, durationMs: totalDurationMs, turns: llmTurnCount }
+          : {
+              inputTokens: 0,
+              outputTokens: 0,
+              totalTokens: 0,
+              durationMs: totalDurationMs,
+              turns: llmTurnCount,
+              model: activeProvider.model,
+              protocol: activeProvider.protocol,
+            };
+        const fullReasoning = reasoningSegments.join('\n\n').trim();
+
         const incomplete = !hasPlan && Boolean(chartCount || lastPlanError || !finalAssistantText);
         const charts = stagedOperations.filter((op) => op.op === 'add_chart');
         const summary = incomplete
@@ -1812,13 +1698,17 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
           ok: true,
           outcome: hasPlan ? 'preview' : incomplete ? 'incomplete' : 'answer',
           docType,
-          model: provider.model,
-          protocol: provider.protocol,
+          model: activeProvider.model,
+          protocol: activeProvider.protocol,
           privacyMode,
           summary,
           assistantMessage: incomplete ? `${summary}\n${explanation}` : hasPlan
             ? (charts.length ? summary : `已生成 ${stagedSummaryLines.length} 项变更的预览。`)
             : finalAssistantText,
+          ...(fullReasoning ? { reasoning: fullReasoning } : {}),
+          ...(finalUsage ? { usage: finalUsage } : {}),
+          ...(anyTruncated ? { truncated: true } : {}),
+          ...(fallbackUsed ? { fallbackUsed: true } : {}),
           operations: stagedOperations,
           wordOperations: stagedWordOps,
           slideOperations: stagedSlideOps,
@@ -1835,37 +1725,52 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
           source: 'ai_agent',
           toolName: `ai_${docType}_agent`,
           docId,
-          summary: `${provider.model}: ${payload.summary}`,
+          summary: `${activeProvider.model}: ${payload.summary}`,
           status: incomplete ? 'error' : 'ok',
-          latencyMs: Date.now() - t0,
+          latencyMs: totalDurationMs,
         });
 
         if (wantStream) {
+          if (finalUsage) sseWrite('usage', finalUsage);
           sseWrite('result', payload);
           sseWrite('done', { ok: true });
-          reply.raw.end();
+          if (!reply.raw.writableEnded) reply.raw.end();
           return;
         }
         return payload;
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'AI 代理执行失败';
-        const statusCode = (err as { statusCode?: number })?.statusCode;
+        if (runController.signal.aborted) {
+          if (wantStream && !reply.raw.writableEnded) reply.raw.end();
+          return;
+        }
+        const errPayload = getErrorPayload(err);
         await deps.recordAudit?.({
           userId: user.id,
           source: 'ai_agent',
           toolName: `ai_${docType}_agent`,
           docId,
-          summary: message,
-          status: statusCode === 403 || statusCode === 401 ? 'denied' : 'error',
+          summary: errPayload.message,
+          status: errPayload.statusCode === 403 || errPayload.statusCode === 401 ? 'denied' : 'error',
           latencyMs: Date.now() - t0,
         });
         if (wantStream) {
-          sseWrite('error', { message });
-          reply.raw.end();
+          sseWrite('error', {
+            code: errPayload.code,
+            message: errPayload.message,
+            hint: errPayload.hint,
+            ...(errPayload.upstreamStatus !== undefined
+              ? { upstreamStatus: errPayload.upstreamStatus }
+              : {}),
+          });
+          if (!reply.raw.writableEnded) reply.raw.end();
           return;
         }
-        throw err;
+        return reply.code(errPayload.statusCode).send(errPayload);
       } finally {
+        if (heartbeatTimer) clearInterval(heartbeatTimer);
+        req.raw.off('aborted', handleClientAbort);
+        req.raw.off('close', handleReqClose);
+        reply.raw.off('close', handleClientAbort);
         ydoc.destroy();
         await mcp.close();
       }
@@ -1889,7 +1794,7 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
   app.post<{ Body: AiProposeRequestBody }>(
     '/api/ai/propose',
     { logLevel: 'silent' },
-    async (req): Promise<AiProposeResponse> => {
+    async (req, reply) => {
       const user = await deps.resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
       const docId = typeof req.body?.docId === 'string' ? req.body.docId.trim() : '';
       const docType = req.body?.docType;
@@ -1957,8 +1862,8 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
 
       let turnRes: LlmTurnResult;
       try {
-        turnRes = await callLlmWithTools({
-          provider,
+        const outcome = await callLlmWithRetryAndFallback({
+          providers: [provider],
           messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: userPayload },
@@ -1966,20 +1871,13 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
           tools: [],
           timeoutMs: cfg.timeoutMs,
         });
+        turnRes = outcome.result;
       } catch (err: unknown) {
-        const e = err as { name?: string; message?: string; statusCode?: number };
+        const errPayload = getErrorPayload(err);
         console.warn(
-          `[api:ai] upstream request failed docId=${docId} docType=${docType} host=${providerUrl.host}: ${e?.name ?? 'Error'}`,
+          `[api:ai] upstream request failed docId=${docId} docType=${docType} host=${providerUrl.host}: ${errPayload.code}`,
         );
-        if (e?.name === 'TimeoutError' || e?.name === 'AbortError') {
-          throw Object.assign(new Error('AI 模型响应超时，请稍后重试或缩短选区内容'), {
-            statusCode: 504,
-          });
-        }
-        throw Object.assign(
-          new Error(e?.message || `无法连接 AI 模型服务（${providerUrl.host}），请检查服务是否启动`),
-          { statusCode: e?.statusCode ?? 502 },
-        );
+        return reply.code(errPayload.statusCode).send(errPayload);
       }
 
       const content = turnRes.text;
@@ -1997,27 +1895,30 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
           typeof parsed.proposedText === 'string' ? parsed.proposedText : undefined;
         const proposedCells = sanitizeProposedCells(parsed.proposedCells);
 
-        return {
+        const resp: AiProposeResponse = {
           mode: 'llm',
           summary,
           ...(proposedText !== undefined ? { proposedText } : {}),
           ...(proposedCells !== undefined ? { proposedCells } : {}),
         };
+        return resp;
       }
 
       if (isSheetProposal) {
-        return {
+        const resp: AiProposeResponse = {
           mode: 'llm',
           summary: 'AI 返回了文本说明（未解析出结构化单元格变更）',
           proposedText: content,
           proposedCells: [],
         };
+        return resp;
       }
-      return {
+      const resp: AiProposeResponse = {
         mode: 'llm',
         summary: 'AI 已生成修改建议，请确认后应用',
         proposedText: content,
       };
+      return resp;
     },
   );
 }

@@ -12,6 +12,8 @@ import {
 } from '@online-office/shared-schema';
 import type {
   AclEntry,
+  AiAgentStreamCallbacks,
+  AiListModelsResponse,
   AiProposeRequest,
   AiProposeResponse,
   AiProviderConfig,
@@ -2010,10 +2012,18 @@ export const demoApi = {
     throw new ApiError('纯前端 GitHub Pages 演示模式无法代理第三方模型请求，请本地/私有化部署后体验', 503);
   },
 
+  listAiModels: async (
+    _userId: string,
+    _provider?: Partial<AiProviderConfig>,
+  ): Promise<AiListModelsResponse> => {
+    throw new ApiError('纯前端 GitHub Pages 演示模式无法获取远程模型列表，请本地/私有化部署后体验', 503);
+  },
+
   runSheetAgentStream: async (
     _userId: string,
     _body: SheetAgentRequest,
-    _onStep?: (step: SheetAgentTraceStep) => void,
+    _callbacksOrOnStep?: ((step: SheetAgentTraceStep) => void) | AiAgentStreamCallbacks,
+    _signal?: AbortSignal,
   ): Promise<SheetAgentResponse> => {
     throw new ApiError('纯前端 GitHub Pages 演示模式不支持服务端 AI 表格代理，请部署后端 API 后体验完整功能', 503);
   },

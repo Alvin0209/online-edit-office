@@ -22,13 +22,37 @@ export type {
   WorkspaceToolAction,
 };
 
-export type AiProviderProtocol = 'openai' | 'anthropic' | 'gemini';
+export type AiProviderProtocol =
+  | 'openai'
+  | 'openai-responses'
+  | 'azure'
+  | 'anthropic'
+  | 'gemini';
+
+export type AiReasoningEffort = 'low' | 'medium' | 'high';
+
+export interface AiModelPresetInfo {
+  id: string;
+  label?: string;
+  contextWindow: number;
+  maxOutputTokens?: number;
+  supportsReasoning?: boolean;
+  supportsTools?: boolean;
+  inputPricePerMTok?: number;
+  outputPricePerMTok?: number;
+}
 
 export interface AiProviderConfig {
   protocol: AiProviderProtocol;
   baseUrl: string;
   model: string;
   apiKey?: string;
+  apiVersion?: string;
+  reasoningEffort?: AiReasoningEffort;
+  thinkingBudgetTokens?: number;
+  maxTokens?: number;
+  enablePromptCache?: boolean;
+  customHeaders?: Record<string, string>;
 }
 
 export interface AiProviderPreset {
@@ -39,7 +63,59 @@ export interface AiProviderPreset {
   defaultModel: string;
   requiresKey: boolean;
   isLocal?: boolean;
+  defaultApiVersion?: string;
   hint: string;
+  recommendedModels?: AiModelPresetInfo[];
+}
+
+export interface AiModelCapabilities {
+  isReasoningModel: boolean;
+  supportsReasoningEffort: boolean;
+  supportsAnthropicThinking: boolean;
+  supportsGeminiThinking: boolean;
+  useMaxCompletionTokens: boolean;
+  omitTemperature: boolean;
+  systemRole: 'system' | 'developer';
+  minTestTokens: number;
+  defaultMaxTokens: number;
+  supportsPromptCache: boolean;
+  supportsStreamUsage: boolean;
+  contextWindow: number;
+  inputPricePerMTok?: number;
+  outputPricePerMTok?: number;
+  cachedInputPricePerMTok?: number;
+}
+
+export interface AiUsageMetrics {
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens?: number;
+  cachedInputTokens?: number;
+  cacheCreationTokens?: number;
+  totalTokens: number;
+  estimatedCostUsd?: number;
+  durationMs?: number;
+  turns?: number;
+  model?: string;
+  protocol?: AiProviderProtocol;
+}
+
+export interface AiDiscoveredModel {
+  id: string;
+  label?: string;
+  ownedBy?: string;
+  contextWindow?: number;
+  supportsReasoning?: boolean;
+  supportsTools?: boolean;
+}
+
+export interface AiListModelsResponse {
+  ok: true;
+  host: string;
+  protocol: AiProviderProtocol;
+  source: 'live' | 'preset';
+  models: AiDiscoveredModel[];
+  note?: string;
 }
 
 export interface AiStatusResponse {
@@ -60,6 +136,8 @@ export interface AiTestConnectionResponse {
   model: string;
   latencyMs: number;
   replyExcerpt: string;
+  capabilities?: AiModelCapabilities;
+  usage?: AiUsageMetrics;
 }
 
 export interface SheetAgentTraceStep {
@@ -68,6 +146,13 @@ export interface SheetAgentTraceStep {
   toolName?: string;
   summary: string;
   ok?: boolean;
+}
+
+export interface AiAgentStreamCallbacks {
+  onStep?: (step: SheetAgentTraceStep) => void;
+  onToken?: (delta: string, turn: number) => void;
+  onReasoning?: (delta: string, turn: number) => void;
+  onUsage?: (usage: AiUsageMetrics) => void;
 }
 
 export type AiMcpTool = 'office_list_org_tree' | 'office_search_docs' | 'office_read_doc';
@@ -86,6 +171,7 @@ export interface SheetAgentRequest {
   privacyMode?: 'full' | 'schema_only';
   stream?: boolean;
   provider?: Partial<AiProviderConfig>;
+  fallbackProviders?: Array<Partial<AiProviderConfig>>;
   yjsStateV2Base64?: string;
 }
 
@@ -98,6 +184,10 @@ export interface SheetAgentResponse {
   privacyMode: 'full' | 'schema_only';
   summary: string;
   assistantMessage: string;
+  reasoning?: string;
+  usage?: AiUsageMetrics;
+  truncated?: boolean;
+  fallbackUsed?: boolean;
   operations: SheetToolOperation[];
   wordOperations?: WordToolOperation[];
   slideOperations?: SlideToolOperation[];
@@ -314,13 +404,21 @@ export interface MoveConflictPayload {
 export class ApiError extends Error {
   statusCode: number;
   code?: string;
+  hint?: string;
+  upstreamStatus?: number;
   payload?: MoveConflictPayload;
 
-  constructor(message: string, statusCode: number, payload?: MoveConflictPayload) {
+  constructor(
+    message: string,
+    statusCode: number,
+    payload?: MoveConflictPayload & { hint?: string; upstreamStatus?: number },
+  ) {
     super(message);
     this.name = 'ApiError';
     this.statusCode = statusCode;
     this.code = payload?.code;
+    this.hint = payload?.hint;
+    this.upstreamStatus = payload?.upstreamStatus;
     this.payload = payload;
   }
 }

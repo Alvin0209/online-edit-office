@@ -318,4 +318,147 @@ describe('AI expert selection and MCP library', () => {
       await app.close();
     }
   });
+
+  it('self-corrects PPT overlap/overflow and pure-text fake-chart plans in the ReAct loop', async () => {
+    const app = Fastify();
+    const seen: ModelRequest[] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      seen.push(JSON.parse(String(init.body)));
+      if (seen.length === 1) {
+        // Turn 1: model reproduces the exact overlapping bodyText + out-of-bounds footer mistake
+        return Response.json({
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [{
+                id: 'call_bad_1',
+                type: 'function',
+                function: {
+                  name: 'stage_plan',
+                  arguments: JSON.stringify({
+                    summary: '新增数据统计页',
+                    slideOperations: [
+                      { op: 'add_slide', title: '数据统计看板', bodyText: '• 周期 2026 Q1\n• 8 个部门' },
+                      { op: 'add_element', elementType: 'card', content: '效率 +42%', x: 40, y: 120, w: 208, h: 90 },
+                      { op: 'add_element', elementType: 'text', content: '越界注脚', x: 40, y: 555, w: 880, h: 24 },
+                    ],
+                  }),
+                },
+              }],
+            },
+          }],
+        });
+      }
+      if (seen.length === 2) {
+        // Turn 2: model fixes overlap/overflow, but still submits 3 pure-text cards with 0 charts/tables
+        return Response.json({
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [{
+                id: 'call_bad_2',
+                type: 'function',
+                function: {
+                  name: 'stage_plan',
+                  arguments: JSON.stringify({
+                    summary: '纯文字卡片版看板',
+                    slideOperations: [
+                      { op: 'add_slide', title: '数据统计看板', subtitle: '2026 Q1' },
+                      { op: 'add_element', elementType: 'card', content: 'KPI 1', x: 40, y: 104, w: 280, h: 90 },
+                      { op: 'add_element', elementType: 'card', content: '假趋势图', x: 40, y: 210, w: 420, h: 240 },
+                      { op: 'add_element', elementType: 'card', content: '假分布表', x: 480, y: 210, w: 420, h: 240 },
+                    ],
+                  }),
+                },
+              }],
+            },
+          }],
+        });
+      }
+      if (seen.length === 3) {
+        // Turn 3: model emits clean non-overlapping dashboard with real native add_chart + add_table
+        return Response.json({
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [{
+                id: 'call_good_3',
+                type: 'function',
+                function: {
+                  name: 'stage_plan',
+                  arguments: JSON.stringify({
+                    summary: '新增高保真统计看板（含原生图表与表格）',
+                    slideOperations: [
+                      { op: 'add_slide', title: '数据统计看板：协同效率提升 42%', subtitle: '2026 Q1 模拟统计' },
+                      { op: 'add_element', elementType: 'card', content: '效率提升\n+42.8%', x: 40, y: 104, w: 208, h: 84 },
+                      {
+                        op: 'add_chart',
+                        chartType: 'col',
+                        title: '周度协同趋势',
+                        categories: ['W1', 'W4', 'W8', 'W12'],
+                        series: [{ name: '编辑量', values: [5120, 6480, 8760, 10240] }],
+                        x: 40,
+                        y: 202,
+                        w: 432,
+                        h: 286,
+                      },
+                      {
+                        op: 'add_table',
+                        headers: ['部门', '占比', '延迟'],
+                        rows: [['研发', '38%', '74ms'], ['产品', '22%', '82ms']],
+                        x: 488,
+                        y: 202,
+                        w: 432,
+                        h: 286,
+                      },
+                    ],
+                  }),
+                },
+              }],
+            },
+          }],
+        });
+      }
+      return Response.json({
+        choices: [{ message: { role: 'assistant', content: '已生成含原生柱状图与明细表的无重叠统计看板。' } }],
+      });
+    });
+
+    registerAiRoutes(app, {
+      resolveCurrentUser: async () => user,
+      requireDocRole: async () => 'editor',
+      loadLiveYDoc: async () => documentOf('slide'),
+    });
+
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/ai/agent',
+        payload: {
+          docId,
+          docType: 'slide',
+          instruction: '帮我新增一页做数据统计的ppt页数据模拟即可，要求很复杂的',
+          expertIds: ['slide'],
+          enabledMcpTools: [],
+          provider: { baseUrl: 'http://127.0.0.1:11434/v1', model: 'deepseek-chat', protocol: 'openai' },
+        },
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      expect(body.outcome).toBe('preview');
+      expect(seen.length).toBeGreaterThanOrEqual(3);
+      // Turn 2 saw the overlap/overflow error from Turn 1
+      expect(JSON.stringify(seen[1].messages)).toContain('PPT 版面质检未通过');
+      // Turn 3 saw the data-viz nudge from Turn 2
+      expect(JSON.stringify(seen[2].messages)).toContain('add_chart');
+      // Final staged plan contains real native chart & table
+      expect(body.slideOperations.some((op: { op: string }) => op.op === 'add_chart')).toBe(true);
+      expect(body.slideOperations.some((op: { op: string }) => op.op === 'add_table')).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
 });

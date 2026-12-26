@@ -2,11 +2,14 @@ import type { DocRole, DocType, ImportWarning, OrgNodeDto, OrgNodeType } from '@
 import {
   ApiError,
   type AclEntry,
+  type AiAgentStreamCallbacks,
+  type AiListModelsResponse,
   type AiProposeRequest,
   type AiProposeResponse,
   type AiProviderConfig,
   type AiStatusResponse,
   type AiTestConnectionResponse,
+  type AiUsageMetrics,
   type CollabTokenResponse,
   type DocListItem,
   type McpAuditLogItem,
@@ -411,12 +414,23 @@ const liveApi = {
       body: JSON.stringify({ provider }),
     }),
 
+  listAiModels: (userId: string, provider?: Partial<AiProviderConfig>) =>
+    request<AiListModelsResponse>('/api/ai/models', userId, {
+      method: 'POST',
+      body: JSON.stringify({ provider }),
+    }),
+
   runSheetAgentStream: async (
     userId: string,
     body: SheetAgentRequest,
-    onStep?: (step: SheetAgentTraceStep) => void,
+    callbacksOrOnStep?: ((step: SheetAgentTraceStep) => void) | AiAgentStreamCallbacks,
     signal?: AbortSignal,
   ): Promise<SheetAgentResponse> => {
+    const callbacks: AiAgentStreamCallbacks =
+      typeof callbacksOrOnStep === 'function'
+        ? { onStep: callbacksOrOnStep }
+        : callbacksOrOnStep ?? {};
+
     const res = await fetch(`${API_BASE}/api/ai/agent`, {
       signal,
       method: 'POST',
@@ -429,13 +443,15 @@ const liveApi = {
     if (!res.ok) {
       const text = await res.text();
       let detail = text;
+      let parsedPayload: (MoveConflictPayload & { hint?: string; upstreamStatus?: number }) | undefined;
       try {
-        const parsed = JSON.parse(text) as { message?: string };
+        const parsed = JSON.parse(text) as MoveConflictPayload & { hint?: string; upstreamStatus?: number };
+        parsedPayload = parsed;
         if (parsed?.message) detail = parsed.message;
       } catch {
         // ignore
       }
-      throw new ApiError(detail || `AI 助手调用失败（HTTP ${res.status}）`, res.status);
+      throw new ApiError(detail || `AI 助手调用失败（HTTP ${res.status}）`, res.status, parsedPayload);
     }
 
     const contentType = res.headers.get('content-type') ?? '';
@@ -447,39 +463,89 @@ const liveApi = {
     const decoder = new TextDecoder();
     let buffer = '';
     let finalResult: SheetAgentResponse | null = null;
-    let streamError: string | null = null;
+    let streamError: { message: string; code?: string; hint?: string; upstreamStatus?: number } | null = null;
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const blocks = buffer.split('\n\n');
-      buffer = blocks.pop() ?? '';
-      for (const block of blocks) {
-        let evName = 'message';
-        let dataLine = '';
-        for (const line of block.split('\n')) {
-          if (line.startsWith('event:')) evName = line.slice(6).trim();
-          else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+    const processSseBlock = (block: string) => {
+      if (!block.trim()) return;
+      let evName = 'message';
+      const dataLines: string[] = [];
+      for (const rawLine of block.split(/\r?\n/)) {
+        if (!rawLine || rawLine.startsWith(':')) continue;
+        if (rawLine.startsWith('event:')) {
+          evName = rawLine.slice(6).trim();
+        } else if (rawLine.startsWith('data:')) {
+          const after = rawLine.slice(5);
+          dataLines.push(after.startsWith(' ') ? after.slice(1) : after);
         }
-        if (!dataLine) continue;
-        try {
-          const payload = JSON.parse(dataLine) as Record<string, unknown>;
-          if (evName === 'step' && onStep) {
-            onStep(payload as unknown as SheetAgentTraceStep);
-          } else if (evName === 'result') {
-            finalResult = payload as unknown as SheetAgentResponse;
-          } else if (evName === 'error') {
-            streamError = String(payload.message ?? 'AI 代理执行失败');
+      }
+      if (dataLines.length === 0) return;
+      const dataStr = dataLines.join('\n');
+      try {
+        const payload = JSON.parse(dataStr) as Record<string, unknown>;
+        if (evName === 'step' && callbacks.onStep) {
+          callbacks.onStep(payload as unknown as SheetAgentTraceStep);
+        } else if (evName === 'token' && callbacks.onToken) {
+          if (typeof payload.delta === 'string' && payload.delta) {
+            callbacks.onToken(payload.delta, Number(payload.turn ?? 1) || 1);
           }
-        } catch {
-          // ignore malformed SSE chunk
+        } else if (evName === 'reasoning' && callbacks.onReasoning) {
+          if (typeof payload.delta === 'string' && payload.delta) {
+            callbacks.onReasoning(payload.delta, Number(payload.turn ?? 1) || 1);
+          }
+        } else if (evName === 'usage' && callbacks.onUsage) {
+          callbacks.onUsage(payload as unknown as AiUsageMetrics);
+        } else if (evName === 'result') {
+          finalResult = payload as unknown as SheetAgentResponse;
+        } else if (evName === 'error') {
+          streamError = {
+            message: String(payload.message ?? 'AI 代理执行失败'),
+            code: typeof payload.code === 'string' ? payload.code : undefined,
+            hint: typeof payload.hint === 'string' ? payload.hint : undefined,
+            upstreamStatus: typeof payload.upstreamStatus === 'number' ? payload.upstreamStatus : undefined,
+          };
         }
+      } catch {
+        // ignore malformed SSE chunk
+      }
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const blocks = buffer.split(/\r?\n\r?\n/);
+        buffer = blocks.pop() ?? '';
+        for (const block of blocks) {
+          processSseBlock(block);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        processSseBlock(buffer);
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
       }
     }
 
-    if (streamError) {
-      throw new ApiError(streamError, 502);
+    if (streamError !== null) {
+      const errInfo = streamError as {
+        message: string;
+        code?: string;
+        hint?: string;
+        upstreamStatus?: number;
+      };
+      throw new ApiError(errInfo.message, errInfo.upstreamStatus ?? 502, {
+        statusCode: errInfo.upstreamStatus ?? 502,
+        code: errInfo.code ?? 'UNKNOWN',
+        message: errInfo.message,
+        hint: errInfo.hint,
+        upstreamStatus: errInfo.upstreamStatus,
+      });
     }
     if (!finalResult) {
       throw new ApiError('AI 助手连接意外中断，未返回结果', 502);
