@@ -17,8 +17,10 @@ import {
   applySlideOperations,
   applyWordOperations,
   getSheetOverview,
+  normalizePdfOperationsBatch,
   normalizeSheetOperation,
-  normalizeSlideOperation,
+  normalizeSlideOperationsBatch,
+  normalizeWordOperation,
   querySheetCells,
   readSheetRange,
 } from '@online-office/shared-schema';
@@ -29,7 +31,9 @@ import {
   getErrorPayload,
   isLocalOrPrivateHost,
   normalizeBaseUrl,
+  parseTextToolCalls,
   parseToolArguments,
+  repairAndParseJsonObject,
 } from './llm/client.js';
 import {
   AI_PROVIDER_PRESETS,
@@ -175,6 +179,7 @@ export interface SheetAgentResponse {
 
 const VALID_DOC_TYPES = new Set<DocType>(['doc', 'sheet', 'slide', 'pdf']);
 const VALID_EFFORTS = new Set<AiReasoningEffort>(['low', 'medium', 'high']);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_INSTRUCTION_CHARS = 4_000;
 const MAX_SELECTION_TEXT_CHARS = 32_000;
 const MAX_SELECTED_CELLS = 500;
@@ -390,32 +395,120 @@ function requestedChartCount(instruction: string): number {
   return /[几多数](?:个|张|幅|种|些)|多做|多画|several|multiple|\bcharts\b/i.test(instruction) ? 2 : 1;
 }
 
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(',')}}`;
+}
+
+/**
+ * Detects whether the user explicitly asked to mutate the document or workspace
+ * (as opposed to analysis, questions, summaries, or advice-only requests).
+ */
+function hasExplicitWriteIntent(instruction: string, docType: DocType): boolean {
+  const readOrAdviceOnly =
+    /^(?:怎么|如何|为什么|是否|能否|可否|请问)|不要(?:修改|改|新增|添加|创建|生成|写入|删除|重命名)|不用(?:修改|改|新增|添加|创建|生成)|无需(?:修改|改)|只(?:想|需|要)?(?:分析|解释|看看|回答|总结|梳理|检查|查看|说明|提建议|给建议)|仅(?:分析|回答|总结|查看|提建议)|\b(?:how to|why|suggest|recommend|explain only|do not edit|don't edit)\b/i;
+  if (readOrAdviceOnly.test(instruction)) return false;
+
+  if (docType === 'sheet' && requestedChartCount(instruction) > 0) return true;
+
+  const generalWriteVerb =
+    /(?:修改|改写|重写|写入|填充|填写|录入|追加|插入|新增|新建|创建|生成|制作|搭建|绘制|补全|补充|替换|删除|移除|清理|美化|排版|格式化|冻结|排序|去重|汇总|重命名|改名|归档|移动|打快照|创建快照|做一?[份个张页套表图]|写一?[份篇段页]|加一?[个行列表页注])|\b(?:add|insert|create|write|update|replace|delete|remove|format|rename|move|append|prepend|build|generate)\s+(?:a\s+|an\s+|the\s+)?(?:slide|chart|table|row|col|column|sheet|formula|heading|section|callout|list|toc|note|highlight|underline|strikeout|rect|stamp|annotation|document|snapshot)\b/i;
+  if (generalWriteVerb.test(instruction)) return true;
+
+  if (docType === 'pdf') {
+    return /(?:添加|加上|标出|标注|高亮|划线|下划线|删除线|框选|盖章|批注|便签|便利贴)/.test(instruction);
+  }
+  if (docType === 'slide') {
+    return /(?:做|加|新增|生成|制作|设计|创建).{0,16}(?:PPT|幻灯片|页面|封面|看板|对比页|时间线|双栏|演讲备注|备注)/i.test(
+      instruction,
+    );
+  }
+  if (docType === 'doc') {
+    return /(?:写入|插入|追加|生成|替换).{0,16}(?:章节|段落|表格|目录|提示框|callout|列表|分页|文档|纪要)/i.test(
+      instruction,
+    );
+  }
+  return false;
+}
+
+/**
+ * Detects weak-model "progress-only stall" replies (e.g. "好的，我先为您查看/处理...")
+ * emitted with 0 tool calls instead of actually calling `stage_plan`.
+ */
+function isProgressOnlyStall(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 360) return false;
+  // Never treat refusal, permission denial, or missing-data clarification as a progress stall
+  if (/权限不足|无权|无法执行|缺少|不足|请提供|请指定|未找到|需要你|请确认|不能修改|只读|不支持/.test(trimmed)) {
+    return false;
+  }
+  const progressPattern =
+    /(?:好的[，,。！!]?\s*)?(?:我|现在|接下来|下面|首先|马上|立刻|稍等)?(?:先|将|准备|开始|正准备|正在|这就|马上|立即)(?:为您|帮你|为你|帮您)?(?:查看|读取|扫描|检查|分析|确认|整理|规划|设计|制作|生成|创建|编写|撰写|添加|插入|修改|更新|调整|重命名|移动|批注|处理|执行|调用)|\b(?:let me|i will now|i'll start by|first,?\s*i'll|sure,?\s*i'll|working on it)\b/i;
+  if (progressPattern.test(trimmed)) return true;
+  return /^(?:好的|收到|明白|没问题|可以|ok)[，,。！!\s]*(?:我(?:这就|马上|来|先).{0,80})?$/i.test(trimmed);
+}
+
 function isStageCall(name: string) {
   return name === 'stage_plan' || name === 'sheet_stage_operations';
 }
 
-// A provider can split one task into parallel plans (e.g. formulas and a chart).
-// Preview native edits as one ordered batch. Leave mixed or ambiguous plans for correction.
-function combineDocumentPlans(calls: LlmToolCall[], docType: DocType, multiExpert: boolean): LlmToolCall[] {
+// A provider can split one task into parallel plans (e.g. write_range + format_range, or add_slide + add_chart).
+// Safely merge ordered non-duplicate same-docType operations into one batch for both single-expert and multi-expert runs.
+function combineDocumentPlans(calls: LlmToolCall[], docType: DocType): LlmToolCall[] {
   const plans = calls.filter((call) => isStageCall(call.name));
   if (plans.length < 2) return calls;
   const field = { sheet: 'operations', doc: 'wordOperations', slide: 'slideOperations', pdf: 'pdfOperations' }[docType];
   const operations: unknown[] = [];
+  const workspaceActions: unknown[] = [];
+  const summaries: string[] = [];
+
   for (const { name, arguments: args } of plans) {
     if (docType !== 'sheet' && name !== 'stage_plan') return calls;
+    if (typeof args._parseError === 'string') return calls;
     const ops = args[field] ?? (docType === 'sheet' ? args.sheetOperations : undefined);
-    if (!Array.isArray(ops) || !ops.length) return calls;
+    const ws = args.workspaceActions;
+    const hasOps = Array.isArray(ops) && ops.length > 0;
+    const hasWs = Array.isArray(ws) && ws.length > 0;
+    if (!hasOps && !hasWs) return calls;
     for (const [key, value] of Object.entries(args)) {
-      if (key === 'summary' || value === ops || (Array.isArray(value) && !value.length)) continue;
+      if (
+        key === 'summary' ||
+        value === ops ||
+        value === ws ||
+        (Array.isArray(value) && !value.length)
+      ) {
+        continue;
+      }
       return calls;
     }
-    if (!multiExpert && (docType !== 'sheet' || !ops.every((op) => op?.op === 'add_chart'))) return calls;
-    operations.push(...ops);
+    if (hasOps) operations.push(...ops);
+    if (hasWs) workspaceActions.push(...ws);
+    if (typeof args.summary === 'string' && args.summary.trim() && !summaries.includes(args.summary.trim())) {
+      summaries.push(args.summary.trim());
+    }
   }
-  if (multiExpert && new Set(operations.map((op) => JSON.stringify(op))).size !== operations.length) return calls;
+
+  // Reject duplicate parallel plans so splitPlan catches them instead of silently dropping/duplicating
+  if (new Set(operations.map((op) => stableStringify(op))).size !== operations.length) return calls;
+  if (new Set(workspaceActions.map((a) => stableStringify(a))).size !== workspaceActions.length) return calls;
+
+  const mergedArgs: Record<string, unknown> = {
+    ...(summaries.length > 0 ? { summary: summaries.join('；') } : {}),
+    ...(operations.length > 0 ? { [field]: operations } : {}),
+    ...(workspaceActions.length > 0 ? { workspaceActions } : {}),
+  };
+
   return [
     ...calls.filter((call) => !isStageCall(call.name)),
-    { ...plans[0], arguments: { [field]: operations } },
+    { ...plans[0], arguments: mergedArgs },
   ];
 }
 
@@ -617,28 +710,28 @@ function buildStagePlanTool(docType: DocType, role: DocRole): LlmToolSchema {
     props.operations = {
       type: 'array',
       description:
-        'Ordered SheetToolOperation objects (A1 coordinates). Exact fields: write_range{startCell,values,sheetName?}, fill_formula{sourceCell,targetRange,formula?,sheetName?}, format_range{range,style,sheetName?}, add_chart{chartType:column|stacked_column|bar|line|area|pie|doughnut|combo|scatter,title,dataRange?,categoriesRange?,series?,showLegend?,legendPosition?,showDataLabels?,smooth?,palette?,sheetName?}, update_chart{chartId?,titleMatch?,chartType?,title?,dataRange?,showDataLabels?,palette?}, delete_chart{chartId?,titleMatch?}, auto_fit{sheetName?,range?,columns?,rows?}, set_filter{range?,clear?,sheetName?}, add_conditional_format{range,ruleType:dataBar|colorScale|greaterThan|lessThan|between|equal|textContains|negative,value?,value2?,bgColor?,textColor?,positiveColor?,sheetName?}, set_cell_note{cell,note,sheetName?}, set_freeze{rows,cols,sheetName?}, create_sheet{name}, rename_sheet{sheetName,newName}, delete_sheet{sheetName}, merge_cells{range}, set_column_width{range,width}, set_row_height{startRow,endRow?,height}, insert_rows/delete_rows{atRow,count}, insert_cols/delete_cols{atCol,count}, clear_range{range}, sort_range{range,sortByCol,order?,hasHeader?}, deduplicate_rows{range,keyCols?,hasHeader?}, create_summary_sheet{groupByCol,valueCols,targetSheetName,aggregation?,sourceSheetName?}.',
+        'Ordered SheetToolOperation objects (A1 coordinates). Prefer high-level ops: create_styled_table{sheetName?,startCell?,headers,rows,totalRow?,totalLabel?,numberFormats?,theme?:business|emerald|slate,freezeHeader?,autoFit?}, add_total_row{sheetName?,label?,startRow?,endRow?}, add_calculated_column{sheetName?,header,formula,col?,startRow?,endRow?,numberFormat?}, create_summary_sheet{groupByCol,valueCols,targetSheetName,aggregation?,sourceSheetName?}, add_chart{chartType:column|stacked_column|bar|line|area|pie|doughnut|combo|scatter,title,dataRange?,categoriesRange?,series?,showLegend?,legendPosition?,showDataLabels?,smooth?,palette?,sheetName?}, auto_fit{sheetName?,range?,columns?,rows?}. Also supports: write_range{startCell,values,sheetName?}, fill_formula{sourceCell,targetRange,formula?,sheetName?}, format_range{range,style,sheetName?}, update_chart, delete_chart, set_filter, add_conditional_format, set_cell_note, set_freeze{rows,cols}, create_sheet{name}, rename_sheet{sheetName,newName}, delete_sheet{sheetName}, merge_cells, set_column_width, set_row_height, insert_rows/delete_rows, insert_cols/delete_cols, clear_range, sort_range, deduplicate_rows.',
       items: { type: 'object' },
     };
   } else if (docType === 'doc') {
     props.wordOperations = {
       type: 'array',
       description:
-        'Ordered WordToolOperation objects: append_markdown{markdown}, prepend_markdown{markdown}, insert_after_heading{headingMatch,markdown}, replace_all_markdown{markdown}, find_replace{find,replace,replaceAll?}, insert_table{headers,rows}, generate_toc{}, cleanup_empty_lines{}.',
+        'Ordered WordToolOperation objects: insert_heading{level?,text,afterHeading?}, insert_paragraph{text|markdown,align?,afterHeading?}, insert_callout{tone?:info|warning|success|danger,title?,text|markdown,afterHeading?}, insert_list{style?:bullet|ordered|task,items,afterHeading?}, insert_table{headers,rows,afterHeading?,headerBgColor?,stripeBgColor?,colWidths?}, insert_page_break{afterHeading?}, replace_section{headingMatch,markdown,keepHeading?}, append_markdown{markdown}, prepend_markdown{markdown}, insert_after_heading{headingMatch,markdown}, replace_all_markdown{markdown}, find_replace{find,replace,replaceAll?}, generate_toc{}, cleanup_empty_lines{}.',
       items: { type: 'object' },
     };
   } else if (docType === 'slide') {
     props.slideOperations = {
       type: 'array',
       description:
-        'Ordered SlideToolOperation objects on a 960x540 (16:9) logical canvas (keep all elements within x:[32..928], y:[20..524], ZERO overlaps; do NOT set add_slide.bodyText when placing custom cards/charts/tables on the same slide): add_slide{title,subtitle?,bodyText?,notes?,background?,layout?}, add_chart{slideIndex?,chartType:"col|bar|line|area|pie|doughnut",title?,categories,series:[{name,values,color?}],x,y,w,h,showLegend?,showDataLabels?}, add_table{slideIndex?,headers,rows,x,y,w,h,headerBgColor?}, add_element{slideIndex?,elementType?:"title|text|card",content,x,y,w,h,bgColor?,borderColor?,textColor?,fontSize?,bold?,align?,valign?}, add_shape{slideIndex?,presetGeom?,content?,x,y,w,h,bgColor?,textColor?}, add_line{slideIndex?,presetGeom?,x,y,w,h,color?,endArrow?}, update_element{slideIndex,elementId,content?,x?,y?,w?,h?,...}, delete_element{slideIndex,elementId}, update_slide{slideIndex,title?,notes?,background?}, duplicate_slide{slideIndex}, delete_slide{slideIndex}.',
+        'Ordered SlideToolOperation objects on a 960x540 (16:9) canvas. Prefer zero-overlap high-level builders first: build_cover_slide{title,subtitle?,presenter?,date?,theme?:light|dark|executive,notes?}, build_dashboard_slide{title,subtitle?,theme?,kpis?:[{label,value,delta?,tone?}],left?:{kind:chart|table|cards|bullets,...},right?:{kind:chart|table|cards|bullets,...},footer?,notes?}, build_comparison_slide{title,subtitle?,theme?,columns:[{title,badge?,points,highlight?}],conclusion?,notes?}, build_timeline_slide{title,subtitle?,theme?,steps:[{phase,title,detail,metric?}],footer?,notes?}, build_two_column_slide{title,subtitle?,theme?,left,right,footer?,notes?}. Low-level surgical ops (keep x:[32..928], y:[20..524], ZERO overlaps, omit add_slide.bodyText on custom layouts): add_slide, add_chart, add_table, add_element, add_shape, add_line, update_element{slideIndex,elementId,...}, delete_element{slideIndex,elementId}, update_slide, duplicate_slide, delete_slide.',
       items: { type: 'object' },
     };
   } else {
     props.pdfOperations = {
       type: 'array',
       description:
-        'Ordered PdfToolOperation objects (normalized 0..1 coordinates): add_note{page,x,y,text,color?}, add_highlight{page,x,y,width?,height?,text?,color?}.',
+        'Ordered PdfToolOperation objects (normalized 0..1 coordinates, 1-based page): add_note{page,x,y,text,color?}, add_highlight{page,x,y,width?,height?,text?,textQuote?,color?}, add_underline{page,x,y,width?,height?,text?,color?}, add_strikeout{page,x,y,width?,height?,text?,color?}, add_rect{page,x,y,width?,height?,text?,color?,strokeWidth?}, add_stamp{page,x,y,width?,height?,text?,color?}.',
       items: { type: 'object' },
     };
   }
@@ -647,7 +740,7 @@ function buildStagePlanTool(docType: DocType, role: DocRole): LlmToolSchema {
     name: 'stage_plan',
     description:
       role === 'commenter'
-        ? 'Validate and stage PDF review annotations (add_note / add_highlight) only. Commenters cannot modify workspace metadata or document content.'
+        ? 'Validate and stage PDF review annotations (add_note / add_highlight / add_underline / add_strikeout / add_rect / add_stamp) only. Commenters cannot modify workspace metadata or document content.'
         : 'Validate and stage the complete execution plan (document edits and/or workspace actions such as rename_document, move_document, create_document, create_snapshot). Automatically runs dry-run validation before presenting to the user.',
     parameters: {
       type: 'object',
@@ -664,30 +757,161 @@ function readWordDocTextForAgent(ydoc: Y.Doc): {
 } {
   const frag = ydoc.getXmlFragment(YDOC_ROOTS.PROSEMIRROR);
   const headings: Array<{ level: number; text: string }> = [];
-  const lines: string[] = [];
-  const collectText = (el: Y.XmlElement): string => {
+  const blocks: string[] = [];
+
+  const collectInline = (el: Y.XmlElement): string => {
     let s = '';
     for (let j = 0; j < el.length; j++) {
       const ch = el.get(j);
-      if (ch instanceof Y.XmlText) s += ch.toString();
-      else if (ch instanceof Y.XmlElement) s += collectText(ch);
+      if (ch instanceof Y.XmlText) {
+        s += ch.toString();
+      } else if (ch instanceof Y.XmlElement) {
+        if (ch.nodeName === 'hardBreak') s += '\n';
+        else s += collectInline(ch);
+      }
     }
     return s;
   };
+
+  const renderList = (el: Y.XmlElement, depth = 0): string => {
+    const indent = '  '.repeat(depth);
+    const items: string[] = [];
+    for (let i = 0; i < el.length; i++) {
+      const li = el.get(i);
+      if (!(li instanceof Y.XmlElement)) continue;
+      const isTask = el.nodeName === 'taskList' || li.nodeName === 'taskItem';
+      const checked = Boolean(li.getAttribute('checked'));
+      const prefix = isTask
+        ? `${indent}- [${checked ? 'x' : ' '}] `
+        : el.nodeName === 'orderedList'
+          ? `${indent}${i + 1}. `
+          : `${indent}- `;
+      const parts: string[] = [];
+      const nested: string[] = [];
+      for (let j = 0; j < li.length; j++) {
+        const sub = li.get(j);
+        if (sub instanceof Y.XmlElement && (sub.nodeName === 'bulletList' || sub.nodeName === 'orderedList' || sub.nodeName === 'taskList')) {
+          const rendered = renderList(sub, depth + 1);
+          if (rendered) nested.push(rendered);
+        } else if (sub instanceof Y.XmlElement) {
+          const t = collectInline(sub).trim();
+          if (t) parts.push(t);
+        } else if (sub instanceof Y.XmlText) {
+          const t = sub.toString().trim();
+          if (t) parts.push(t);
+        }
+      }
+      const line = `${prefix}${parts.join(' ')}`.trimEnd();
+      if (line.trim()) items.push(line);
+      if (nested.length > 0) items.push(...nested);
+    }
+    return items.join('\n');
+  };
+
+  const renderBlock = (el: Y.XmlElement): string => {
+    switch (el.nodeName) {
+      case 'heading': {
+        const txt = collectInline(el).trim();
+        if (!txt) return '';
+        const level = Math.max(1, Math.min(6, Number(el.getAttribute('level') ?? 1) || 1));
+        headings.push({ level, text: txt });
+        return `${'#'.repeat(level)} ${txt}`;
+      }
+      case 'paragraph':
+        return collectInline(el).trim();
+      case 'table': {
+        const rows: string[] = [];
+        for (let r = 0; r < el.length; r++) {
+          const tr = el.get(r);
+          if (!(tr instanceof Y.XmlElement)) continue;
+          const cells: string[] = [];
+          for (let c = 0; c < tr.length; c++) {
+            const td = tr.get(c);
+            if (td instanceof Y.XmlElement) {
+              const cellTxt = collectInline(td).replace(/\s+/g, ' ').replace(/\|/g, '\\|').trim();
+              cells.push(cellTxt);
+            }
+          }
+          if (cells.length > 0) {
+            rows.push(`| ${cells.join(' | ')} |`);
+            if (r === 0) {
+              rows.push(`| ${cells.map(() => '---').join(' | ')} |`);
+            }
+          }
+        }
+        return rows.join('\n');
+      }
+      case 'bulletList':
+      case 'orderedList':
+      case 'taskList':
+        return renderList(el, 0);
+      case 'callout': {
+        const tone = String(el.getAttribute('tone') ?? el.getAttribute('type') ?? 'info').toUpperCase();
+        const title = String(el.getAttribute('title') ?? '').trim();
+        const innerLines: string[] = [];
+        for (let j = 0; j < el.length; j++) {
+          const sub = el.get(j);
+          if (sub instanceof Y.XmlElement) {
+            const rendered = renderBlock(sub);
+            if (rendered) innerLines.push(rendered);
+          } else if (sub instanceof Y.XmlText) {
+            const t = sub.toString().trim();
+            if (t) innerLines.push(t);
+          }
+        }
+        const header = title ? `> [!${tone}] ${title}` : `> [!${tone}]`;
+        const body = innerLines
+          .join('\n')
+          .split('\n')
+          .filter(Boolean)
+          .map((l) => `> ${l}`)
+          .join('\n');
+        return body ? `${header}\n${body}` : header;
+      }
+      case 'blockquote': {
+        const innerLines: string[] = [];
+        for (let j = 0; j < el.length; j++) {
+          const sub = el.get(j);
+          if (sub instanceof Y.XmlElement) {
+            const rendered = renderBlock(sub);
+            if (rendered) innerLines.push(rendered);
+          } else if (sub instanceof Y.XmlText) {
+            const t = sub.toString().trim();
+            if (t) innerLines.push(t);
+          }
+        }
+        return innerLines
+          .join('\n')
+          .split('\n')
+          .filter(Boolean)
+          .map((l) => `> ${l}`)
+          .join('\n');
+      }
+      case 'codeBlock': {
+        const lang = String(el.getAttribute('language') ?? '').trim();
+        const code = collectInline(el);
+        return `\`\`\`${lang}\n${code}\n\`\`\``;
+      }
+      case 'pageBreak':
+        return '--- (page break) ---';
+      case 'horizontalRule':
+        return '---';
+      default:
+        return collectInline(el).trim();
+    }
+  };
+
   for (let i = 0; i < frag.length; i++) {
     const ch = frag.get(i);
     if (ch instanceof Y.XmlElement) {
-      const txt = collectText(ch).trim();
-      if (ch.nodeName === 'heading' && txt) {
-        const level = Number(ch.getAttribute('level') ?? 1) || 1;
-        headings.push({ level, text: txt });
-        lines.push(`${'#'.repeat(Math.max(1, Math.min(6, level)))} ${txt}`);
-      } else if (txt) {
-        lines.push(txt);
-      }
+      const rendered = renderBlock(ch);
+      if (rendered) blocks.push(rendered);
+    } else if (ch instanceof Y.XmlText) {
+      const t = ch.toString().trim();
+      if (t) blocks.push(t);
     }
   }
-  const full = lines.join('\n\n');
+  const full = blocks.join('\n\n');
   return {
     headings,
     blockCount: frag.length,
@@ -724,6 +948,203 @@ function readSlideDeckForAgent(ydoc: Y.Doc) {
   };
 }
 
+function buildLiveFixExample(
+  ydoc: Y.Doc,
+  docType: DocType,
+  privacyMode: 'full' | 'schema_only',
+  errorMsg: string,
+): Record<string, unknown> {
+  if (docType === 'sheet') {
+    const overview = getSheetOverview(ydoc, { sampleRows: 1 });
+    const availableSheets = overview.sheets.map((s) => ({
+      name: s.name,
+      usedRangeA1: s.usedRangeA1,
+      headers: s.columns.map((c) => `${c.col}:${c.header}`),
+    }));
+    const target = overview.activeSheetName || overview.sheets[0]?.name || 'Sheet1';
+    const targetSheetInfo = overview.sheets.find((s) => s.name === target) ?? overview.sheets[0];
+    const sampleRange = targetSheetInfo?.usedRangeA1 && targetSheetInfo.usedRangeA1 !== 'A1'
+      ? targetSheetInfo.usedRangeA1
+      : 'A1:C4';
+    const exampleOps = /#VALUE!/.test(errorMsg)
+      ? [
+          { op: 'write_range', sheetName: target, startCell: 'D2', values: [['=IFERROR(B2/C2, 0)']] },
+          { op: 'format_range', sheetName: target, range: 'D2:D10', style: { numberFormat: '0.00%;-0.00%;"—"' } },
+        ]
+      : /图表|add_chart/i.test(errorMsg)
+        ? [
+            {
+              op: 'add_chart',
+              sheetName: target,
+              chartType: 'column',
+              title: `${target}核心指标对比`,
+              dataRange: sampleRange,
+            },
+          ]
+        : [
+            {
+              op: 'write_range',
+              sheetName: target,
+              startCell: 'A1',
+              values: [['指标', '数值'], ['示例项', 100]],
+            },
+            { op: 'auto_fit', sheetName: target },
+          ];
+    return {
+      privacyMode,
+      availableSheets,
+      exampleStagePlan: {
+        summary: `更新「${target}」`,
+        operations: exampleOps,
+      },
+    };
+  }
+
+  if (docType === 'doc') {
+    const wordSummary = readWordDocTextForAgent(ydoc);
+    const firstHeading = wordSummary.headings[0]?.text;
+    const exampleOp =
+      firstHeading && /heading|标题|章节|section/i.test(errorMsg)
+        ? { op: 'insert_after_heading', headingMatch: firstHeading, markdown: '补充内容段落。' }
+        : { op: 'append_markdown', markdown: '## 新增章节\n\n正文内容。' };
+    return {
+      headings: wordSummary.headings,
+      blockCount: wordSummary.blockCount,
+      exampleStagePlan: {
+        summary: '更新 Word 文档内容',
+        wordOperations: [exampleOp],
+      },
+    };
+  }
+
+  if (docType === 'slide') {
+    const deck = readSlideDeckForAgent(ydoc);
+    const slidesSummary = deck.slides.map((s) => ({
+      slideIndex: s.slideIndex,
+      title: s.title,
+      width: s.width,
+      height: s.height,
+      elementIds: s.elements.map((e) => e.id),
+    }));
+    const firstElId = deck.slides[0]?.elements[0]?.id;
+    const exampleOps =
+      firstElId && /elementId|未找到元素|update_element|delete_element/i.test(errorMsg)
+        ? [{ op: 'update_element', slideIndex: 1, elementId: firstElId, content: '更新后的文本内容' }]
+        : [
+            {
+              op: 'build_dashboard_slide',
+              title: '核心数据看板',
+              subtitle: '2026 Q1 概览',
+              theme: 'light',
+              kpis: [
+                { label: '核心指标 A', value: '1,280', delta: '+18%', tone: 'blue' },
+                { label: '核心指标 B', value: '96.4%', delta: '+2.1pp', tone: 'green' },
+              ],
+              left: {
+                kind: 'chart',
+                chartType: 'col',
+                title: '季度趋势',
+                categories: ['Q1', 'Q2', 'Q3', 'Q4'],
+                series: [{ name: '营收', values: [320, 410, 490, 580] }],
+              },
+              right: {
+                kind: 'table',
+                headers: ['维度', '数值'],
+                rows: [['华东', '42%'], ['华南', '31%']],
+              },
+              footer: '数据口径：2026 Q1 汇总',
+            },
+          ];
+    return {
+      slideCount: deck.slideCount,
+      slides: slidesSummary,
+      exampleStagePlan: {
+        summary: '新增无重叠专业幻灯片',
+        slideOperations: exampleOps,
+      },
+    };
+  }
+
+  // PDF
+  const metaMap = ydoc.getMap(YDOC_ROOTS.META);
+  const anns = new PdfYjsModel(ydoc).listAnnotations();
+  const maxAnnPage = anns.reduce((max, a) => Math.max(max, a.pageNumber || 1), 1);
+  const rawPageCount = Number(metaMap.get('pageCount'));
+  const pageCount = Number.isFinite(rawPageCount) && rawPageCount >= 1 ? Math.round(rawPageCount) : maxAnnPage;
+  return {
+    pageCount,
+    existingAnnotationCount: anns.length,
+    exampleStagePlan: {
+      summary: '在第 1 页添加 PDF 审阅批注',
+      pdfOperations: [
+        { op: 'add_note', page: 1, x: 0.12, y: 0.18, text: '建议核对此处条款细节', color: '#FEF08A' },
+        { op: 'add_highlight', page: 1, x: 0.1, y: 0.3, width: 0.45, height: 0.03, color: '#FDE047' },
+      ],
+    },
+  };
+}
+
+const WORKSPACE_ACTION_ALIASES: Record<string, WorkspaceToolAction['action']> = {
+  rename_document: 'rename_document',
+  rename: 'rename_document',
+  rename_doc: 'rename_document',
+  rename_file: 'rename_document',
+  update_title: 'rename_document',
+  set_title: 'rename_document',
+  move_document: 'move_document',
+  move: 'move_document',
+  move_doc: 'move_document',
+  move_file: 'move_document',
+  archive: 'move_document',
+  archive_doc: 'move_document',
+  archive_document: 'move_document',
+  create_document: 'create_document',
+  create_doc: 'create_document',
+  new_doc: 'create_document',
+  new_document: 'create_document',
+  create_file: 'create_document',
+  create_snapshot: 'create_snapshot',
+  snapshot: 'create_snapshot',
+  backup: 'create_snapshot',
+  save_snapshot: 'create_snapshot',
+  create_backup: 'create_snapshot',
+};
+
+const WORKSPACE_DOCTYPE_ALIASES: Record<string, DocType> = {
+  doc: 'doc',
+  word: 'doc',
+  docx: 'doc',
+  document: 'doc',
+  text: 'doc',
+  markdown: 'doc',
+  sheet: 'sheet',
+  excel: 'sheet',
+  xlsx: 'sheet',
+  xls: 'sheet',
+  spreadsheet: 'sheet',
+  workbook: 'sheet',
+  csv: 'sheet',
+  slide: 'slide',
+  slides: 'slide',
+  ppt: 'slide',
+  pptx: 'slide',
+  presentation: 'slide',
+  deck: 'slide',
+  pdf: 'pdf',
+};
+
+function parseOptionalFolderUuid(raw: unknown, actionName: string): string | null {
+  if (raw === null || raw === undefined) return null;
+  const str = String(raw).trim();
+  if (!str || str.toLowerCase() === 'null' || str.toLowerCase() === 'root') return null;
+  if (!UUID_RE.test(str)) {
+    throw new Error(
+      `${actionName} 的 parentFolderId="${str}" 不是有效的部门目录 UUID，请先调用 workspace_list_org_tree 获取真实部门 id（或传 null 表示未归类）`,
+    );
+  }
+  return str;
+}
+
 function normalizeWorkspaceActions(
   raw: unknown,
   currentTitle: string,
@@ -734,7 +1155,8 @@ function normalizeWorkspaceActions(
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
-    const action = String(obj.action ?? '').trim();
+    const rawAction = String(obj.action ?? obj.op ?? obj.type ?? '').trim().toLowerCase();
+    const action = WORKSPACE_ACTION_ALIASES[rawAction];
     if (action === 'rename_document') {
       const title = String(obj.title ?? obj.newTitle ?? obj.name ?? '').trim().slice(0, 120);
       if (!title) throw new Error('rename_document 缺少新文件名 "title"');
@@ -744,10 +1166,8 @@ function normalizeWorkspaceActions(
       actions.push({ action: 'rename_document', title });
       summaryLines.push(`重命名当前文件标题「${currentTitle}」→「${title}」`);
     } else if (action === 'move_document') {
-      const parentFolderId =
-        obj.parentFolderId === null || obj.parentFolderId === ''
-          ? null
-          : String(obj.parentFolderId ?? obj.orgNodeId ?? '').trim();
+      const rawFolder = obj.parentFolderId ?? obj.orgNodeId ?? obj.folderId ?? obj.targetFolderId ?? null;
+      const parentFolderId = parseOptionalFolderUuid(rawFolder, 'move_document');
       const orgName = typeof obj.orgName === 'string' ? obj.orgName.trim() : undefined;
       actions.push({ action: 'move_document', parentFolderId, ...(orgName ? { orgName } : {}) });
       summaryLines.push(
@@ -756,50 +1176,33 @@ function normalizeWorkspaceActions(
           : '移出部门目录（设为未归类）',
       );
     } else if (action === 'create_document') {
-      const dt = String(obj.docType ?? 'doc').trim() as DocType;
-      if (!VALID_DOC_TYPES.has(dt)) throw new Error(`create_document 无效文档类型 "${dt}"`);
-      const title = String(obj.title ?? '').trim() || '新建文档';
+      const rawDt = String(obj.docType ?? obj.fileType ?? 'doc').trim().toLowerCase();
+      const dt = WORKSPACE_DOCTYPE_ALIASES[rawDt];
+      if (!dt || !VALID_DOC_TYPES.has(dt)) {
+        throw new Error(`create_document 无效文档类型 "${rawDt}"（支持 doc / sheet / slide / pdf）`);
+      }
+      const title = String(obj.title ?? obj.name ?? '').trim() || '新建文档';
       const templateId = typeof obj.templateId === 'string' && obj.templateId.trim() ? obj.templateId.trim() : undefined;
-      const parentFolderId =
-        typeof obj.parentFolderId === 'string' && obj.parentFolderId.trim() ? obj.parentFolderId.trim() : null;
+      const rawFolder = obj.parentFolderId ?? obj.orgNodeId ?? obj.folderId ?? null;
+      const parentFolderId = parseOptionalFolderUuid(rawFolder, 'create_document');
       actions.push({ action: 'create_document', docType: dt, title, ...(templateId ? { templateId } : {}), parentFolderId });
       summaryLines.push(`新建 ${dt.toUpperCase()} 文档「${title}」`);
     } else if (action === 'create_snapshot') {
-      const label = String(obj.label ?? '').trim() || 'AI 里程碑快照';
+      const label = String(obj.label ?? obj.snapshotLabel ?? obj.name ?? obj.title ?? '').trim() || 'AI 里程碑快照';
       const description = typeof obj.description === 'string' ? obj.description.trim() : undefined;
       actions.push({ action: 'create_snapshot', label, ...(description ? { description } : {}) });
       summaryLines.push(`创建历史版本快照「${label}」`);
     } else {
-      throw new Error(`不支持的工作区动作 action="${action}"`);
+      throw new Error(
+        `不支持的工作区动作 action="${rawAction}"（支持 rename_document / move_document / create_document / create_snapshot）`,
+      );
     }
   }
   return { actions, summaryLines };
 }
 
 function extractJsonObjectFromLlmText(raw: string): Record<string, unknown> | null {
-  const trimmed = raw.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : trimmed;
-  try {
-    const parsed = JSON.parse(candidate) as unknown;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
-    const firstBrace = candidate.indexOf('{');
-    const lastBrace = candidate.lastIndexOf('}');
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-      try {
-        const parsed = JSON.parse(candidate.slice(firstBrace, lastBrace + 1)) as unknown;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>;
-        }
-      } catch {
-        return null;
-      }
-    }
-  }
-  return null;
+  return repairAndParseJsonObject(raw).parsed;
 }
 
 function sanitizeProposedCells(input: unknown): ProposedCell[] | undefined {
@@ -1254,8 +1657,12 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
         let lastTurn = 0;
         let lastPlanError = '';
         let planningOnly = false;
+        let planningOnlyReason: 'chart' | 'stall' | null = null;
+        let stageForbidden = false;
+        let circuitBroken = false;
         let hasPlan = false;
         let llmTurnCount = 0;
+        const failureCounts = new Map<string, number>();
         const recordStep = (step: SheetAgentTraceStep) => {
           steps.push(step);
           sseWrite('step', step);
@@ -1266,15 +1673,25 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
         for (let turn = 1; turn <= MAX_AGENT_TURNS + 1; turn++) {
           if (runController.signal.aborted) break;
           lastTurn = turn;
-          if (planningOnly) {
+          if (planningOnly && !stageForbidden) {
+            const isChartFollowup = planningOnlyReason === 'chart' || Boolean(chartCount);
             recordStep({
-              step: turn, kind: 'self_fix',
-              summary: '尚未收到完整图表方案，正在根据已读数据重新规划…',
+              step: turn,
+              kind: 'self_fix',
+              summary: isChartFollowup
+                ? '尚未收到完整图表方案，正在根据已读数据重新规划…'
+                : '检测到仅回复进度说明而未调用 stage_plan，正在引导立即提交结构化方案…',
             });
-            messages.push({
-              role: 'user',
-              content: `请完成原始制图任务。根据已读取的实际数据，现在一次调用 stage_plan，operations 数组中至少包含 ${chartCount} 个不同的 add_chart，标明 sheetName 和有效数据范围。不要再查询或只描述步骤。若资料不足，请说明具体缺少的范围或字段，不要编造数据或声称已经修改。`,
-            });
+            const followupPrompt = isChartFollowup
+              ? `请完成原始制图任务。根据已读取的实际数据，现在一次调用 stage_plan，operations 数组中至少包含 ${chartCount} 个不同的 add_chart，标明 sheetName 和有效数据范围。不要再查询或只描述步骤。若资料不足，请说明具体缺少的范围或字段，不要编造数据或声称已经修改。`
+              : docType === 'sheet'
+                ? '请立即执行用户的表格修改请求。根据已掌握的工作簿信息，现在直接调用 stage_plan，在 operations 数组中给出完整操作（或 workspaceActions）。不要只回复“我先查看/马上处理”等进度说明；若资料不足，请明确指出缺少的字段或范围。'
+                : docType === 'doc'
+                  ? '请立即执行用户的 Word 文档修改请求。现在直接调用 stage_plan，在 wordOperations 数组中提交结构化操作（或 workspaceActions）。不要只回复进度说明。'
+                  : docType === 'slide'
+                    ? '请立即执行用户的 PPT 修改请求。现在直接调用 stage_plan，在 slideOperations 数组中优先使用高层零重叠模板（build_cover_slide / build_dashboard_slide / build_comparison_slide / build_timeline_slide / build_two_column_slide）或精确坐标操作。不要只回复进度说明。'
+                    : '请立即执行用户的 PDF 批注请求。现在直接调用 stage_plan，在 pdfOperations 数组中提交结构化批注（add_note / add_highlight / add_underline / add_strikeout / add_rect / add_stamp，坐标为 0..1）。不要只回复进度说明。';
+            messages.push({ role: 'user', content: followupPrompt });
           }
 
           // Prioritize whichever provider is currently active if fallback already succeeded on an earlier turn
@@ -1282,10 +1699,22 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
             ? [activeProvider, ...providerChain.filter((p) => p !== activeProvider)]
             : providerChain;
 
+          const turnTools = stageForbidden
+            ? docTools.filter((t) => !isStageCall(t.name))
+            : planningOnly
+              ? [stageTool]
+              : docTools;
+
+          const activeCallableNames = new Set(callableNames);
+          if (stageForbidden) {
+            activeCallableNames.delete('stage_plan');
+            activeCallableNames.delete('sheet_stage_operations');
+          }
+
           const callOutcome = await callLlmWithRetryAndFallback({
             providers: turnProviders,
             messages,
-            tools: planningOnly ? [stageTool] : docTools,
+            tools: turnTools,
             timeoutMs: cfg.timeoutMs,
             stream: wantStream,
             signal: runController.signal,
@@ -1350,8 +1779,23 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
             if (totalUsage) sseWrite('usage', totalUsage);
           }
 
-          // Route direct JSON through the same permission, validation and preview path across all 4 suites.
+          // 1) HTTP 200 Text-Embedded Tool-Call Rescue (<tool_call>, <function_call>, [TOOL_CALLS], bare {"name","arguments"})
           if (!turnRes.toolCalls.length && turnRes.text) {
+            const rescued = parseTextToolCalls(turnRes.text, activeCallableNames);
+            if (rescued.toolCalls.length > 0) {
+              turnRes.toolCalls = rescued.toolCalls;
+              turnRes.text = rescued.cleanText;
+              recordStep({
+                step: turn,
+                kind: 'tool_result',
+                ok: true,
+                summary: `从文本响应中自动解析并接管 ${rescued.toolCalls.length} 个嵌入工具调用`,
+              });
+            }
+          }
+
+          // 2) Route direct JSON operations through the same permission, validation and preview path across all 4 suites.
+          if (!turnRes.toolCalls.length && turnRes.text && !stageForbidden) {
             const json = extractJsonObjectFromLlmText(turnRes.text);
             if (json) {
               const hasSheetOps = docType === 'sheet' && Array.isArray(json.operations ?? json.sheetOperations);
@@ -1375,8 +1819,15 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
               }
             }
           }
+
           if (!turnRes.toolCalls.length) {
-            if (chartCount && !planningOnly) {
+            const shouldRecoverStall =
+              !planningOnly &&
+              !stageForbidden &&
+              !circuitBroken &&
+              (Boolean(chartCount) ||
+                (hasExplicitWriteIntent(instruction, docType) && isProgressOnlyStall(turnRes.text)));
+            if (shouldRecoverStall) {
               if (turnRes.text) {
                 messages.push({
                   role: 'assistant',
@@ -1386,14 +1837,15 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
                 });
               }
               planningOnly = true;
+              planningOnlyReason = chartCount ? 'chart' : 'stall';
               continue;
             }
             finalAssistantText = turnRes.text;
             break;
           }
 
-          turnRes.toolCalls = combineDocumentPlans(turnRes.toolCalls, docType, experts.length > 1);
-          const splitPlan = experts.length > 1 && turnRes.toolCalls.filter((tc) => isStageCall(tc.name)).length > 1;
+          turnRes.toolCalls = combineDocumentPlans(turnRes.toolCalls, docType);
+          const splitPlan = turnRes.toolCalls.filter((tc) => isStageCall(tc.name)).length > 1;
           messages.push({
             role: 'assistant',
             content: turnRes.text,
@@ -1437,7 +1889,18 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
             let toolOutput: unknown;
             let toolOk = true;
             try {
-              if (!callableNames.has(tc.name) || (planningOnly && !isStageCall(tc.name))) {
+              if (typeof tc.arguments._parseError === 'string') {
+                throw new Error(
+                  `工具 ${tc.name} 的 JSON 参数解析失败：${tc.arguments._parseError}。请输出严格合法的 JSON 对象（使用双引号且不含尾逗号）。`,
+                );
+              }
+              if (stageForbidden && isStageCall(tc.name)) {
+                throw Object.assign(
+                  new Error('越权拦截：权限不足，禁止重试 stage_plan。'),
+                  { statusCode: 403 },
+                );
+              }
+              if (!activeCallableNames.has(tc.name) || (planningOnly && !isStageCall(tc.name))) {
                 throw new Error('当前会话未启用此工具。请仅使用已提供的工具或说明缺少哪些资料。');
               }
               const workspaceTool = workspaceTools.find((tool) => tool.name === tc.name);
@@ -1496,6 +1959,7 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
                 }
                 const wsNorm = normalizeWorkspaceActions(tc.arguments.workspaceActions, docTitle);
                 const nextSummaryLines: string[] = [...wsNorm.summaryLines];
+                const allWarnings: string[] = [];
                 let nextSheetOps: SheetToolOperation[] = [];
                 let nextWordOps: WordToolOperation[] = [];
                 let nextSlideOps: SlideToolOperation[] = [];
@@ -1520,11 +1984,12 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
                     return { ...op, sheetName: op.sheetName ?? targetSheet };
                   });
                   nextDiff = applySheetOperations(ydoc, nextSheetOps, { dryRun: true });
-                  // Self-correct `#VALUE!` formula trap automatically before staging if turns remain!
+                  // Always enforce `#VALUE!` formula trap guardrail (never disable on final turn!)
                   const valueTrapWarn = nextDiff.warnings.find((w) => w.includes('公式 #VALUE! 风险预警'));
-                  if (valueTrapWarn && turn < MAX_AGENT_TURNS - 1) {
+                  if (valueTrapWarn) {
                     throw new Error(valueTrapWarn);
                   }
+                  allWarnings.push(...nextDiff.warnings);
                   nextSummaryLines.push(...nextDiff.summaryLines);
                   highRisk = highRisk || nextDiff.isHighRisk;
                 }
@@ -1534,8 +1999,9 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
                     throw Object.assign(new Error('越权拦截：评论者无权修改 Word 文档正文'), { statusCode: 403 });
                   }
                   if (docType !== 'doc') throw new Error('当前文档不是 Word 文档');
-                  nextWordOps = tc.arguments.wordOperations as WordToolOperation[];
+                  nextWordOps = tc.arguments.wordOperations.map((o) => normalizeWordOperation(o));
                   const wRes = applyWordOperations(ydoc, nextWordOps, { dryRun: true });
+                  if (wRes.warnings?.length) allWarnings.push(...wRes.warnings);
                   nextSummaryLines.push(...wRes.summaryLines);
                   highRisk = highRisk || wRes.isHighRisk;
                 }
@@ -1545,23 +2011,31 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
                     throw Object.assign(new Error('越权拦截：评论者无权修改 PPT 演示文稿'), { statusCode: 403 });
                   }
                   if (docType !== 'slide') throw new Error('当前文档不是 PPT 演示文稿');
-                  nextSlideOps = tc.arguments.slideOperations.map((o) => normalizeSlideOperation(o));
+                  const slideBatch = normalizeSlideOperationsBatch(tc.arguments.slideOperations);
+                  nextSlideOps = slideBatch.operations;
+                  if (slideBatch.warnings.length > 0) allWarnings.push(...slideBatch.warnings);
                   const sRes = applySlideOperations(ydoc, nextSlideOps, { dryRun: true });
-                  // Self-correct out-of-bounds or overlapping slide elements before staging
-                  if (sRes.layoutIssues && sRes.layoutIssues.length > 0 && turn < MAX_AGENT_TURNS - 1) {
+                  if (sRes.warnings?.length) allWarnings.push(...sRes.warnings);
+                  // Always enforce PPT layout audit (never disable on final turn!)
+                  if (sRes.layoutIssues && sRes.layoutIssues.length > 0) {
                     throw new Error(
-                      `PPT 版面质检未通过（请修正坐标后重新调用 stage_plan）：\n- ${sRes.layoutIssues.join('\n- ')}`,
+                      `PPT 版面质检未通过（请修正坐标或改用高层模板后重新调用 stage_plan）：\n- ${sRes.layoutIssues.join('\n- ')}`,
                     );
                   }
-                  // Encourage real native charts/tables when user asks for data statistics / dashboards
+                  // Always encourage real native charts/tables when user asks for data statistics / dashboards
                   const wantsDataViz = /统计|看板|仪表盘|图表|柱状|折线|饼图|趋势|分布|可视化|dashboard|chart/i.test(
                     instruction,
                   );
-                  const hasNativeDataViz = nextSlideOps.some((op) => op.op === 'add_chart' || op.op === 'add_table');
+                  const hasNativeDataViz = nextSlideOps.some(
+                    (op) =>
+                      op.op === 'add_chart' ||
+                      op.op === 'add_table' ||
+                      String(op.op) === 'build_dashboard_slide',
+                  );
                   const customBoxes = nextSlideOps.filter((op) => op.op === 'add_element' || op.op === 'add_shape').length;
-                  if (wantsDataViz && !hasNativeDataViz && customBoxes >= 3 && turn < MAX_AGENT_TURNS - 1) {
+                  if (wantsDataViz && !hasNativeDataViz && customBoxes >= 3) {
                     throw new Error(
-                      '用户要求数据统计/可视化页面，当前方案全部由纯文本卡片组成，缺少原生图表或表格。请使用 add_chart（支持 col/bar/line/area/pie/doughnut）与 add_table 展示核心统计维度，再搭配顶部 KPI 卡片，并保持所有元素在 960×540 内零重叠。',
+                      '用户要求数据统计/可视化页面，当前方案全部由纯文本卡片组成，缺少原生图表或表格。请优先使用 build_dashboard_slide 或 add_chart（支持 col/bar/line/area/pie/doughnut）与 add_table 展示核心统计维度，再搭配顶部 KPI 卡片，并保持所有元素在 960×540 内零重叠。',
                     );
                   }
                   nextSummaryLines.push(...sRes.summaryLines);
@@ -1570,12 +2044,15 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
 
                 if (Array.isArray(tc.arguments.pdfOperations) && tc.arguments.pdfOperations.length > 0) {
                   if (docType !== 'pdf') throw new Error('当前文档不是 PDF 文档');
-                  nextPdfOps = tc.arguments.pdfOperations as PdfToolOperation[];
+                  const pdfBatch = normalizePdfOperationsBatch(tc.arguments.pdfOperations);
+                  nextPdfOps = pdfBatch.operations;
+                  if (pdfBatch.warnings.length > 0) allWarnings.push(...pdfBatch.warnings);
                   const pRes = applyPdfOperations(ydoc, nextPdfOps, {
                     authorId: user.id,
                     authorName: `${user.name} (AI)`,
                     dryRun: true,
                   });
+                  if (pRes.warnings?.length) allWarnings.push(...pRes.warnings);
                   nextSummaryLines.push(...pRes.summaryLines);
                 }
 
@@ -1617,20 +2094,69 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
                   summaryLines: nextSummaryLines,
                   affectedCellCount: nextDiff?.affectedCellCount ?? 0,
                   affectedRanges: nextDiff?.affectedRanges ?? [],
-                  warnings: nextDiff?.warnings ?? [],
+                  warnings: allWarnings,
                 };
               } else {
                 throw new Error(`Unknown tool: ${tc.name}`);
               }
             } catch (err) {
               toolOk = false;
-              if (isStageCall(tc.name)) lastPlanError = err instanceof Error ? err.message : String(err);
-              toolOutput = {
-                error: err instanceof Error ? err.message : String(err),
-                hint: isStageCall(tc.name)
-                  ? '请根据上方错误说明修正字段名或参数后重试 stage_plan。'
-                  : '请根据现有资料回答。若缺少必要信息，说明所需资料，不要重试未启用的工具。',
-              };
+              const errMsg = err instanceof Error ? err.message : String(err);
+              const errStatus = (err as { statusCode?: number })?.statusCode;
+              const isForbidden = errStatus === 403 || errMsg.includes('越权拦截');
+              const fp = `${tc.name}:${stableStringify(tc.arguments)}`;
+              const failCount = (failureCounts.get(fp) ?? 0) + 1;
+              failureCounts.set(fp, failCount);
+
+              if (isStageCall(tc.name)) {
+                lastPlanError = errMsg;
+                if (isForbidden) {
+                  stageForbidden = true;
+                  planningOnly = false;
+                  toolOutput = {
+                    error: errMsg,
+                    forbidden: true,
+                    hint: '这是权限红线拦截，绝对禁止重试 stage_plan，请直接用中文告知用户权限不足。',
+                  };
+                } else {
+                  const fixExample = buildLiveFixExample(ydoc, docType, privacyMode, errMsg);
+                  if (failCount >= 3) {
+                    circuitBroken = true;
+                    lastPlanError = `重复提交相同无效方案已触发熔断保护：${errMsg}`;
+                    toolOutput = {
+                      error: errMsg,
+                      circuitBroken: true,
+                      hint: '已连续 3 次提交完全相同的失败 stage_plan，系统触发熔断中止，未修改文档。',
+                    };
+                  } else if (failCount === 2) {
+                    toolOutput = {
+                      error: errMsg,
+                      circuitBreakerWarning: true,
+                      hint: '【熔断预警】你已连续 2 次提交完全相同的失败 stage_plan！严禁原样重试，必须严格参照下方 fixExample 中的真实文档结构修正参数，否则第 3 次将立即中止。',
+                      fixExample,
+                    };
+                  } else {
+                    toolOutput = {
+                      error: errMsg,
+                      hint: '请根据上方错误说明与 fixExample 中的真实文档上下文修正字段名或参数后重试 stage_plan。',
+                      fixExample,
+                    };
+                  }
+                }
+              } else if (failCount >= 2) {
+                circuitBroken = true;
+                lastPlanError = lastPlanError || `重复调用失败工具 ${tc.name} 触发熔断保护：${errMsg}`;
+                toolOutput = {
+                  error: errMsg,
+                  circuitBroken: true,
+                  hint: '已连续重复调用同一失败工具，系统触发熔断中止。',
+                };
+              } else {
+                toolOutput = {
+                  error: errMsg,
+                  hint: '请根据现有资料回答。若缺少必要信息，说明所需资料，不要重试未启用的工具。',
+                };
+              }
             }
 
             const resultStep: SheetAgentTraceStep = {
@@ -1652,12 +2178,15 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
               name: tc.name,
               content: JSON.stringify(toolOutput).slice(0, 16_000),
             });
+
+            if (circuitBroken) break;
           }
 
-          if (hasPlan || planningOnly) break;
+          if (hasPlan || planningOnly || circuitBroken) break;
           if (turn === MAX_AGENT_TURNS) {
-            if (!chartCount) break;
+            if (!chartCount || stageForbidden) break;
             planningOnly = true;
+            planningOnlyReason = 'chart';
           }
         }
 
@@ -1680,14 +2209,18 @@ export function registerAiRoutes(app: FastifyInstance, deps: AiRouteDeps): void 
             };
         const fullReasoning = reasoningSegments.join('\n\n').trim();
 
-        const incomplete = !hasPlan && Boolean(chartCount || lastPlanError || !finalAssistantText);
+        const stalledWithoutPlan =
+          planningOnly && (!finalAssistantText || isProgressOnlyStall(finalAssistantText));
+        const incomplete =
+          !hasPlan &&
+          Boolean(chartCount || lastPlanError || !finalAssistantText || circuitBroken || stalledWithoutPlan);
         const charts = stagedOperations.filter((op) => op.op === 'add_chart');
         const summary = incomplete
           ? (chartCount ? '未生成完整的图表方案，未修改文件。' : '未完成本次请求，未修改文件。')
           : hasPlan
             ? (charts.length ? `已生成 ${charts.length} 张图表的变更预览` : stagedSummary || '已生成变更预览')
             : '已完成分析';
-        const explanation = /缺少|不足|请提供|请指定|无法|未找到|需要你|请确认/.test(finalAssistantText)
+        const explanation = /缺少|不足|请提供|请指定|无法|未找到|需要你|请确认|权限|无权/.test(finalAssistantText)
           ? finalAssistantText : lastPlanError || (chartCount
             ? '模型没有提交可用的图表操作。请重试，或指定要对比的指标和数据范围。'
             : '模型未返回有效结果，请重试。');

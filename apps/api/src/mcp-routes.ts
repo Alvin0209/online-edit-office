@@ -8,9 +8,7 @@ import {
   type PdfToolOperation,
   PdfYjsModel,
   type SheetToolOperation,
-  type SlideToolOperation,
   SlidesYjsModel,
-  type WordToolOperation,
   YDOC_ROOTS,
   applyPdfOperations,
   applyPdfToolAnnotation,
@@ -21,8 +19,10 @@ import {
   applyWordOperations,
   extractPlainTextExcerpt,
   getSheetOverview,
+  normalizePdfOperationsBatch,
   normalizeSheetOperation,
-  normalizeSlideOperation,
+  normalizeSlideOperationsBatch,
+  normalizeWordOperation,
   querySheetCells,
   readSheetRange,
 } from '@online-office/shared-schema';
@@ -318,16 +318,30 @@ function renderXmlElementMd(el: Y.XmlElement): string {
     case 'paragraph':
       return inline(el).trim();
     case 'bulletList':
-    case 'orderedList': {
+    case 'orderedList':
+    case 'taskList': {
       const lines: string[] = [];
       for (let i = 0; i < el.length; i++) {
         const li = el.get(i);
         if (li instanceof Y.XmlElement) {
           const txt = inline(li).trim();
-          if (txt) lines.push(el.nodeName === 'orderedList' ? `${i + 1}. ${txt}` : `- ${txt}`);
+          if (txt) {
+            if (el.nodeName === 'taskList' || li.nodeName === 'taskItem') {
+              lines.push(`- [${li.getAttribute('checked') ? 'x' : ' '}] ${txt}`);
+            } else {
+              lines.push(el.nodeName === 'orderedList' ? `${i + 1}. ${txt}` : `- ${txt}`);
+            }
+          }
         }
       }
       return lines.join('\n');
+    }
+    case 'callout': {
+      const tone = String(el.getAttribute('tone') ?? el.getAttribute('type') ?? 'info').toUpperCase();
+      const title = String(el.getAttribute('title') ?? '').trim();
+      const body = inline(el).trim();
+      const head = title ? `> [!${tone}] ${title}` : `> [!${tone}]`;
+      return body ? `${head}\n> ${body}` : head;
     }
     case 'blockquote':
       return `> ${inline(el).trim()}`;
@@ -406,6 +420,8 @@ function extractLiveDocContent(
         index: idx + 1,
         id: s.id,
         title: s.title,
+        slideWidth: s.slideWidth ?? 960,
+        slideHeight: s.slideHeight ?? 540,
         background: s.background,
         notes: s.notes ?? null,
         elements: s.elements
@@ -414,6 +430,11 @@ function extractLiveDocContent(
           .map((e) => ({
             id: e.id,
             type: e.type,
+            x: e.x,
+            y: e.y,
+            w: e.w,
+            h: e.h,
+            ...(e.presetGeom ? { presetGeom: e.presetGeom } : {}),
             content: e.content?.slice(0, 400),
             ...(e.chart ? { chart: e.chart } : {}),
             ...(e.table ? { tableRowCount: e.table.rows.length } : {}),
@@ -1692,12 +1713,12 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
       },
       handler: async (args, ctx) => {
         const docId = requireUuidArg(args, 'docId');
-        const op: SheetToolOperation = {
+        const op: SheetToolOperation = normalizeSheetOperation({
           op: 'write_range',
           sheetName: typeof args.sheetName === 'string' ? args.sheetName : undefined,
-          startCell: String(args.startCell),
-          values: args.values as Array<Array<string | number | boolean | null>>,
-        };
+          startCell: args.startCell,
+          values: args.values,
+        });
         const out = await mutateLiveDoc({
           docId,
           expectedTypes: ['sheet'],
@@ -1798,7 +1819,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
         openWorldHint: false,
       },
       description:
-        'Atomically execute up to 80 WPS-grade spreadsheet operations in a single live CRDT transaction (with dryRun & automatic backup on high-risk edits). Supported ops: write_range{startCell,values,sheetName?}, fill_formula{sourceCell,targetRange,formula?}, clear_range{range}, format_range{range,style:{bold,italic,fontSize,textColor,bgColor,align,verticalAlign,wrapText,numberFormat,border}}, add_chart{chartType:column|stacked_column|bar|line|area|pie|doughnut|combo|scatter,title,dataRange?,categoriesRange?,series?,anchorCell?,showLegend?,showDataLabels?,palette?}, update_chart, delete_chart, auto_fit{sheetName?,columns?,rows?}, set_filter{range?,clear?}, add_conditional_format{range,ruleType:dataBar|colorScale|greaterThan|lessThan|between|negative|textContains,...}, set_cell_note{cell,note}, set_freeze{rows,cols}, merge_cells, unmerge_cells, set_column_width, set_row_height, insert_rows, delete_rows, insert_cols, delete_cols, create_sheet{name}, rename_sheet{sheetName,newName}, delete_sheet{sheetName}, sort_range, deduplicate_rows, create_summary_sheet.',
+        'Atomically execute up to 80 WPS-grade spreadsheet operations in a single live CRDT transaction (with dryRun & automatic backup on high-risk edits). Prefer high-level ops: create_styled_table{sheetName?,startCell?,headers,rows,totalRow?,totalLabel?,numberFormats?,theme?:business|emerald|slate,freezeHeader?,autoFit?}, add_total_row{sheetName?,label?,startRow?,endRow?}, add_calculated_column{sheetName?,header,formula,col?,startRow?,endRow?,numberFormat?}, create_summary_sheet, add_chart{chartType:column|stacked_column|bar|line|area|pie|doughnut|combo|scatter,title,dataRange?,categoriesRange?,series?,anchorCell?,showLegend?,showDataLabels?,palette?}, auto_fit{sheetName?,columns?,rows?}. Also supports: write_range{startCell,values,sheetName?}, fill_formula{sourceCell,targetRange,formula?}, clear_range{range}, format_range{range,style:{bold,italic,fontSize,textColor,bgColor,align,verticalAlign,wrapText,numberFormat,border}}, update_chart, delete_chart, set_filter{range?,clear?}, add_conditional_format{range,ruleType:dataBar|colorScale|greaterThan|lessThan|between|negative|textContains,...}, set_cell_note{cell,note}, set_freeze{rows,cols}, merge_cells, unmerge_cells, set_column_width, set_row_height, insert_rows, delete_rows, insert_cols, delete_cols, create_sheet{name}, rename_sheet{sheetName,newName}, delete_sheet{sheetName}, sort_range, deduplicate_rows.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1856,7 +1877,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
         openWorldHint: false,
       },
       description:
-        'Edit a live collaborative Word document. Supports BOTH single-edit mode (`mode` + `markdown`) AND atomic multi-step `operations[]` batching: append_markdown, prepend_markdown, insert_after_heading, replace_all_markdown, find_replace{find,replace,replaceAll?}, insert_table{headers,rows}, generate_toc{}, cleanup_empty_lines{}. Supports dryRun preview and auto-backup on replace_all.',
+        'Edit a live collaborative Word document. Supports BOTH single-edit mode (`mode` + `markdown`) AND atomic multi-step `operations[]` batching: insert_heading{level?,text,afterHeading?}, insert_paragraph{text|markdown,align?,afterHeading?}, insert_callout{tone?:info|warning|success|danger,title?,text|markdown,afterHeading?}, insert_list{style?:bullet|ordered|task,items,afterHeading?}, insert_table{headers,rows,afterHeading?,headerBgColor?,stripeBgColor?,colWidths?}, insert_page_break{afterHeading?}, replace_section{headingMatch,markdown,keepHeading?}, append_markdown, prepend_markdown, insert_after_heading, replace_all_markdown, find_replace{find,replace,replaceAll?}, generate_toc{}, cleanup_empty_lines{}. Supports dryRun preview and auto-backup on replace_all.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1872,7 +1893,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
             type: 'array',
             items: { type: 'object' },
             description:
-              'Optional atomic batch of WordToolOperation objects: append_markdown, prepend_markdown, insert_after_heading, replace_all_markdown, find_replace, insert_table, generate_toc, cleanup_empty_lines.',
+              'Optional atomic batch of WordToolOperation objects: insert_heading, insert_paragraph, insert_callout, insert_list, insert_table, insert_page_break, replace_section, append_markdown, prepend_markdown, insert_after_heading, replace_all_markdown, find_replace, generate_toc, cleanup_empty_lines.',
           },
           dryRun: { type: 'boolean', default: false },
           createBackup: { type: 'boolean', default: false },
@@ -1885,6 +1906,9 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
         if (!hasBatch && typeof args.markdown !== 'string') {
           throw Object.assign(new Error('需要提供 "operations" 数组或 "markdown" 字符串'), { statusCode: 400 });
         }
+        const normalizedWordOps = hasBatch
+          ? (args.operations as unknown[]).map((o) => normalizeWordOperation(o))
+          : [];
         const mode = (args.mode as 'append' | 'prepend' | 'insert_after_heading' | 'replace_all') ?? 'append';
         const out = await mutateLiveDoc<object>({
           docId,
@@ -1895,7 +1919,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
           forceBackup: Boolean(args.createBackup) || (!hasBatch && mode === 'replace_all'),
           mutate: (ydoc) => {
             if (hasBatch) {
-              const res = applyWordOperations(ydoc, args.operations as WordToolOperation[], {
+              const res = applyWordOperations(ydoc, normalizedWordOps, {
                 dryRun: Boolean(args.dryRun),
                 origin: `mcp:${ctx.user.id}`,
               });
@@ -1938,7 +1962,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
         openWorldHint: false,
       },
       description:
-        'Edit a live collaborative PowerPoint deck on a 960x540 (16:9) logical canvas. Supports BOTH legacy single-action (`action`: add_slide | add_text | update_notes) AND atomic multi-step `operations[]` batching: add_slide{title,subtitle?,bodyText?,notes?,background?,layout?} (omit bodyText when adding custom cards/charts/tables), add_chart{slideIndex?,chartType:col|bar|line|area|pie|doughnut,title?,categories,series,x,y,w,h}, add_table{slideIndex?,headers,rows,x,y,w,h}, add_element{slideIndex?,elementType:title|text|card,content,x,y,w,h,bgColor?,borderColor?,textColor?,fontSize?,bold?,align?,valign?}, add_shape{slideIndex?,presetGeom?,content?,x,y,w,h,bgColor?,textColor?}, add_line{slideIndex?,presetGeom?,x,y,w,h,color?,endArrow?}, update_element{slideIndex,elementId,...}, delete_element{slideIndex,elementId}, update_slide, duplicate_slide, delete_slide. Automatically audits out-of-bounds and element overlaps (`layoutIssues`).',
+        'Edit a live collaborative PowerPoint deck on a 960x540 (16:9) logical canvas. Supports BOTH legacy single-action (`action`: add_slide | add_text | update_notes) AND atomic multi-step `operations[]` batching. Prefer zero-overlap high-level builders first: build_cover_slide, build_dashboard_slide, build_comparison_slide, build_timeline_slide, build_two_column_slide; or low-level surgical ops: add_slide, add_chart, add_table, add_element, add_shape, add_line, update_element, delete_element, update_slide, duplicate_slide, delete_slide. Automatically heals & audits out-of-bounds and element overlaps (`layoutIssues`).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1952,10 +1976,11 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
             type: 'array',
             items: { type: 'object' },
             description:
-              'Optional atomic batch of SlideToolOperation objects (960x540 canvas): add_slide, update_slide, add_element, add_chart, add_table, add_shape, add_line, update_element, delete_element, duplicate_slide, delete_slide.',
+              'Optional atomic batch of SlideToolOperation objects (960x540 canvas): build_cover_slide, build_dashboard_slide, build_comparison_slide, build_timeline_slide, build_two_column_slide, add_slide, update_slide, add_element, add_chart, add_table, add_shape, add_line, update_element, delete_element, duplicate_slide, delete_slide.',
           },
           dryRun: { type: 'boolean', default: false },
           createBackup: { type: 'boolean', default: false },
+          force: { type: 'boolean', default: false, description: 'Allow persisting even if severe layoutIssues remain.' },
         },
         required: ['docId'],
       },
@@ -1965,6 +1990,9 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
         if (!hasBatch && typeof args.action !== 'string') {
           throw Object.assign(new Error('需要提供 "operations" 数组或 "action" 参数'), { statusCode: 400 });
         }
+        const slideBatch = hasBatch
+          ? normalizeSlideOperationsBatch(args.operations as unknown[])
+          : null;
         const out = await mutateLiveDoc<object>({
           docId,
           expectedTypes: ['slide'],
@@ -1973,18 +2001,33 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
           dryRun: Boolean(args.dryRun),
           forceBackup: Boolean(args.createBackup),
           mutate: (ydoc) => {
-            if (hasBatch) {
-              const normalizedOps = (args.operations as unknown[]).map((o) => normalizeSlideOperation(o));
-              const res = applySlideOperations(ydoc, normalizedOps, {
+            if (hasBatch && slideBatch) {
+              const res = applySlideOperations(ydoc, slideBatch.operations, {
                 dryRun: Boolean(args.dryRun),
                 origin: `mcp:${ctx.user.id}`,
               });
+              const mergedWarnings = [...slideBatch.warnings, ...(res.warnings ?? [])];
+              const issues = res.layoutIssues ?? [];
+              const fixHint =
+                issues.length > 0
+                  ? '检测到未自动消解的 PPT 版面重叠或越界问题：请调用 office_read_doc 获取每页 slideWidth/slideHeight 及元素 id/x/y/w/h 后用 update_element 修正，或改用零重叠高层模板（build_cover_slide / build_dashboard_slide / build_comparison_slide / build_timeline_slide / build_two_column_slide）。'
+                  : undefined;
+              const hasSevereOutOfBounds = issues.some((msg) => msg.includes('版面越界'));
+              if (hasSevereOutOfBounds && !args.dryRun && !args.force) {
+                throw Object.assign(
+                  new Error(`PPT 版面严重越界拦截：${issues.join('；')}。${fixHint ?? ''}（如确需强制写入可传 force: true）`),
+                  { statusCode: 400 },
+                );
+              }
               const issueSuffix =
-                res.layoutIssues && res.layoutIssues.length > 0
-                  ? `（版面提醒：${res.layoutIssues.join('；')}）`
-                  : '';
+                issues.length > 0 ? `（版面提醒：${issues.join('；')}）` : '';
               return {
-                output: res,
+                output: {
+                  ...res,
+                  warnings: mergedWarnings,
+                  layoutAuditPassed: issues.length === 0,
+                  ...(fixHint ? { fixHint } : {}),
+                },
                 isHighRisk: res.isHighRisk,
                 summary: `${res.summaryLines.join('；')}${issueSuffix}`,
               };
@@ -2013,30 +2056,38 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
       requiredScope: 'comment:write',
       category: 'suite',
       annotations: {
-        title: 'Add Collaborative PDF Highlights or Sticky Notes',
+        title: 'Add Collaborative PDF Review Annotations',
         readOnlyHint: false,
         destructiveHint: false,
         idempotentHint: false,
         openWorldHint: false,
       },
       description:
-        'Add one or a batch (`operations[]`) of live collaborative highlights or Chinese sticky-note review comments onto PDF pages (normalized 0..1 coordinates). Allowed for owner, editor, and commenter roles (denied for viewers).',
+        'Add one or a batch (`operations[]`) of live collaborative PDF annotations onto pages (normalized 0..1 coordinates, auto-normalizes pixel/percent values and staggers collisions). Supports all 6 native ops: add_note, add_highlight, add_underline, add_strikeout, add_rect, add_stamp. Allowed for owner, editor, and commenter roles (denied for viewers).',
       inputSchema: {
         type: 'object',
         properties: {
           docId: { type: 'string' },
-          kind: { type: 'string', enum: ['highlight', 'note'], default: 'note' },
+          kind: {
+            type: 'string',
+            enum: ['highlight', 'note', 'underline', 'strikeout', 'rect', 'stamp'],
+            default: 'note',
+          },
           page: { type: 'integer', minimum: 1, default: 1 },
           x: { type: 'number', minimum: 0, maximum: 0.95, default: 0.1 },
           y: { type: 'number', minimum: 0, maximum: 0.95, default: 0.15 },
           width: { type: 'number' },
           height: { type: 'number' },
-          text: { type: 'string' },
+          text: { type: 'string', description: 'Review note text or stamp text (e.g. APPROVED / 已审核).' },
+          textQuote: { type: 'string', description: 'Optional exact quoted phrase from the PDF.' },
           color: { type: 'string' },
+          opacity: { type: 'number' },
+          strokeWidth: { type: 'number' },
           operations: {
             type: 'array',
             items: { type: 'object' },
-            description: 'Optional atomic batch of PdfToolOperation objects: add_note / add_highlight.',
+            description:
+              'Optional atomic batch of PdfToolOperation objects: add_note / add_highlight / add_underline / add_strikeout / add_rect / add_stamp.',
           },
           dryRun: { type: 'boolean', default: false },
         },
@@ -2045,6 +2096,41 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
       handler: async (args, ctx) => {
         const docId = requireUuidArg(args, 'docId');
         const hasBatch = Array.isArray(args.operations) && args.operations.length > 0;
+        const kindStr = String(args.kind ?? 'note').trim().toLowerCase();
+        const singleOpName =
+          kindStr === 'highlight'
+            ? 'add_highlight'
+            : kindStr === 'underline'
+              ? 'add_underline'
+              : kindStr === 'strikeout'
+                ? 'add_strikeout'
+                : kindStr === 'rect'
+                  ? 'add_rect'
+                  : kindStr === 'stamp'
+                    ? 'add_stamp'
+                    : 'add_note';
+        const normalizedBatch = hasBatch
+          ? normalizePdfOperationsBatch(args.operations as unknown[])
+          : normalizePdfOperationsBatch([
+              {
+                op: singleOpName,
+                page: args.page ?? 1,
+                x: args.x ?? 0.1,
+                y: args.y ?? 0.15,
+                ...(args.width !== undefined ? { width: args.width } : {}),
+                ...(args.height !== undefined ? { height: args.height } : {}),
+                ...(typeof args.text === 'string'
+                  ? { text: args.text }
+                  : typeof args.stampLabel === 'string'
+                    ? { text: args.stampLabel }
+                    : {}),
+                ...(typeof args.textQuote === 'string' ? { textQuote: args.textQuote } : {}),
+                ...(typeof args.color === 'string' ? { color: args.color } : {}),
+                ...(typeof args.opacity === 'number' ? { opacity: args.opacity } : {}),
+                ...(typeof args.strokeWidth === 'number' ? { strokeWidth: args.strokeWidth } : {}),
+              },
+            ]);
+
         const out = await mutateLiveDoc<object>({
           docId,
           expectedTypes: ['pdf'],
@@ -2052,29 +2138,43 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
           principal: ctx,
           dryRun: Boolean(args.dryRun),
           mutate: (ydoc) => {
-            if (hasBatch) {
-              const res = applyPdfOperations(ydoc, args.operations as PdfToolOperation[], {
+            if (hasBatch || (singleOpName !== 'add_note' && singleOpName !== 'add_highlight')) {
+              const res = applyPdfOperations(ydoc, normalizedBatch.operations, {
                 authorId: ctx.user.id,
                 authorName: `${ctx.user.name} (MCP)`,
                 dryRun: Boolean(args.dryRun),
                 origin: `mcp:${ctx.user.id}`,
               });
-              return { output: res, summary: res.summaryLines.join('；') };
+              const mergedWarnings = [...normalizedBatch.warnings, ...(res.warnings ?? [])];
+              return {
+                output: { ...res, ...(mergedWarnings.length > 0 ? { warnings: mergedWarnings } : {}) },
+                summary: res.summaryLines.join('；'),
+              };
             }
+            const first = normalizedBatch.operations[0] as PdfToolOperation & {
+              width?: number;
+              height?: number;
+            };
             const res = applyPdfToolAnnotation(ydoc, {
-              kind: args.kind === 'highlight' ? 'highlight' : 'note',
-              page: Number(args.page ?? 1) || 1,
-              x: Number(args.x ?? 0.1),
-              y: Number(args.y ?? 0.15),
-              width: typeof args.width === 'number' ? args.width : undefined,
-              height: typeof args.height === 'number' ? args.height : undefined,
-              text: typeof args.text === 'string' ? args.text : undefined,
-              color: typeof args.color === 'string' ? args.color : undefined,
+              kind: first.op === 'add_highlight' ? 'highlight' : 'note',
+              page: first.page,
+              x: first.x,
+              y: first.y,
+              width: first.width,
+              height: first.height,
+              text: first.text,
+              color: first.color,
               authorId: ctx.user.id,
               authorName: `${ctx.user.name} (MCP)`,
               origin: `mcp:${ctx.user.id}`,
             });
-            return { output: res, summary: res.summary };
+            return {
+              output: {
+                ...res,
+                ...(normalizedBatch.warnings.length > 0 ? { warnings: normalizedBatch.warnings } : {}),
+              },
+              summary: res.summary,
+            };
           },
         });
         return { docId, summary: out.summary, result: { ...out.output, liveConnections: out.liveConnections } };
@@ -2654,7 +2754,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
           const rawType = String(pArgs.docType ?? 'all').trim();
           const text =
             rawType === 'sheet' || rawType === 'doc' || rawType === 'slide' || rawType === 'pdf'
-              ? buildAgentSystemPrompt(rawType)
+              ? buildAgentSystemPrompt(rawType, undefined, undefined, undefined, 'mcp')
               : buildExternalMcpSystemPrompt();
           return ok({
             description: 'Online Edit Office Master Domain Skill & Zero-Escalation Security Prompt',

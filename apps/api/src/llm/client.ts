@@ -483,38 +483,515 @@ export function classifyUpstreamNetworkError(
 }
 
 // ============================================================================
-// Tool Argument Parsing & Gemini Schema Sanitizer
+// State-Machine JSON Repair, Tool Argument Parsing & Gemini Schema Sanitizer
 // ============================================================================
 
+export interface JsonRepairResult {
+  parsed: Record<string, unknown> | null;
+  repaired: boolean;
+  error?: string;
+}
+
+function isPlainJsonObject(val: unknown): val is Record<string, unknown> {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val));
+}
+
+function mapOuterStructuralChar(ch: string): string {
+  switch (ch) {
+    case '｛':
+      return '{';
+    case '｝':
+      return '}';
+    case '［':
+      return '[';
+    case '］':
+      return ']';
+    case '：':
+      return ':';
+    case '，':
+      return ',';
+    default:
+      return ch;
+  }
+}
+
+/**
+ * State-machine sanitizer that extracts & repairs a JSON object starting at `startIndex`
+ * (where `input[startIndex]` is `{` or `｛`). Handles:
+ *  - `//` and `/* *\/` comments outside strings
+ *  - raw unescaped `\n`, `\r`, `\t`, and control chars inside strings
+ *  - invalid backslash escapes inside strings
+ *  - outer fullwidth structural punctuation (`｛｝［］：，`) -> ASCII
+ *  - single-quoted keys/values and unquoted object keys (`{op:"add_slide"}`)
+ *  - Python/JS literal quirks (`True`/`False`/`None`/`undefined`/`NaN`)
+ *  - trailing commas before `}` or `]`
+ *  - truncated streams (unclosed quotes, trailing colons/commas/dangling keys, unclosed `{`/`[`)
+ */
+function sanitizeJsonObjectSlice(
+  input: string,
+  startIndex: number,
+): { json: string; endIndex: number } {
+  const out: string[] = [];
+  const stack: Array<'{' | '['> = [];
+  let lastToken: 'start' | '{' | '[' | ',' | ':' | 'key' | 'value' = 'start';
+  let lastKeyStartIdx = -1;
+  let i = startIndex;
+
+  const isKeyPosition = () =>
+    stack.length > 0 && stack[stack.length - 1] === '{' && (lastToken === '{' || lastToken === ',');
+
+  const consumeQuotedString = (quoteKind: '"' | "'" | '“') => {
+    const asKey = isKeyPosition();
+    if (asKey) lastKeyStartIdx = out.length;
+    out.push('"');
+    i += 1;
+
+    while (i < input.length) {
+      const c = input[i];
+      if (c === '\\') {
+        if (i + 1 >= input.length) {
+          // Dangling escape at EOF — drop it so closing quote is not escaped
+          i += 1;
+          break;
+        }
+        const next = input[i + 1];
+        if (next === "'" && (quoteKind === "'" || quoteKind === '"')) {
+          out.push("'");
+          i += 2;
+          continue;
+        }
+        if (next === '"') {
+          out.push('\\"');
+          i += 2;
+          continue;
+        }
+        if (next === '\\' || next === '/' || next === 'b' || next === 'f' || next === 'n' || next === 'r' || next === 't') {
+          out.push('\\', next);
+          i += 2;
+          continue;
+        }
+        if (next === 'u') {
+          const hex = input.slice(i + 2, i + 6);
+          if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+            out.push('\\u', hex);
+            i += 6;
+          } else {
+            out.push('\\\\u');
+            i += 2;
+          }
+          continue;
+        }
+        if (next === '\r' || next === '\n') {
+          out.push('\\n');
+          i += next === '\r' && input[i + 2] === '\n' ? 3 : 2;
+          continue;
+        }
+        // Escape stray backslash before non-JSON escape chars (e.g. `\_`, `\d`)
+        out.push('\\\\', next);
+        i += 2;
+        continue;
+      }
+
+      if (
+        (quoteKind === '"' && c === '"') ||
+        (quoteKind === "'" && c === "'") ||
+        (quoteKind === '“' && (c === '”' || c === '"'))
+      ) {
+        i += 1;
+        break;
+      }
+
+      if (c === '"') {
+        out.push('\\"');
+        i += 1;
+        continue;
+      }
+      if (c === '\r') {
+        if (input[i + 1] === '\n') i += 1;
+        out.push('\\n');
+        i += 1;
+        continue;
+      }
+      if (c === '\n') {
+        out.push('\\n');
+        i += 1;
+        continue;
+      }
+      if (c === '\t') {
+        out.push('\\t');
+        i += 1;
+        continue;
+      }
+      const code = c.charCodeAt(0);
+      if (code < 0x20) {
+        out.push(`\\u${code.toString(16).padStart(4, '0')}`);
+        i += 1;
+        continue;
+      }
+      out.push(c);
+      i += 1;
+    }
+
+    out.push('"');
+    lastToken = asKey ? 'key' : 'value';
+  };
+
+  const skipWhitespaceAndComments = (pos: number): number => {
+    let p = pos;
+    while (p < input.length) {
+      const ch = input[p];
+      if (/\s/.test(ch)) {
+        p += 1;
+        continue;
+      }
+      if (ch === '/' && input[p + 1] === '/') {
+        p += 2;
+        while (p < input.length && input[p] !== '\n') p += 1;
+        continue;
+      }
+      if (ch === '/' && input[p + 1] === '*') {
+        p += 2;
+        while (p < input.length && !(input[p] === '*' && input[p + 1] === '/')) p += 1;
+        if (p < input.length) p += 2;
+        continue;
+      }
+      break;
+    }
+    return p;
+  };
+
+  while (i < input.length) {
+    const nextPos = skipWhitespaceAndComments(i);
+    if (nextPos !== i) {
+      i = nextPos;
+      if (i >= input.length) break;
+    }
+
+    const rawCh = input[i];
+    const ch = mapOuterStructuralChar(rawCh);
+
+    if (ch === '{') {
+      stack.push('{');
+      out.push('{');
+      lastToken = '{';
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      stack.push('[');
+      out.push('[');
+      lastToken = '[';
+      i += 1;
+      continue;
+    }
+    if (ch === '}' || ch === ']') {
+      if (lastToken === ',') {
+        while (out.length > 0 && out[out.length - 1] === ',') out.pop();
+      } else if (lastToken === ':') {
+        out.push('null');
+      } else if (ch === '}' && lastToken === 'key' && lastKeyStartIdx >= 0) {
+        out.length = lastKeyStartIdx;
+        while (out.length > 0 && out[out.length - 1] === ',') out.pop();
+      }
+      if (stack.length > 0) {
+        const expected = stack[stack.length - 1] === '{' ? '}' : ']';
+        if (expected === ch) {
+          stack.pop();
+          out.push(ch);
+        } else {
+          // Close mismatched inner opener if present
+          const openerNeeded = ch === '}' ? '{' : '[';
+          const matchIdx = stack.lastIndexOf(openerNeeded);
+          if (matchIdx >= 0) {
+            while (stack.length > matchIdx) {
+              const popped = stack.pop()!;
+              out.push(popped === '{' ? '}' : ']');
+            }
+          } else {
+            i += 1;
+            continue;
+          }
+        }
+      }
+      lastToken = 'value';
+      lastKeyStartIdx = -1;
+      i += 1;
+      if (stack.length === 0) break;
+      continue;
+    }
+    if (ch === ':') {
+      out.push(':');
+      lastToken = ':';
+      lastKeyStartIdx = -1;
+      i += 1;
+      continue;
+    }
+    if (ch === ',') {
+      if (lastToken === ',' || lastToken === '{' || lastToken === '[') {
+        i += 1;
+        continue;
+      }
+      out.push(',');
+      lastToken = ',';
+      i += 1;
+      continue;
+    }
+    if (rawCh === '"' || rawCh === "'" || rawCh === '“') {
+      consumeQuotedString(rawCh);
+      continue;
+    }
+
+    // Unquoted object key (e.g. `{op: "add_slide", slideIndex: 1}`)
+    if (isKeyPosition()) {
+      const startKey = i;
+      while (i < input.length) {
+        const mc = mapOuterStructuralChar(input[i]);
+        if (/\s/.test(mc) || mc === ':' || mc === ',' || mc === '}' || mc === ']' || mc === '{' || mc === '[') {
+          break;
+        }
+        i += 1;
+      }
+      const keyName = input.slice(startKey, i).trim();
+      const afterKeyPos = skipWhitespaceAndComments(i);
+      if (keyName && afterKeyPos < input.length && mapOuterStructuralChar(input[afterKeyPos]) === ':') {
+        lastKeyStartIdx = out.length;
+        out.push(JSON.stringify(keyName));
+        lastToken = 'key';
+        i = afterKeyPos;
+        continue;
+      }
+      if (afterKeyPos >= input.length) {
+        // Truncated unquoted key at EOF — let EOF cleanup finish cleanly
+        i = input.length;
+        break;
+      }
+      // Unexpected token in key position — guarantee forward progress
+      if (i === startKey) i += 1;
+      continue;
+    }
+
+    // Numeric literal (including optional leading `+`, leading zeros like `01`, or trailing decimal point)
+    if (ch === '-' || ch === '+' || (ch >= '0' && ch <= '9')) {
+      const numMatch = input.slice(i).match(/^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?/);
+      if (numMatch) {
+        const [full, sign, intPart, fracPart, leadFrac, expPart] = numMatch;
+        const neg = sign === '-' ? '-' : '';
+        const cleanInt = intPart !== undefined ? (intPart.replace(/^0+(?=\d)/, '') || '0') : '0';
+        const frac = fracPart && fracPart.length > 0 ? `.${fracPart}` : leadFrac ? `.${leadFrac}` : '';
+        const exp = expPart ? `e${expPart}` : '';
+        out.push(`${neg}${cleanInt}${frac}${exp}`);
+        lastToken = 'value';
+        i += full.length;
+        continue;
+      }
+      // Stray `-` / `+` at EOF
+      if (i + 1 >= input.length) {
+        i += 1;
+        break;
+      }
+    }
+
+    // Bare keywords or unquoted identifier values
+    const identMatch = input.slice(i).match(/^[A-Za-z_$\u4e00-\u9fff][A-Za-z0-9_$\-\u4e00-\u9fff]*/);
+    if (identMatch) {
+      const token = identMatch[0];
+      const lower = token.toLowerCase();
+      i += token.length;
+      if (lower === 'true') {
+        out.push('true');
+        lastToken = 'value';
+      } else if (lower === 'false') {
+        out.push('false');
+        lastToken = 'value';
+      } else if (lower === 'null' || lower === 'none' || lower === 'undefined' || lower === 'nan' || lower === 'infinity') {
+        out.push('null');
+        lastToken = 'value';
+      } else if (i >= input.length && ('true'.startsWith(lower) || 'false'.startsWith(lower) || 'null'.startsWith(lower))) {
+        out.push('true'.startsWith(lower) ? 'true' : 'false'.startsWith(lower) ? 'false' : 'null');
+        lastToken = 'value';
+      } else {
+        // Tolerate unquoted identifier value (e.g. `{op: add_slide}`)
+        out.push(JSON.stringify(token));
+        lastToken = 'value';
+      }
+      continue;
+    }
+
+    // Unknown stray byte — skip so we always make progress
+    i += 1;
+  }
+
+  // EOF truncation balancing
+  if (stack.length > 0) {
+    if (lastToken === ',') {
+      while (out.length > 0 && out[out.length - 1] === ',') out.pop();
+    } else if (lastToken === ':') {
+      out.push('null');
+    } else if (lastToken === 'key' && lastKeyStartIdx >= 0) {
+      out.length = lastKeyStartIdx;
+      while (out.length > 0 && out[out.length - 1] === ',') out.pop();
+    }
+    while (stack.length > 0) {
+      const opener = stack.pop()!;
+      out.push(opener === '{' ? '}' : ']');
+    }
+  }
+
+  return { json: out.join(''), endIndex: i };
+}
+
+function tryUnwrapDoubleEncodedString(raw: string): string | null {
+  const s = raw.trim();
+  if (s.length < 2) return null;
+  const quote = s[0];
+  if (quote !== '"' && quote !== "'") return null;
+
+  // Try direct JSON.parse first if double-quoted
+  if (quote === '"') {
+    try {
+      const unwrapped = JSON.parse(s) as unknown;
+      if (typeof unwrapped === 'string') return unwrapped;
+    } catch {
+      // Fall through to manual unescape for truncated/dirty double-encoded strings
+    }
+  }
+
+  const endIdx = s.endsWith(quote) && !s.endsWith(`\\${quote}`) ? s.length - 1 : s.length;
+  const inner = s.slice(1, endIdx);
+  if (!inner.includes('{') && !inner.includes('｛')) return null;
+  return inner
+    .replace(/\\"/g, '"')
+    .replace(/\\'/g, "'")
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\r')
+    .replace(/\\t/g, '\t')
+    .replace(/\\\\/g, '\\');
+}
+
+/**
+ * Zero-dependency state-machine JSON repair & parser for LLM tool calls and structured outputs.
+ * Guarantees returning either a plain JS object (`parsed`) or `{ parsed: null, error }`.
+ */
+export function repairAndParseJsonObject(raw: string): JsonRepairResult {
+  if (typeof raw !== 'string') {
+    return { parsed: null, repaired: false, error: 'Input is not a string' };
+  }
+  const stripped = raw.replace(/^[\uFEFF\u200B-\u200D]+|[\uFEFF\u200B-\u200D]+$/g, '').trim();
+  if (!stripped) {
+    return { parsed: null, repaired: false, error: 'Empty JSON string' };
+  }
+
+  // Fast path: strict JSON.parse (also unwraps valid double-encoded JSON strings up to depth 3)
+  let lastError = 'Invalid JSON object';
+  try {
+    let cur: unknown = JSON.parse(stripped);
+    let unwrapped = false;
+    for (let depth = 0; depth < 3 && typeof cur === 'string'; depth++) {
+      const innerRes = repairAndParseJsonObject(cur);
+      if (innerRes.parsed) {
+        return { parsed: innerRes.parsed, repaired: true };
+      }
+      unwrapped = true;
+      break;
+    }
+    if (isPlainJsonObject(cur)) {
+      return { parsed: cur, repaired: unwrapped || stripped !== raw.trim() };
+    }
+    lastError = Array.isArray(cur) ? 'Expected JSON object, got array' : `Expected JSON object, got ${typeof cur}`;
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : 'JSON.parse failed';
+  }
+
+  // Gather prioritized candidate regions: markdown code fences -> unwrapped string -> full text
+  const candidates: string[] = [];
+  const pushCandidate = (c: string | null | undefined) => {
+    const trimmed = c?.trim();
+    if (trimmed && !candidates.includes(trimmed)) candidates.push(trimmed);
+  };
+
+  const closedFenceRe = /```(?:json|jsonc|json5|javascript|js|ts)?\s*([\s\S]*?)```/gi;
+  let fm: RegExpExecArray | null;
+  while ((fm = closedFenceRe.exec(stripped)) !== null) {
+    pushCandidate(fm[1]);
+  }
+  const openFenceMatch = stripped.match(/```(?:json|jsonc|json5|javascript|js|ts)?\s*([\s\S]+)$/i);
+  if (openFenceMatch) {
+    pushCandidate(openFenceMatch[1]);
+  }
+  const unwrappedRoot = tryUnwrapDoubleEncodedString(stripped);
+  if (unwrappedRoot) pushCandidate(unwrappedRoot);
+  pushCandidate(stripped);
+
+  for (const candidate of candidates) {
+    // Check if candidate itself is a valid or double-encoded JSON string
+    try {
+      const direct = JSON.parse(candidate) as unknown;
+      if (isPlainJsonObject(direct)) {
+        return { parsed: direct, repaired: true };
+      }
+      if (typeof direct === 'string') {
+        const inner = repairAndParseJsonObject(direct);
+        if (inner.parsed) return { parsed: inner.parsed, repaired: true };
+      }
+    } catch {
+      // Proceed to state-machine repair
+    }
+
+    const maybeUnwrapped = tryUnwrapDoubleEncodedString(candidate);
+    const sources = maybeUnwrapped ? [maybeUnwrapped, candidate] : [candidate];
+
+    for (const src of sources) {
+      let searchFrom = 0;
+      let attempts = 0;
+      while (searchFrom < src.length && attempts < 6) {
+        let braceIdx = -1;
+        for (let k = searchFrom; k < src.length; k++) {
+          if (src[k] === '{' || src[k] === '｛') {
+            braceIdx = k;
+            break;
+          }
+        }
+        if (braceIdx < 0) break;
+        attempts += 1;
+
+        const { json, endIndex } = sanitizeJsonObjectSlice(src, braceIdx);
+        try {
+          const parsed = JSON.parse(json) as unknown;
+          if (isPlainJsonObject(parsed)) {
+            return { parsed, repaired: true };
+          }
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : lastError;
+        }
+        searchFrom = Math.max(braceIdx + 1, endIndex);
+      }
+    }
+  }
+
+  return { parsed: null, repaired: false, error: lastError };
+}
+
 export function parseToolArguments(raw: unknown): Record<string, unknown> {
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    return raw as Record<string, unknown>;
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw === 'object') {
+    if (!Array.isArray(raw)) {
+      return raw as Record<string, unknown>;
+    }
+    return { _parseError: '工具参数必须为 JSON 对象，不能为数组' };
   }
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
     if (!trimmed) return {};
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch {
-      // Try extracting JSON object slice if trailing junk exists
-      const start = trimmed.indexOf('{');
-      const end = trimmed.lastIndexOf('}');
-      if (start >= 0 && end > start) {
-        try {
-          const parsed = JSON.parse(trimmed.slice(start, end + 1)) as unknown;
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            return parsed as Record<string, unknown>;
-          }
-        } catch {
-          // ignore
-        }
-      }
+    const repaired = repairAndParseJsonObject(trimmed);
+    if (repaired.parsed) {
+      return repaired.parsed;
     }
+    return {
+      _parseError: repaired.error || '无法解析工具参数 JSON 对象',
+      _rawArguments: trimmed.slice(0, 500),
+    };
   }
-  return {};
+  return { _parseError: `工具参数类型无效（${typeof raw}），预期为 JSON 对象` };
 }
 
 const GEMINI_UNSUPPORTED_SCHEMA_KEYS = new Set([
@@ -536,6 +1013,127 @@ const GEMINI_UNSUPPORTED_SCHEMA_KEYS = new Set([
   'uniqueItems',
   'propertyNames',
 ]);
+
+function getGeminiArrayItemProperties(fieldHint?: string): Record<string, unknown> {
+  if (fieldHint === 'workspaceActions') {
+    return {
+      action: { type: 'string', description: 'rename_document|move_document|create_document|create_snapshot' },
+      title: { type: 'string', description: 'Optional document title' },
+      parentFolderId: { type: 'string', description: 'Optional org folder UUID or null' },
+      orgName: { type: 'string', description: 'Optional org department name' },
+      docType: { type: 'string', description: 'doc|sheet|slide|pdf' },
+      templateId: { type: 'string', description: 'Optional Excel template ID' },
+      label: { type: 'string', description: 'Optional snapshot label' },
+      description: { type: 'string', description: 'Optional snapshot description' },
+    };
+  }
+  if (fieldHint === 'operations' || fieldHint === 'sheetOperations') {
+    return {
+      op: {
+        type: 'string',
+        description:
+          'Operation name: write_range|create_styled_table|add_total_row|add_calculated_column|fill_formula|format_range|add_chart|update_chart|delete_chart|auto_fit|set_filter|add_conditional_format|set_cell_note|set_freeze|create_sheet|rename_sheet|delete_sheet|merge_cells|set_column_width|set_row_height|insert_rows|delete_rows|insert_cols|delete_cols|clear_range|sort_range|deduplicate_rows|create_summary_sheet',
+      },
+      sheetName: { type: 'string', description: 'Target worksheet name' },
+      name: { type: 'string', description: 'New sheet name for create_sheet' },
+      newName: { type: 'string', description: 'New sheet name for rename_sheet' },
+      startCell: { type: 'string', description: 'Top-left A1 cell, e.g. A1' },
+      range: { type: 'string', description: 'A1 range, e.g. A1:F10' },
+      sourceCell: { type: 'string', description: 'Source A1 cell for fill_formula' },
+      targetRange: { type: 'string', description: 'Target A1 range for fill_formula' },
+      formula: { type: 'string', description: 'Excel formula starting with =' },
+      headers: { type: 'array', items: { type: 'string' }, description: 'Column headers for create_styled_table' },
+      header: { type: 'string', description: 'Column header for add_calculated_column' },
+      col: { type: 'string', description: 'Column letter, e.g. E' },
+      theme: { type: 'string', description: 'Styled table theme: business|ocean|emerald|warm|slate' },
+      chartType: { type: 'string', description: 'column|stacked_column|bar|line|area|pie|doughnut|combo|scatter' },
+      title: { type: 'string', description: 'Chart or table title' },
+      dataRange: { type: 'string', description: 'Chart source A1 range, e.g. A1:D10' },
+      categoriesRange: { type: 'string', description: 'Explicit categories A1 range' },
+      anchorCell: { type: 'string', description: 'Optional chart anchor cell, e.g. I2' },
+      cell: { type: 'string', description: 'Cell reference for set_cell_note' },
+      note: { type: 'string', description: 'Review note text for set_cell_note' },
+      groupByCol: { type: 'string', description: 'Grouping column letter for create_summary_sheet' },
+      targetSheetName: { type: 'string', description: 'Output summary sheet name' },
+    };
+  }
+  if (fieldHint === 'wordOperations') {
+    return {
+      op: {
+        type: 'string',
+        description:
+          'Operation name: insert_heading|insert_paragraph|insert_callout|insert_list|insert_table|insert_page_break|replace_section|append_markdown|prepend_markdown|insert_after_heading|replace_all_markdown|find_replace|generate_toc|cleanup_empty_lines',
+      },
+      markdown: { type: 'string', description: 'Markdown content' },
+      headingMatch: { type: 'string', description: 'Existing heading substring to match' },
+      afterHeading: { type: 'string', description: 'Optional heading substring to insert after' },
+      keepHeading: { type: 'boolean', description: 'Keep original heading on replace_section' },
+      title: { type: 'string', description: 'Callout title' },
+      text: { type: 'string', description: 'Paragraph, heading, or callout text' },
+      tone: { type: 'string', description: 'Callout tone: info|warning|success|danger' },
+      level: { type: 'integer', description: 'Heading level 1-6' },
+      style: { type: 'string', description: 'List style for insert_list: bullet|ordered|task' },
+      align: { type: 'string', description: 'Paragraph align: left|center|right|justify' },
+      headers: { type: 'array', items: { type: 'string' }, description: 'Table headers' },
+      rows: { type: 'array', items: { type: 'array', items: { type: 'string' } }, description: 'Table rows' },
+      headerBgColor: { type: 'string', description: 'Optional table header background hex' },
+      stripeBgColor: { type: 'string', description: 'Optional table stripe background hex' },
+      find: { type: 'string', description: 'Exact text to find' },
+      replace: { type: 'string', description: 'Replacement text' },
+      replaceAll: { type: 'boolean', description: 'Replace all matches flag' },
+    };
+  }
+  if (fieldHint === 'slideOperations') {
+    return {
+      op: {
+        type: 'string',
+        description:
+          'Operation name: build_cover_slide|build_dashboard_slide|build_comparison_slide|build_timeline_slide|build_two_column_slide|add_slide|update_slide|add_element|add_chart|add_table|add_shape|add_line|update_element|delete_element|duplicate_slide|delete_slide',
+      },
+      slideIndex: { type: 'integer', description: '1-based slide index' },
+      title: { type: 'string', description: 'Slide or chart title' },
+      subtitle: { type: 'string', description: 'Slide subtitle' },
+      presenter: { type: 'string', description: 'Cover presenter name' },
+      date: { type: 'string', description: 'Cover date text' },
+      footer: { type: 'string', description: 'Bottom footnote bar text' },
+      conclusion: { type: 'string', description: 'Bottom takeaway banner for comparison slide' },
+      bodyText: { type: 'string', description: 'Plain text slide body (omit when placing cards/charts/tables)' },
+      notes: { type: 'string', description: 'Speaker notes' },
+      theme: { type: 'string', description: 'High-level slide theme: light|dark|executive' },
+      elementType: { type: 'string', description: 'title|text|card' },
+      elementId: { type: 'string', description: 'Existing element id for update_element/delete_element' },
+      content: { type: 'string', description: 'Element or shape text content' },
+      chartType: { type: 'string', description: 'col|bar|line|area|pie|doughnut' },
+      presetGeom: { type: 'string', description: 'ECMA-376 preset geometry name, e.g. chevron, roundRect' },
+      x: { type: 'number', description: 'X coordinate on 960x540 canvas' },
+      y: { type: 'number', description: 'Y coordinate on 960x540 canvas' },
+      w: { type: 'number', description: 'Width in px' },
+      h: { type: 'number', description: 'Height in px' },
+      bgColor: { type: 'string', description: 'Background hex color' },
+      textColor: { type: 'string', description: 'Text hex color' },
+      categories: { type: 'array', items: { type: 'string' }, description: 'Chart category labels' },
+      headers: { type: 'array', items: { type: 'string' }, description: 'Table headers' },
+      rows: { type: 'array', items: { type: 'array', items: { type: 'string' } }, description: 'Table rows' },
+    };
+  }
+  if (fieldHint === 'pdfOperations') {
+    return {
+      op: { type: 'string', description: 'add_note|add_highlight|add_underline|add_strikeout|add_rect|add_stamp' },
+      page: { type: 'integer', description: '1-based PDF page number' },
+      x: { type: 'number', description: 'Normalized 0..1 X coordinate' },
+      y: { type: 'number', description: 'Normalized 0..1 Y coordinate' },
+      width: { type: 'number', description: 'Normalized 0..1 width' },
+      height: { type: 'number', description: 'Normalized 0..1 height' },
+      text: { type: 'string', description: 'Review note text or stamp text (e.g. APPROVED / 已审核)' },
+      color: { type: 'string', description: 'Hex color, e.g. #FEF08A' },
+      opacity: { type: 'number', description: 'Optional 0.05..1 opacity' },
+      strokeWidth: { type: 'number', description: 'Optional stroke width for rect/stamp' },
+    };
+  }
+  return {
+    op: { type: 'string', description: 'Operation name' },
+  };
+}
 
 export function sanitizeGeminiSchema(
   schema: Record<string, unknown>,
@@ -576,19 +1174,7 @@ export function sanitizeGeminiSchema(
       if (cleanedItem) {
         // Gemini rejects `{ type: 'object' }` inside array items when `properties` is missing/empty.
         if (cleanedItem.type === 'object' && !cleanedItem.properties) {
-          cleanedItem.properties =
-            fieldHint === 'workspaceActions'
-              ? {
-                  action: { type: 'string', description: 'Workspace action type' },
-                  title: { type: 'string', description: 'Optional document title' },
-                  parentFolderId: { type: 'string', description: 'Optional folder UUID' },
-                  orgName: { type: 'string', description: 'Optional org node name' },
-                  docType: { type: 'string', description: 'Optional document type' },
-                  label: { type: 'string', description: 'Optional snapshot label' },
-                }
-              : {
-                  op: { type: 'string', description: 'Operation name' },
-                };
+          cleanedItem.properties = getGeminiArrayItemProperties(fieldHint);
         }
         out.items = cleanedItem;
       }
@@ -751,57 +1337,219 @@ function convertMessagesForNoTools(messages: LlmMessage[], tools: LlmToolSchema[
   return out;
 }
 
+function parseJsonArrayOrObjects(raw: string): Array<Record<string, unknown>> {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('[') || trimmed.startsWith('［')) {
+    const wrapped = repairAndParseJsonObject(`{"items":${trimmed}}`);
+    if (wrapped.parsed && Array.isArray(wrapped.parsed.items)) {
+      return wrapped.parsed.items.filter((item): item is Record<string, unknown> => isPlainJsonObject(item));
+    }
+  }
+  const single = repairAndParseJsonObject(trimmed);
+  if (single.parsed) return [single.parsed];
+  return [];
+}
+
+function findBalancedEnd(src: string, openIdx: number, openChar: '{' | '[', closeChar: '}' | ']'): number {
+  let depth = 0;
+  let inQuote: '"' | "'" | null = null;
+  for (let i = openIdx; i < src.length; i++) {
+    const ch = mapOuterStructuralChar(src[i]);
+    if (inQuote) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (src[i] === inQuote) inQuote = null;
+      continue;
+    }
+    if (src[i] === '"' || src[i] === "'") {
+      inQuote = src[i] as '"' | "'";
+      continue;
+    }
+    if (ch === openChar) depth += 1;
+    else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return src.length;
+}
+
 export function parseTextToolCalls(
   rawText: string,
-  allowedToolNames: Set<string>,
+  allowedToolNames?: Set<string>,
 ): { cleanText: string; toolCalls: LlmToolCall[] } {
   const toolCalls: LlmToolCall[] = [];
   let working = rawText;
 
-  // 1. Parse explicit <tool_call>{...}</tool_call> blocks
-  const xmlRegex = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
-  working = working.replace(xmlRegex, (_full, inner: string) => {
-    const parsed = parseToolArguments(inner);
-    const name = typeof parsed.name === 'string' ? parsed.name.trim() : '';
-    if (name && allowedToolNames.has(name)) {
-      const args = parseToolArguments(parsed.arguments ?? parsed.parameters ?? parsed.input ?? {});
-      toolCalls.push({
-        id: `txt_tc_${toolCalls.length + 1}`,
-        name,
-        arguments: args,
-      });
-      return '';
-    }
-    return _full;
-  });
+  const isAllowedToolName = (name: string): boolean => {
+    const clean = name.trim();
+    if (!clean) return false;
+    if (allowedToolNames) return allowedToolNames.has(clean);
+    return /^[A-Za-z_][A-Za-z0-9_-]{1,63}$/.test(clean);
+  };
 
-  // 2. Fallback: parse ```json ... ``` blocks containing {"name":...,"arguments":...} or direct stage_plan payloads
-  if (toolCalls.length === 0) {
-    const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
-    let match: RegExpExecArray | null;
-    while ((match = fenceRegex.exec(working)) !== null) {
-      const parsed = parseToolArguments(match[1]);
-      if (typeof parsed.name === 'string' && allowedToolNames.has(parsed.name.trim())) {
-        toolCalls.push({
+  const extractCallsFromObject = (
+    parsed: Record<string, unknown>,
+    opts: { allowDirectStagePlan?: boolean; requireExplicitArgs?: boolean } = {},
+  ): LlmToolCall[] => {
+    const fnObj = isPlainJsonObject(parsed.function) ? parsed.function : null;
+    const rawName =
+      typeof parsed.name === 'string'
+        ? parsed.name
+        : typeof fnObj?.name === 'string'
+          ? fnObj.name
+          : typeof parsed.tool === 'string'
+            ? parsed.tool
+            : typeof parsed.tool_name === 'string'
+              ? parsed.tool_name
+              : '';
+    const name = rawName.trim();
+    const hasExplicitArgs =
+      'arguments' in parsed ||
+      'parameters' in parsed ||
+      'input' in parsed ||
+      'args' in parsed ||
+      Boolean(fnObj && ('arguments' in fnObj || 'parameters' in fnObj));
+
+    if (name && isAllowedToolName(name) && (!opts.requireExplicitArgs || hasExplicitArgs)) {
+      const rawArgs =
+        parsed.arguments ??
+        parsed.parameters ??
+        parsed.input ??
+        parsed.args ??
+        fnObj?.arguments ??
+        fnObj?.parameters ??
+        {};
+      return [
+        {
           id: `txt_tc_${toolCalls.length + 1}`,
-          name: parsed.name.trim(),
-          arguments: parseToolArguments(parsed.arguments ?? parsed.parameters ?? {}),
-        });
-      } else if (
-        allowedToolNames.has('stage_plan') &&
-        (Array.isArray(parsed.operations) ||
-          Array.isArray(parsed.sheetOperations) ||
-          Array.isArray(parsed.wordOperations) ||
-          Array.isArray(parsed.slideOperations) ||
-          Array.isArray(parsed.pdfOperations) ||
-          Array.isArray(parsed.workspaceActions))
-      ) {
-        toolCalls.push({
+          name,
+          arguments: parseToolArguments(rawArgs),
+        },
+      ];
+    }
+
+    if (
+      opts.allowDirectStagePlan &&
+      isAllowedToolName('stage_plan') &&
+      (Array.isArray(parsed.operations) ||
+        Array.isArray(parsed.sheetOperations) ||
+        Array.isArray(parsed.wordOperations) ||
+        Array.isArray(parsed.slideOperations) ||
+        Array.isArray(parsed.pdfOperations) ||
+        Array.isArray(parsed.workspaceActions))
+    ) {
+      return [
+        {
           id: `txt_tc_${toolCalls.length + 1}`,
           name: 'stage_plan',
           arguments: parsed,
-        });
+        },
+      ];
+    }
+    return [];
+  };
+
+  const pushExtracted = (items: Array<Record<string, unknown>>, opts?: { allowDirectStagePlan?: boolean; requireExplicitArgs?: boolean }) => {
+    let added = 0;
+    for (const item of items) {
+      const extracted = extractCallsFromObject(item, opts);
+      for (const tc of extracted) {
+        toolCalls.push({ ...tc, id: `txt_tc_${toolCalls.length + 1}` });
+        added += 1;
       }
+    }
+    return added;
+  };
+
+  // 1. Parse closed <tool_call>...</tool_call> and <function_call>...</function_call> blocks
+  const closedXmlRegex = /<(tool_call|function_call)\b[^>]*>\s*([\s\S]*?)\s*<\/\1>/gi;
+  working = working.replace(closedXmlRegex, (full, _tag: string, inner: string) => {
+    const items = parseJsonArrayOrObjects(inner);
+    const added = pushExtracted(items, { allowDirectStagePlan: true });
+    return added > 0 ? '' : full;
+  });
+
+  // 2. Parse [TOOL_CALLS][...] or [TOOL_CALLS]{...} (Mistral / Qwen / Ollama style)
+  const bracketMarkerRe = /\[TOOL_CALLS\]/gi;
+  let bm: RegExpExecArray | null;
+  const spansToRemove: Array<[number, number]> = [];
+  while ((bm = bracketMarkerRe.exec(working)) !== null) {
+    let pos = bm.index + bm[0].length;
+    while (pos < working.length && /\s/.test(working[pos])) pos += 1;
+    if (pos >= working.length) break;
+    const ch = mapOuterStructuralChar(working[pos]);
+    if (ch !== '[' && ch !== '{') continue;
+    const endPos = findBalancedEnd(working, pos, ch as '[' | '{', ch === '[' ? ']' : '}');
+    const slice = working.slice(pos, endPos);
+    const items = parseJsonArrayOrObjects(slice);
+    if (pushExtracted(items, { allowDirectStagePlan: true }) > 0) {
+      let removeEnd = endPos;
+      const tail = working.slice(endPos).match(/^\s*\[\/TOOL_CALLS\]/i);
+      if (tail) removeEnd += tail[0].length;
+      spansToRemove.push([bm.index, removeEnd]);
+      bracketMarkerRe.lastIndex = removeEnd;
+    }
+  }
+  for (let s = spansToRemove.length - 1; s >= 0; s--) {
+    const [start, end] = spansToRemove[s];
+    working = `${working.slice(0, start)}${working.slice(end)}`;
+  }
+
+  // 3. Parse unclosed <tool_call>{...} or <function_call>{...} (e.g. truncated stream or forgotten closing tag)
+  const unclosedXmlRegex = /<(?:tool_call|function_call)\b[^>]*>\s*([\s\S]+)$/i;
+  const unclosedMatch = working.match(unclosedXmlRegex);
+  if (unclosedMatch && unclosedMatch.index !== undefined) {
+    const items = parseJsonArrayOrObjects(unclosedMatch[1]);
+    if (pushExtracted(items, { allowDirectStagePlan: true }) > 0) {
+      working = working.slice(0, unclosedMatch.index);
+    }
+  }
+
+  // 4. Fallback: parse ```json ... ``` blocks containing {"name":...,"arguments":...} or direct stage_plan payloads
+  if (toolCalls.length === 0) {
+    const fenceRegex = /```(?:json|jsonc|json5)?\s*([\s\S]*?)```/gi;
+    working = working.replace(fenceRegex, (full, inner: string) => {
+      const items = parseJsonArrayOrObjects(inner);
+      const added = pushExtracted(items, { allowDirectStagePlan: true });
+      return added > 0 ? '' : full;
+    });
+  }
+
+  // 5. Fallback: bare JSON {"name":"...","arguments":{...}} embedded directly in text
+  if (toolCalls.length === 0) {
+    let searchFrom = 0;
+    let attempts = 0;
+    const bareRemovals: Array<[number, number]> = [];
+    while (searchFrom < working.length && attempts < 6) {
+      let startIdx = -1;
+      for (let k = searchFrom; k < working.length; k++) {
+        if (working[k] === '{' || working[k] === '｛') {
+          startIdx = k;
+          break;
+        }
+      }
+      if (startIdx < 0) break;
+      attempts += 1;
+      const { json, endIndex } = sanitizeJsonObjectSlice(working, startIdx);
+      try {
+        const parsed = JSON.parse(json) as unknown;
+        if (isPlainJsonObject(parsed)) {
+          if (pushExtracted([parsed], { allowDirectStagePlan: false, requireExplicitArgs: true }) > 0) {
+            bareRemovals.push([startIdx, endIndex]);
+          }
+        }
+      } catch {
+        // ignore non-JSON braces in prose
+      }
+      searchFrom = Math.max(startIdx + 1, endIndex);
+    }
+    for (let s = bareRemovals.length - 1; s >= 0; s--) {
+      const [start, end] = bareRemovals[s];
+      working = `${working.slice(0, start)}${working.slice(end)}`;
     }
   }
 
