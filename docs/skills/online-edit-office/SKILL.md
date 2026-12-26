@@ -74,8 +74,8 @@ Use this skill whenever operating on documents, spreadsheets, presentations, PDF
 ### C. Editing Word, PowerPoint & PDF (Atomic Batch Support!)
 - **Word**: Call `office_read_doc(docId)` first, then `word_edit_blocks({ docId, dryRun?, operations: [...] })`:
   - Supports: `append_markdown`, `prepend_markdown`, `insert_after_heading`, `replace_all_markdown` (auto-backup), `find_replace`, `insert_table` (`{ headers, rows }`), `generate_toc`, `cleanup_empty_lines`.
-- **PowerPoint**: Call `office_read_doc(docId)` first, then `slide_edit_elements({ docId, dryRun?, operations: [...] })`:
-  - Supports: `add_slide` (with `background`, `notes`), `update_slide`, `add_element` (`title` / `text` / styled `card` with coordinates & colors), `duplicate_slide`, `delete_slide` (auto-backup).
+- **PowerPoint**: Call `office_read_doc(docId)` first, then `slide_edit_elements({ docId, dryRun?, operations: [...] })` (logical 16:9 canvas `960 × 540`, keep `x ∈ [32,928]` & `y ∈ [20,524]`, omit `add_slide.bodyText` when placing custom cards/charts/tables):
+  - Supports: `add_slide` (`title`, `subtitle`, `bodyText`, `background`, `notes`, `layout`), `add_chart` (`col`/`bar`/`line`/`area`/`pie`/`doughnut`), `add_table` (`headers`, `rows`), `add_element` (`title`/`text`/`card`), `add_shape` (187 ECMA-376 `presetGeom`), `add_line`, `update_element`, `delete_element`, `update_slide`, `duplicate_slide`, `delete_slide` (auto-backup), plus automatic overlap & out-of-bounds `layoutIssues` audit.
 - **PDF**: Call `pdf_add_annotation({ docId, operations: [{ op: "add_note" | "add_highlight", page, x, y, text, color }] })` using normalized `0..1` coordinates (allowed for `owner` / `editor` / `commenter`).
 
 ### D. Snapshots & Tamper-Proof Watermarked Previews

@@ -1,6 +1,7 @@
 import * as Y from 'yjs';
 import {
   type SlideElementData,
+  type SlideEmbeddedFont,
   type SlidePageData,
   type SlidePackageSource,
   YDOC_ROOTS,
@@ -10,6 +11,17 @@ let slideCounter = 0;
 function makeId(prefix: 'sl' | 'el'): string {
   slideCounter = (slideCounter + 1) % 1_000_000;
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}_${slideCounter.toString(36)}`;
+}
+
+let nextObjIdentityId = 1;
+const objIdentityMap = new WeakMap<object, number>();
+function getObjIdentityId(obj: object): number {
+  let id = objIdentityMap.get(obj);
+  if (id === undefined) {
+    id = nextObjIdentityId++;
+    objIdentityMap.set(obj, id);
+  }
+  return id;
 }
 
 /**
@@ -54,6 +66,18 @@ export function readSlidePackageSource(doc: Y.Doc): SlidePackageSource | undefin
   return { version: 1, sha256: value.sha256, fileName: value.fileName, slides };
 }
 
+export function readSlideEmbeddedFonts(doc: Y.Doc): SlideEmbeddedFont[] {
+  const raw = doc.getMap<unknown>(YDOC_ROOTS.META).get('embeddedFonts');
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (item): item is SlideEmbeddedFont =>
+      Boolean(item) &&
+      typeof item === 'object' &&
+      typeof (item as { family?: unknown }).family === 'string' &&
+      typeof (item as { url?: unknown }).url === 'string',
+  );
+}
+
 /**
  * Pure CRDT model for collaborative slide decks ("slides" root namespace).
  *
@@ -64,6 +88,8 @@ export function readSlidePackageSource(doc: Y.Doc): SlidePackageSource | undefin
  * 100% backward-compatible with existing slide snapshots.
  */
 export class SlidesYjsModel {
+  private readonly slideCache = new Map<string, { sig: string; page: SlidePageData }>();
+
   constructor(private readonly doc: Y.Doc) {}
 
   private getSlidesRoot(): Y.Map<unknown> {
@@ -116,7 +142,7 @@ export class SlidesYjsModel {
     slideId: string,
     baseElements: SlideElementData[],
     elemOverlays?: Y.Map<SlideElementData>,
-    elemAdded?: Y.Map<SlideElementData>,
+    addedForSlide?: Array<{ id: string; el: SlideElementData }>,
     elemDeleted?: Y.Map<boolean>,
     elemOrder?: Y.Map<string[]>,
   ): SlideElementData[] {
@@ -131,19 +157,15 @@ export class SlidesYjsModel {
       defaultOrder.push(el.id);
     }
 
-    if (elemAdded) {
-      const prefix = `${slideId}:`;
-      const addedEntries: Array<{ id: string; el: SlideElementData }> = [];
-      elemAdded.forEach((val, key) => {
-        if (!key.startsWith(prefix)) return;
-        if (elemDeleted?.get(key)) return;
-        const eid = key.slice(prefix.length);
-        if (!byId.has(eid)) {
-          addedEntries.push({ id: eid, el: elemOverlays?.get(key) ?? val });
+    if (addedForSlide && addedForSlide.length > 0) {
+      const filtered: Array<{ id: string; el: SlideElementData }> = [];
+      for (const item of addedForSlide) {
+        if (!byId.has(item.id)) {
+          filtered.push(item);
         }
-      });
-      addedEntries.sort((a, b) => a.id.localeCompare(b.id));
-      for (const item of addedEntries) {
+      }
+      filtered.sort((a, b) => a.id.localeCompare(b.id));
+      for (const item of filtered) {
         byId.set(item.id, item.el);
         defaultOrder.push(item.id);
       }
@@ -177,17 +199,41 @@ export class SlidesYjsModel {
 
   /**
    * Pure read-only slide projection (never mutates Y.Doc on read).
+   * Indexes `elemAdded` once per call (O(N_added + N_slides)) and preserves
+   * strict object identity for untouched slides via per-slide structural sharing.
    */
   listSlides(): SlidePageData[] {
     const root = this.getSlidesRoot();
     const order = root.get('slideOrder') as Y.Array<string> | undefined;
     const pages = root.get('pages') as Y.Map<SlidePageData> | undefined;
-    if (!order || !pages) return [];
+    if (!order || !pages) {
+      this.slideCache.clear();
+      return [];
+    }
 
     const elemOverlays = root.get('elemOverlays') as Y.Map<SlideElementData> | undefined;
     const elemAdded = root.get('elemAdded') as Y.Map<SlideElementData> | undefined;
     const elemDeleted = root.get('elemDeleted') as Y.Map<boolean> | undefined;
     const elemOrder = root.get('elemOrder') as Y.Map<string[]> | undefined;
+
+    // Index elemAdded by slideId once per listSlides() call to eliminate O(N_slides × N_added)
+    let addedBySlide: Map<string, Array<{ id: string; el: SlideElementData }>> | undefined;
+    if (elemAdded && elemAdded.size > 0) {
+      addedBySlide = new Map();
+      elemAdded.forEach((val, key) => {
+        if (elemDeleted?.get(key)) return;
+        const sep = key.indexOf(':');
+        if (sep <= 0) return;
+        const sid = key.slice(0, sep);
+        const eid = key.slice(sep + 1);
+        let bucket = addedBySlide!.get(sid);
+        if (!bucket) {
+          bucket = [];
+          addedBySlide!.set(sid, bucket);
+        }
+        bucket.push({ id: eid, el: elemOverlays?.get(key) ?? val });
+      });
+    }
 
     const seen = new Set<string>();
     const result: SlidePageData[] = [];
@@ -200,11 +246,28 @@ export class SlidesYjsModel {
         id,
         page.elements ?? [],
         elemOverlays,
-        elemAdded,
+        addedBySlide?.get(id),
         elemDeleted,
         elemOrder,
       );
-      result.push({ ...page, elements });
+      let sig = String(getObjIdentityId(page));
+      for (let i = 0; i < elements.length; i += 1) {
+        sig += `,${getObjIdentityId(elements[i])}`;
+      }
+      const cached = this.slideCache.get(id);
+      if (cached && cached.sig === sig) {
+        result.push(cached.page);
+      } else {
+        const nextPage: SlidePageData = { ...page, elements };
+        this.slideCache.set(id, { sig, page: nextPage });
+        result.push(nextPage);
+      }
+    }
+
+    if (this.slideCache.size > seen.size) {
+      for (const cachedId of this.slideCache.keys()) {
+        if (!seen.has(cachedId)) this.slideCache.delete(cachedId);
+      }
     }
     return result;
   }
@@ -409,7 +472,7 @@ export class SlidesYjsModel {
   reorderElementZ(
     slideId: string,
     elementId: string,
-    direction: 'front' | 'back',
+    direction: 'front' | 'back' | 'forward' | 'backward',
     origin = 'local-slide',
   ): void {
     const slides = this.listSlides();
@@ -418,9 +481,14 @@ export class SlidesYjsModel {
     const ids = target.elements.map((e) => e.id);
     const idx = ids.indexOf(elementId);
     if (idx < 0) return;
+    let targetIdx = idx;
+    if (direction === 'front') targetIdx = ids.length - 1;
+    else if (direction === 'back') targetIdx = 0;
+    else if (direction === 'forward') targetIdx = Math.min(ids.length - 1, idx + 1);
+    else if (direction === 'backward') targetIdx = Math.max(0, idx - 1);
+    if (targetIdx === idx) return;
     ids.splice(idx, 1);
-    if (direction === 'front') ids.push(elementId);
-    else ids.unshift(elementId);
+    ids.splice(targetIdx, 0, elementId);
     this.doc.transact(() => {
       const { elemOrder } = this.ensureCollections();
       elemOrder.set(slideId, ids);

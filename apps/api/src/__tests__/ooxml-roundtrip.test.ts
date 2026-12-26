@@ -9,7 +9,10 @@ import {
 } from '@online-office/shared-schema';
 import { parseDocxHighFidelity } from '../docx-importer.js';
 import { detectDocTypeFromFileName, detectOoxmlImportWarnings } from '../file-importer.js';
-import { populateSlideYDocFromPptxHighFidelity } from '../pptx-importer.js';
+import {
+  extractRawFontFromFntData,
+  populateSlideYDocFromPptxHighFidelity,
+} from '../pptx-importer.js';
 import { populateSheetYDocFromXlsxHighFidelity } from '../xlsx-importer.js';
 
 const TINY_PNG = Buffer.from(
@@ -435,5 +438,226 @@ describe('Offline OOXML Importers & Compatibility Warnings', () => {
     const styleId = sheet.cellData[1]?.[0]?.s;
     expect(styleId).toBeDefined();
     expect(snap.styles?.[styleId!]?.bg?.rgb).toBe('#F79646');
+  });
+
+  it('imports SmartArt cached drawing*.xml fallback shapes, 187 preset geometries, svgBlip, EMF fallback, and embedded fonts', async () => {
+    const zip = new JSZip();
+
+    // Minimal valid TTF header wrapped inside an uncompressed W3C EOT container (MagicNumber 0x504C at offset 34)
+    const rawTtf = Buffer.alloc(64);
+    rawTtf.writeUInt32BE(0x00010000, 0); // sfnt TrueType magic
+    const eotHeader = Buffer.alloc(82);
+    eotHeader.writeUInt32LE(eotHeader.length + rawTtf.length, 0); // EOTSize
+    eotHeader.writeUInt32LE(rawTtf.length, 4); // FontDataSize
+    eotHeader.writeUInt32LE(0x00020001, 8); // Version
+    eotHeader.writeUInt32LE(0, 12); // Flags: uncompressed, unencrypted
+    eotHeader.writeUInt16LE(0x504c, 34); // MagicNumber 0x504C
+    const fntData = Buffer.concat([eotHeader, rawTtf]);
+
+    // Verify helper directly on EOT + MTX rejection
+    const decoded = extractRawFontFromFntData(fntData);
+    expect(decoded?.mimeType).toBe('font/ttf');
+    expect(decoded?.buffer.length).toBe(rawTtf.length);
+    const mtxHeader = Buffer.from(fntData);
+    mtxHeader.writeUInt32LE(0x00000001, 12); // TTEMBED_TTCOMPRESSED
+    expect(extractRawFontFromFntData(mtxHeader)).toBeNull();
+
+    zip.file(
+      'ppt/presentation.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+        <p:sldSz cx="12192000" cy="6858000"/>
+        <p:embeddedFontLst>
+          <p:embeddedFont>
+            <p:font typeface="CorpBrandSans"/>
+            <p:regular r:id="rIdFont1"/>
+          </p:embeddedFont>
+        </p:embeddedFontLst>
+      </p:presentation>`,
+    );
+    zip.file(
+      'ppt/_rels/presentation.xml.rels',
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+        <Relationship Id="rIdFont1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/font" Target="fonts/font1.fntdata"/>
+      </Relationships>`,
+    );
+    zip.file('ppt/fonts/font1.fntdata', fntData);
+    zip.file('ppt/media/vector.svg', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>');
+    zip.file('ppt/media/legacy.emf', Buffer.from([0x01, 0x00, 0x00, 0x00, 0x20, 0x45, 0x4d, 0x46]));
+    zip.file(
+      'ppt/media/fallback.png',
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]),
+    );
+
+    zip.file(
+      'ppt/slides/slide1.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+             xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+             xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+             xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main">
+        <p:cSld><p:spTree>
+          <p:sp>
+            <p:nvSpPr><p:cNvPr id="2" name="Callout"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+            <p:spPr>
+              <a:xfrm><a:off x="457200" y="457200"/><a:ext cx="2743200" cy="1371600"/></a:xfrm>
+              <a:prstGeom prst="wedgeRoundRectCallout"><a:avLst><a:gd name="adj1" fmla="val -15000"/><a:gd name="adj2" fmla="val 70000"/></a:avLst></a:prstGeom>
+              <a:solidFill><a:srgbClr val="EFF6FF"/></a:solidFill>
+            </p:spPr>
+            <p:txBody><a:bodyPr><a:normAutofit fontScale="85000"/></a:bodyPr><a:lstStyle/><a:p><a:r><a:rPr sz="1600"/><a:t>Callout Note</a:t></a:r></a:p></p:txBody>
+          </p:sp>
+          <p:cxnSp>
+            <p:nvCxnSpPr><p:cNvPr id="3" name="Elbow"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr>
+            <p:spPr>
+              <a:xfrm><a:off x="3200400" y="914400"/><a:ext cx="1828800" cy="914400"/></a:xfrm>
+              <a:prstGeom prst="bentConnector3"><a:avLst><a:gd name="adj1" fmla="val 40000"/></a:avLst></a:prstGeom>
+              <a:ln w="19050"><a:solidFill><a:srgbClr val="2563EB"/></a:solidFill><a:tailEnd type="triangle"/></a:ln>
+            </p:spPr>
+          </p:cxnSp>
+          <p:pic>
+            <p:nvPicPr><p:cNvPr id="4" name="SvgIcon"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+            <p:blipFill>
+              <a:blip r:embed="rIdPng">
+                <a:extLst><a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}"><asvg:svgBlip r:embed="rIdSvg"/></a:ext></a:extLst>
+              </a:blip>
+            </p:blipFill>
+            <p:spPr><a:xfrm><a:off x="5486400" y="457200"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="hexagon"/></p:spPr>
+          </p:pic>
+          <mc:AlternateContent>
+            <mc:Choice Requires="a14">
+              <p:pic>
+                <p:nvPicPr><p:cNvPr id="5" name="EmfOnly"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+                <p:blipFill><a:blip r:embed="rIdEmf"/></p:blipFill>
+                <p:spPr><a:xfrm><a:off x="6858000" y="457200"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"/></p:spPr>
+              </p:pic>
+            </mc:Choice>
+            <mc:Fallback>
+              <p:pic>
+                <p:nvPicPr><p:cNvPr id="6" name="PngFallback"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+                <p:blipFill><a:blip r:embed="rIdPng"/></p:blipFill>
+                <p:spPr><a:xfrm><a:off x="6858000" y="457200"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"/></p:spPr>
+              </p:pic>
+            </mc:Fallback>
+          </mc:AlternateContent>
+          <p:graphicFrame>
+            <p:nvGraphicFramePr><p:cNvPr id="7" name="SmartArt"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+            <p:xfrm><a:off x="914400" y="2743200"/><a:ext cx="9144000" cy="2743200"/></p:xfrm>
+            <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds r:dm="rIdDgmData"/></a:graphicData></a:graphic>
+          </p:graphicFrame>
+        </p:spTree></p:cSld>
+      </p:sld>`,
+    );
+    zip.file(
+      'ppt/slides/_rels/slide1.xml.rels',
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rIdPng" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/fallback.png"/>
+        <Relationship Id="rIdSvg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/vector.svg"/>
+        <Relationship Id="rIdEmf" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/legacy.emf"/>
+        <Relationship Id="rIdDgmData" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData" Target="../diagrams/data1.xml"/>
+        <Relationship Id="rIdDgmDraw" Type="http://schemas.microsoft.com/office/2007/relationships/diagramDrawing" Target="../diagrams/drawing1.xml"/>
+      </Relationships>`,
+    );
+    zip.file(
+      'ppt/diagrams/data1.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram">
+        <dgm:extLst><a:ext xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" uri="{0000}"><dsp:dataModelExt relId="rIdDgmDraw"/></a:ext></dgm:extLst>
+      </dgm:dataModel>`,
+    );
+    zip.file(
+      'ppt/diagrams/drawing1.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+        <dsp:spTree>
+          <dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/></dsp:nvGrpSpPr>
+          <dsp:grpSpPr/>
+          <dsp:sp modelId="{1}">
+            <dsp:nvSpPr><dsp:cNvPr id="11" name="Step 1"/><dsp:cNvSpPr/></dsp:nvSpPr>
+            <dsp:spPr>
+              <a:xfrm><a:off x="0" y="0"/><a:ext cx="2743200" cy="1371600"/></a:xfrm>
+              <a:prstGeom prst="chevron"><a:avLst/></a:prstGeom>
+              <a:solidFill><a:srgbClr val="2563EB"/></a:solidFill>
+            </dsp:spPr>
+            <dsp:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:r><a:rPr sz="1600"/><a:t>SmartArt Step 1</a:t></a:r></a:p></dsp:txBody>
+          </dsp:sp>
+          <dsp:sp modelId="{2}">
+            <dsp:nvSpPr><dsp:cNvPr id="12" name="Step 2"/><dsp:cNvSpPr/></dsp:nvSpPr>
+            <dsp:spPr>
+              <a:xfrm><a:off x="3200400" y="0"/><a:ext cx="2743200" cy="1371600"/></a:xfrm>
+              <a:prstGeom prst="chevron"><a:avLst/></a:prstGeom>
+              <a:solidFill><a:srgbClr val="059669"/></a:solidFill>
+            </dsp:spPr>
+            <dsp:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:r><a:rPr sz="1600"/><a:t>SmartArt Step 2</a:t></a:r></a:p></dsp:txBody>
+          </dsp:sp>
+        </dsp:spTree>
+      </dsp:drawing>`,
+    );
+
+    const storedAssets: Array<{ id: string; mimeType: string }> = [];
+    const ydoc = new Y.Doc();
+    await populateSlideYDocFromPptxHighFidelity({
+      ydoc,
+      buffer: await zip.generateAsync({ type: 'nodebuffer' }),
+      storeMediaAsset: async ({ buffer, mimeType }) => {
+        const id = `asset_${storedAssets.length + 1}`;
+        storedAssets.push({ id, mimeType });
+        return {
+          id,
+          sha256: id,
+          objectKey: id,
+          byteSize: buffer.byteLength,
+          mimeType,
+          url: `/api/assets/${id}`,
+        };
+      },
+    });
+
+    const slides = new SlidesYjsModel(ydoc).listSlides();
+    expect(slides).toHaveLength(1);
+    const els = slides[0].elements;
+
+    // 1. Preset geometry + adjustValues + normAutofit
+    const callout = els.find((e) => e.content.includes('Callout Note'));
+    expect(callout?.presetGeom).toBe('wedgeRoundRectCallout');
+    expect(callout?.adjustValues).toEqual({ adj1: -15000, adj2: 70000 });
+    expect(callout?.autoFit).toBe('normal');
+    expect(callout?.fontScale).toBeCloseTo(0.85, 2);
+
+    // 2. Bent connector preserves preset geometry + adjustValues
+    const connector = els.find((e) => e.type === 'line');
+    expect(connector?.presetGeom).toBe('bentConnector3');
+    expect(connector?.adjustValues).toEqual({ adj1: 40000 });
+
+    // 3. svgBlip preferred over PNG + AlternateContent EMF falls back to PNG
+    const images = els.filter((e) => e.type === 'image');
+    expect(images).toHaveLength(2);
+    expect(images[0].presetGeom).toBe('hexagon');
+    const svgStored = storedAssets.find((a) => a.id === images[0].imageAssetId);
+    expect(svgStored?.mimeType).toBe('image/svg+xml');
+    const pngFallbackStored = storedAssets.find((a) => a.id === images[1].imageAssetId);
+    expect(pngFallbackStored?.mimeType).toBe('image/png');
+
+    // 4. SmartArt fallback drawing1.xml shapes rendered at graphicFrame offset
+    const step1 = els.find((e) => e.content.includes('SmartArt Step 1'));
+    const step2 = els.find((e) => e.content.includes('SmartArt Step 2'));
+    expect(step1?.presetGeom).toBe('chevron');
+    expect(step2?.presetGeom).toBe('chevron');
+    expect(step1!.x).toBeGreaterThan(60); // offset by graphicFrame x=914400 EMU (~72px)
+    expect(step2!.x).toBeGreaterThan(step1!.x);
+
+    // 5. Embedded font extracted from EOT container and registered in Y.Doc meta
+    const embeddedFonts = ydoc.getMap(YDOC_ROOTS.META).get('embeddedFonts') as Array<{
+      family: string;
+      format: string;
+    }>;
+    expect(embeddedFonts).toHaveLength(1);
+    expect(embeddedFonts[0].family).toBe('CorpBrandSans');
+    expect(embeddedFonts[0].format).toBe('truetype');
   });
 });

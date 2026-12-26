@@ -22,6 +22,7 @@ import {
   extractPlainTextExcerpt,
   getSheetOverview,
   normalizeSheetOperation,
+  normalizeSlideOperation,
   querySheetCells,
   readSheetRange,
 } from '@online-office/shared-schema';
@@ -1937,7 +1938,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
         openWorldHint: false,
       },
       description:
-        'Edit a live collaborative PowerPoint deck. Supports BOTH legacy single-action (`action`: add_slide | add_text | update_notes) AND atomic multi-step `operations[]` batching: add_slide{title,bodyText?,notes?,background?}, update_slide{slideIndex,title?,notes?,background?}, add_element{slideIndex,elementType:title|text|card,content,x?,y?,w?,h?,bgColor?,textColor?,fontSize?}, duplicate_slide{slideIndex}, delete_slide{slideIndex}.',
+        'Edit a live collaborative PowerPoint deck on a 960x540 (16:9) logical canvas. Supports BOTH legacy single-action (`action`: add_slide | add_text | update_notes) AND atomic multi-step `operations[]` batching: add_slide{title,subtitle?,bodyText?,notes?,background?,layout?} (omit bodyText when adding custom cards/charts/tables), add_chart{slideIndex?,chartType:col|bar|line|area|pie|doughnut,title?,categories,series,x,y,w,h}, add_table{slideIndex?,headers,rows,x,y,w,h}, add_element{slideIndex?,elementType:title|text|card,content,x,y,w,h,bgColor?,borderColor?,textColor?,fontSize?,bold?,align?,valign?}, add_shape{slideIndex?,presetGeom?,content?,x,y,w,h,bgColor?,textColor?}, add_line{slideIndex?,presetGeom?,x,y,w,h,color?,endArrow?}, update_element{slideIndex,elementId,...}, delete_element{slideIndex,elementId}, update_slide, duplicate_slide, delete_slide. Automatically audits out-of-bounds and element overlaps (`layoutIssues`).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1951,7 +1952,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
             type: 'array',
             items: { type: 'object' },
             description:
-              'Optional atomic batch of SlideToolOperation objects: add_slide, update_slide, add_element, duplicate_slide, delete_slide.',
+              'Optional atomic batch of SlideToolOperation objects (960x540 canvas): add_slide, update_slide, add_element, add_chart, add_table, add_shape, add_line, update_element, delete_element, duplicate_slide, delete_slide.',
           },
           dryRun: { type: 'boolean', default: false },
           createBackup: { type: 'boolean', default: false },
@@ -1973,14 +1974,19 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
           forceBackup: Boolean(args.createBackup),
           mutate: (ydoc) => {
             if (hasBatch) {
-              const res = applySlideOperations(ydoc, args.operations as SlideToolOperation[], {
+              const normalizedOps = (args.operations as unknown[]).map((o) => normalizeSlideOperation(o));
+              const res = applySlideOperations(ydoc, normalizedOps, {
                 dryRun: Boolean(args.dryRun),
                 origin: `mcp:${ctx.user.id}`,
               });
+              const issueSuffix =
+                res.layoutIssues && res.layoutIssues.length > 0
+                  ? `（版面提醒：${res.layoutIssues.join('；')}）`
+                  : '';
               return {
                 output: res,
                 isHighRisk: res.isHighRisk,
-                summary: res.summaryLines.join('；'),
+                summary: `${res.summaryLines.join('；')}${issueSuffix}`,
               };
             }
             const res = applySlideToolEdit(ydoc, {

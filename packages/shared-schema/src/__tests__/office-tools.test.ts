@@ -12,11 +12,13 @@ import {
   applySlideToolEdit,
   applyWordMarkdownEdit,
   applyWordOperations,
+  auditSlideLayout,
   colIndexToLetters,
   colLettersToIndex,
   getSheetOverview,
   initializeUnifiedYDoc,
   normalizeSheetOperation,
+  normalizeSlideOperation,
   parseA1Cell,
   parseA1Range,
   preflightOfficeOperations,
@@ -468,6 +470,176 @@ describe('office-tools: LLM alias normalization, no-op guards & multi-suite batc
         { dryRun: true },
       );
       expect(trapDry.warnings.some((w) => w.includes('公式 #VALUE! 风险预警'))).toBe(true);
+    } finally {
+      ydoc.destroy();
+    }
+  });
+
+  it('builds rich PPT dashboard slides (native chart, table, preset shape, line, update/delete) and detects overlaps & overflow', () => {
+    // 1. Alias normalization for LLM outputs
+    expect(
+      normalizeSlideOperation({
+        op: 'add_chart',
+        type: 'donut',
+        title: '部门占比',
+        labels: ['研发', '产品'],
+        series: [{ name: '占比', data: [60, 40] }],
+        x: 40,
+        y: 200,
+        width: 420,
+        height: 260,
+      }),
+    ).toMatchObject({
+      op: 'add_chart',
+      chartType: 'doughnut',
+      categories: ['研发', '产品'],
+      w: 420,
+      h: 260,
+    });
+
+    const ydoc = new Y.Doc();
+    initializeUnifiedYDoc(ydoc, { docId: 'ppt-dashboard', docType: 'slide', title: '统计看板' });
+    try {
+      // 2. Clean 960x540 dashboard with native chart + table + KPI cards + preset shape + divider -> 0 layout issues
+      const clean = applySlideOperations(ydoc, [
+        {
+          op: 'add_slide',
+          title: '数据统计看板：协同效率提升 42%',
+          subtitle: '2026 Q1 · 覆盖 8 个部门 · 1,286 名活跃协作者',
+          background: '#FFFFFF',
+          notes: '重点汇报效率提升和延迟优化。',
+        },
+        {
+          op: 'add_element',
+          elementType: 'card',
+          content: '协同效率提升\n+42.8%\n同比 2025 Q4',
+          x: 40,
+          y: 104,
+          w: 208,
+          h: 84,
+          bgColor: '#EFF6FF',
+          textColor: '#1E3A8A',
+          fontSize: 13,
+        },
+        {
+          op: 'add_element',
+          elementType: 'card',
+          content: '平均收敛延迟\n86 ms\n目标 ≤120ms',
+          x: 264,
+          y: 104,
+          w: 208,
+          h: 84,
+          bgColor: '#ECFDF5',
+          textColor: '#065F46',
+          fontSize: 13,
+        },
+        {
+          op: 'add_shape',
+          presetGeom: 'chevron',
+          content: '目标达成',
+          x: 488,
+          y: 112,
+          w: 180,
+          h: 64,
+          bgColor: '#2563EB',
+          textColor: '#FFFFFF',
+        },
+        {
+          op: 'add_line',
+          presetGeom: 'bentConnector3',
+          x: 680,
+          y: 144,
+          w: 200,
+          h: 2,
+          color: '#2563EB',
+          endArrow: true,
+        },
+        {
+          op: 'add_chart',
+          chartType: 'col',
+          title: '周度协同编辑量',
+          categories: ['W1', 'W4', 'W8', 'W12'],
+          series: [{ name: '编辑次数', values: [5120, 6480, 8760, 10240] }],
+          x: 40,
+          y: 204,
+          w: 432,
+          h: 280,
+        },
+        {
+          op: 'add_table',
+          headers: ['部门', '占比', 'P95延迟'],
+          rows: [
+            ['研发', '38%', '74ms'],
+            ['产品', '22%', '82ms'],
+            ['设计', '16%', '91ms'],
+          ],
+          x: 488,
+          y: 204,
+          w: 432,
+          h: 280,
+        },
+        {
+          op: 'add_element',
+          elementType: 'text',
+          content: '注：本页数据为模拟演示数据。',
+          x: 40,
+          y: 496,
+          w: 880,
+          h: 24,
+          fontSize: 11,
+          textColor: '#64748B',
+        },
+      ]);
+      expect(clean.layoutIssues).toEqual([]);
+
+      const slides = new SlidesYjsModel(ydoc).listSlides();
+      const dash = slides[slides.length - 1];
+      expect(dash.elements.some((e) => e.type === 'chart' && e.chart?.chartType === 'col')).toBe(true);
+      expect(dash.elements.some((e) => e.type === 'table' && e.table?.rows.length === 4)).toBe(true);
+      const chevron = dash.elements.find((e) => e.presetGeom === 'chevron');
+      expect(chevron).toBeDefined();
+
+      // 3. update_element and delete_element work by id
+      const updRes = applySlideOperations(ydoc, [
+        { op: 'update_element', slideIndex: slides.length, elementId: chevron!.id, content: '已达标' },
+        { op: 'delete_element', slideIndex: slides.length, elementId: chevron!.id },
+      ]);
+      expect(updRes.operationsApplied).toBe(2);
+      expect(new SlidesYjsModel(ydoc).listSlides()[slides.length - 1].elements.find((e) => e.id === chevron!.id)).toBeUndefined();
+
+      // 4. Layout audit catches add_slide.bodyText overlapping custom cards AND out-of-bounds footer (exact user bug!)
+      const broken = applySlideOperations(
+        ydoc,
+        [
+          {
+            op: 'add_slide',
+            title: '有缺陷的统计页',
+            bodyText: '• 模拟周期 2026 Q1\n• 覆盖 8 个部门',
+          },
+          {
+            op: 'add_element',
+            elementType: 'card',
+            content: 'KPI 1',
+            x: 40,
+            y: 120,
+            w: 208,
+            h: 100,
+          },
+          {
+            op: 'add_element',
+            elementType: 'text',
+            content: '掉出底部的注脚',
+            x: 40,
+            y: 550,
+            w: 880,
+            h: 28,
+          },
+        ],
+        { dryRun: true },
+      );
+      expect(broken.layoutIssues?.some((m) => m.includes('版面重叠') && m.includes('bodyText'))).toBe(true);
+      expect(broken.layoutIssues?.some((m) => m.includes('版面越界') && m.includes('540'))).toBe(true);
+      expect(auditSlideLayout(dash, slides.length).issues).toEqual([]);
     } finally {
       ydoc.destroy();
     }

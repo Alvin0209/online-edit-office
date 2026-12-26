@@ -5,7 +5,14 @@ import {
   type SheetChartPalette,
   type SheetChartSeriesSpec,
   type SheetChartType,
+  type SlideChartData,
+  type SlideChartSeries,
   type SlideElementData,
+  type SlidePageData,
+  type SlideParagraph,
+  type SlideShapeKind,
+  type SlideTableCell,
+  type SlideTableData,
   YDOC_ROOTS,
 } from './types.js';
 import {
@@ -15,6 +22,7 @@ import {
 } from './univer-bridge.js';
 import { SlidesYjsModel } from './slide-bridge.js';
 import { PdfYjsModel } from './pdf-bridge.js';
+import { isKnownPresetGeometry } from './pptx-preset-geometries.js';
 
 // ============================================================================
 // A1 Coordinate Utilities (Human-Friendly, Deterministic, Zero Off-By-One)
@@ -2918,14 +2926,28 @@ export function applyWordMarkdownEdit(
   };
 }
 
+function isDarkHexColor(color: string | undefined): boolean {
+  if (!color) return false;
+  const clean = color.trim().replace(/^#/, '');
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return false;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return (0.299 * r + 0.587 * g + 0.114 * b) < 128;
+}
+
 export function applySlideToolEdit(
   ydoc: Y.Doc,
   opts: {
     action: 'add_slide' | 'add_text' | 'update_notes';
     slideIndex?: number; // 1-based
     title?: string;
+    subtitle?: string;
     bodyText?: string;
     notes?: string;
+    background?: string;
+    backgroundGradient?: string;
+    layout?: 'blank' | 'title_only' | 'title_body';
     x?: number;
     y?: number;
     width?: number;
@@ -2937,40 +2959,67 @@ export function applySlideToolEdit(
   const origin = opts.origin ?? 'mcp-agent';
 
   if (opts.action === 'add_slide') {
+    const background = opts.background?.trim() || '#FFFFFF';
+    const darkBg = isDarkHexColor(background);
+    const titleColor = darkBg ? '#F8FAFC' : '#0F172A';
+    const subColor = darkBg ? '#CBD5E1' : '#64748B';
+    const bodyColor = darkBg ? '#E2E8F0' : '#334155';
+
     const elements: SlideElementData[] = [];
-    if (opts.title?.trim()) {
+    const ts = Date.now().toString(36);
+    if (opts.layout !== 'blank' && opts.title?.trim()) {
       elements.push({
-        id: `el_${Date.now().toString(36)}_t`,
+        id: `el_${ts}_${Math.random().toString(36).slice(2, 5)}_t`,
         type: 'title',
-        x: 64,
-        y: 48,
-        w: 832,
-        h: 72,
+        x: 40,
+        y: 24,
+        w: 880,
+        h: 46,
         content: opts.title.trim(),
-        fontSize: 32,
+        fontSize: 26,
         bold: true,
-        textColor: '#0F172A',
+        textColor: titleColor,
+        autoFit: 'normal',
       });
     }
-    if (opts.bodyText?.trim()) {
+    if (opts.layout !== 'blank' && opts.subtitle?.trim()) {
       elements.push({
-        id: `el_${Date.now().toString(36)}_b`,
+        id: `el_${ts}_${Math.random().toString(36).slice(2, 5)}_s`,
         type: 'text',
-        x: 64,
-        y: 140,
-        w: 832,
-        h: 320,
+        x: 40,
+        y: 70,
+        w: 880,
+        h: 24,
+        content: opts.subtitle.trim(),
+        fontSize: 13,
+        textColor: subColor,
+        autoFit: 'normal',
+      });
+    }
+    if (opts.layout !== 'blank' && opts.layout !== 'title_only' && opts.bodyText?.trim()) {
+      const bodyTop = opts.subtitle?.trim() ? 104 : 84;
+      elements.push({
+        id: `el_${ts}_${Math.random().toString(36).slice(2, 5)}_b`,
+        type: 'text',
+        x: 40,
+        y: bodyTop,
+        w: 880,
+        h: 516 - bodyTop,
         content: opts.bodyText.trim(),
-        fontSize: 18,
-        textColor: '#334155',
+        fontSize: 16,
+        textColor: bodyColor,
+        autoFit: 'normal',
       });
     }
     const created = model.addSlide(
       {
         title: opts.title?.trim() || '新建幻灯片',
-        background: '#FFFFFF',
+        background,
+        ...(opts.backgroundGradient ? { backgroundGradient: opts.backgroundGradient } : {}),
+        slideWidth: 960,
+        slideHeight: 540,
         notes: opts.notes?.trim() ?? '',
-        ...(elements.length > 0 ? { elements } : {}),
+        elements,
       },
       undefined,
       origin,
@@ -3105,9 +3154,12 @@ export type SlideToolOperation =
   | {
       op: 'add_slide';
       title?: string;
+      subtitle?: string;
       bodyText?: string;
       notes?: string;
       background?: string;
+      backgroundGradient?: string;
+      layout?: 'blank' | 'title_only' | 'title_body';
     }
   | {
       op: 'update_slide';
@@ -3115,19 +3167,141 @@ export type SlideToolOperation =
       title?: string;
       notes?: string;
       background?: string;
+      backgroundGradient?: string;
     }
   | {
       op: 'add_element';
-      slideIndex: number; // 1-based
+      slideIndex?: number; // 1-based; defaults to last slide when omitted
       elementType?: 'title' | 'text' | 'card';
       content: string;
+      paragraphs?: SlideParagraph[];
       x?: number;
       y?: number;
       w?: number;
       h?: number;
       bgColor?: string;
+      bgGradient?: string;
+      borderColor?: string;
+      borderWidth?: number;
+      borderRadius?: number;
       textColor?: string;
       fontSize?: number;
+      bold?: boolean;
+      italic?: boolean;
+      align?: 'left' | 'center' | 'right' | 'justify';
+      valign?: 'top' | 'middle' | 'bottom';
+      padding?: [number, number, number, number];
+      shadow?: string;
+      autoFit?: 'none' | 'normal' | 'shape';
+    }
+  | {
+      op: 'add_chart';
+      slideIndex?: number; // 1-based; defaults to last slide when omitted
+      chartType: 'bar' | 'col' | 'line' | 'pie' | 'doughnut' | 'area';
+      title?: string;
+      categories: string[];
+      series: Array<{
+        name: string;
+        values: number[];
+        color?: string;
+        pointColors?: string[];
+      }>;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      showLegend?: boolean;
+      legendPos?: 'b' | 't' | 'l' | 'r' | 'tr';
+      showDataLabels?: boolean;
+      dataLabelFormat?: string;
+      valMin?: number;
+      valMax?: number;
+      catReverseOrder?: boolean;
+      bgColor?: string;
+      plotBgColor?: string;
+      borderColor?: string;
+    }
+  | {
+      op: 'add_table';
+      slideIndex?: number; // 1-based; defaults to last slide when omitted
+      headers: string[];
+      rows: string[][];
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      headerBgColor?: string;
+      headerTextColor?: string;
+      stripeBgColor?: string;
+      borderColor?: string;
+      textColor?: string;
+      fontSize?: number;
+      colWidths?: number[];
+    }
+  | {
+      op: 'add_shape';
+      slideIndex?: number; // 1-based; defaults to last slide when omitted
+      presetGeom?: string;
+      shapeKind?: SlideShapeKind;
+      adjustValues?: Record<string, number>;
+      content?: string;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      bgColor?: string;
+      bgGradient?: string;
+      borderColor?: string;
+      borderWidth?: number;
+      borderDash?: 'solid' | 'dashed' | 'dotted';
+      borderRadius?: number;
+      textColor?: string;
+      fontSize?: number;
+      bold?: boolean;
+      align?: 'left' | 'center' | 'right' | 'justify';
+      valign?: 'top' | 'middle' | 'bottom';
+      rotation?: number;
+      opacity?: number;
+      shadow?: string;
+    }
+  | {
+      op: 'add_line';
+      slideIndex?: number; // 1-based; defaults to last slide when omitted
+      presetGeom?: string;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      color?: string;
+      strokeWidth?: number;
+      dash?: 'solid' | 'dashed' | 'dotted';
+      startArrow?: boolean;
+      endArrow?: boolean;
+    }
+  | {
+      op: 'update_element';
+      slideIndex: number; // 1-based
+      elementId: string;
+      content?: string;
+      paragraphs?: SlideParagraph[];
+      x?: number;
+      y?: number;
+      w?: number;
+      h?: number;
+      bgColor?: string;
+      bgGradient?: string;
+      borderColor?: string;
+      textColor?: string;
+      fontSize?: number;
+      bold?: boolean;
+      italic?: boolean;
+      align?: 'left' | 'center' | 'right' | 'justify';
+      valign?: 'top' | 'middle' | 'bottom';
+    }
+  | {
+      op: 'delete_element';
+      slideIndex: number; // 1-based
+      elementId: string;
     }
   | { op: 'duplicate_slide'; slideIndex: number }
   | { op: 'delete_slide'; slideIndex: number };
@@ -3157,6 +3331,8 @@ export interface SuiteBatchResult {
   operationsApplied: number;
   summaryLines: string[];
   isHighRisk: boolean;
+  warnings?: string[];
+  layoutIssues?: string[];
 }
 
 export interface OfficeOperationBatch {
@@ -3416,16 +3592,475 @@ export function applyWordOperations(
   return { dryRun: false, ...executeWordOpsInternal(ydoc, operations, origin) };
 }
 
+const SLIDE_CHART_PALETTE = ['#2563EB', '#059669', '#EA580C', '#7C3AED', '#0891B2', '#D97706', '#DC2626'];
+
+function normalizeChartTypeAlias(raw: unknown): SlideChartData['chartType'] {
+  const s = String(raw ?? 'col').trim().toLowerCase();
+  if (s === 'column' || s === 'col' || s === 'stacked_column' || s === 'combo') return 'col';
+  if (s === 'bar' || s === 'horizontal_bar') return 'bar';
+  if (s === 'line') return 'line';
+  if (s === 'area') return 'area';
+  if (s === 'pie') return 'pie';
+  if (s === 'doughnut' || s === 'donut') return 'doughnut';
+  return 'col';
+}
+
+function asFiniteOpt(v: unknown): number | undefined {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n;
+  }
+  return undefined;
+}
+
+/**
+ * Tolerantly normalizes LLM-generated SlideToolOperation payloads (handling common aliases
+ * like width/height, column->col, donut->doughnut, labels->categories, text->content).
+ */
+export function normalizeSlideOperation(raw: unknown): SlideToolOperation {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('PPT 操作项必须为 JSON 对象');
+  }
+  const obj = raw as Record<string, unknown>;
+  const op = String(obj.op ?? obj.action ?? '').trim();
+  const w = asFiniteOpt(obj.w ?? obj.width);
+  const h = asFiniteOpt(obj.h ?? obj.height);
+  const x = asFiniteOpt(obj.x);
+  const y = asFiniteOpt(obj.y);
+  const slideIndex = asFiniteOpt(obj.slideIndex ?? obj.page ?? obj.slide);
+
+  switch (op) {
+    case 'add_slide':
+      return {
+        op: 'add_slide',
+        ...(typeof obj.title === 'string' ? { title: obj.title } : {}),
+        ...(typeof obj.subtitle === 'string' ? { subtitle: obj.subtitle } : {}),
+        ...(typeof (obj.bodyText ?? obj.body) === 'string'
+          ? { bodyText: String(obj.bodyText ?? obj.body) }
+          : {}),
+        ...(typeof obj.notes === 'string' ? { notes: obj.notes } : {}),
+        ...(typeof (obj.background ?? obj.bgColor) === 'string'
+          ? { background: String(obj.background ?? obj.bgColor) }
+          : {}),
+        ...(typeof obj.backgroundGradient === 'string' ? { backgroundGradient: obj.backgroundGradient } : {}),
+        ...(obj.layout === 'blank' || obj.layout === 'title_only' || obj.layout === 'title_body'
+          ? { layout: obj.layout }
+          : {}),
+      };
+    case 'update_slide':
+      return {
+        op: 'update_slide',
+        slideIndex: slideIndex ?? 1,
+        ...(typeof obj.title === 'string' ? { title: obj.title } : {}),
+        ...(typeof obj.notes === 'string' ? { notes: obj.notes } : {}),
+        ...(typeof (obj.background ?? obj.bgColor) === 'string'
+          ? { background: String(obj.background ?? obj.bgColor) }
+          : {}),
+        ...(typeof obj.backgroundGradient === 'string' ? { backgroundGradient: obj.backgroundGradient } : {}),
+      };
+    case 'add_element': {
+      const rawType = String(obj.elementType ?? obj.type ?? 'text').trim();
+      const elementType: 'title' | 'text' | 'card' =
+        rawType === 'title' || rawType === 'card' ? rawType : 'text';
+      return {
+        op: 'add_element',
+        ...(slideIndex !== undefined ? { slideIndex } : {}),
+        elementType,
+        content: String(obj.content ?? obj.text ?? ''),
+        ...(Array.isArray(obj.paragraphs) ? { paragraphs: obj.paragraphs as SlideParagraph[] } : {}),
+        ...(x !== undefined ? { x } : {}),
+        ...(y !== undefined ? { y } : {}),
+        ...(w !== undefined ? { w } : {}),
+        ...(h !== undefined ? { h } : {}),
+        ...(typeof (obj.bgColor ?? obj.backgroundColor) === 'string'
+          ? { bgColor: String(obj.bgColor ?? obj.backgroundColor) }
+          : {}),
+        ...(typeof obj.bgGradient === 'string' ? { bgGradient: obj.bgGradient } : {}),
+        ...(typeof obj.borderColor === 'string' ? { borderColor: obj.borderColor } : {}),
+        ...(asFiniteOpt(obj.borderWidth) !== undefined ? { borderWidth: asFiniteOpt(obj.borderWidth) } : {}),
+        ...(asFiniteOpt(obj.borderRadius) !== undefined ? { borderRadius: asFiniteOpt(obj.borderRadius) } : {}),
+        ...(typeof (obj.textColor ?? obj.color) === 'string'
+          ? { textColor: String(obj.textColor ?? obj.color) }
+          : {}),
+        ...(asFiniteOpt(obj.fontSize) !== undefined ? { fontSize: asFiniteOpt(obj.fontSize) } : {}),
+        ...(typeof obj.bold === 'boolean' ? { bold: obj.bold } : {}),
+        ...(typeof obj.italic === 'boolean' ? { italic: obj.italic } : {}),
+        ...(obj.align === 'left' || obj.align === 'center' || obj.align === 'right' || obj.align === 'justify'
+          ? { align: obj.align }
+          : {}),
+        ...(obj.valign === 'top' || obj.valign === 'middle' || obj.valign === 'bottom'
+          ? { valign: obj.valign }
+          : {}),
+        ...(Array.isArray(obj.padding) && obj.padding.length === 4
+          ? { padding: obj.padding.map((n) => Number(n) || 0) as [number, number, number, number] }
+          : {}),
+        ...(typeof obj.shadow === 'string' ? { shadow: obj.shadow } : {}),
+        ...(obj.autoFit === 'none' || obj.autoFit === 'normal' || obj.autoFit === 'shape'
+          ? { autoFit: obj.autoFit }
+          : {}),
+      };
+    }
+    case 'add_chart': {
+      const rawCats = Array.isArray(obj.categories)
+        ? obj.categories
+        : Array.isArray(obj.labels)
+          ? obj.labels
+          : [];
+      const rawSeries = Array.isArray(obj.series) ? obj.series : [];
+      const series = rawSeries
+        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+        .map((s, idx) => ({
+          name: String(s.name ?? `系列 ${idx + 1}`),
+          values: (Array.isArray(s.values) ? s.values : Array.isArray(s.data) ? s.data : []).map((v) => {
+            const n = Number(v);
+            return Number.isFinite(n) ? n : 0;
+          }),
+          ...(typeof s.color === 'string' ? { color: s.color } : {}),
+          ...(Array.isArray(s.pointColors)
+            ? { pointColors: s.pointColors.map((c) => String(c)) }
+            : {}),
+        }));
+      return {
+        op: 'add_chart',
+        ...(slideIndex !== undefined ? { slideIndex } : {}),
+        chartType: normalizeChartTypeAlias(obj.chartType ?? obj.type),
+        ...(typeof obj.title === 'string' ? { title: obj.title } : {}),
+        categories: rawCats.map((c) => String(c)),
+        series,
+        x: x ?? 40,
+        y: y ?? 220,
+        w: w ?? 430,
+        h: h ?? 260,
+        ...(typeof obj.showLegend === 'boolean' ? { showLegend: obj.showLegend } : {}),
+        ...(obj.legendPos === 'b' || obj.legendPos === 't' || obj.legendPos === 'l' || obj.legendPos === 'r' || obj.legendPos === 'tr'
+          ? { legendPos: obj.legendPos }
+          : {}),
+        ...(typeof obj.showDataLabels === 'boolean' ? { showDataLabels: obj.showDataLabels } : {}),
+        ...(typeof obj.dataLabelFormat === 'string' ? { dataLabelFormat: obj.dataLabelFormat } : {}),
+        ...(asFiniteOpt(obj.valMin) !== undefined ? { valMin: asFiniteOpt(obj.valMin) } : {}),
+        ...(asFiniteOpt(obj.valMax) !== undefined ? { valMax: asFiniteOpt(obj.valMax) } : {}),
+        ...(typeof obj.catReverseOrder === 'boolean' ? { catReverseOrder: obj.catReverseOrder } : {}),
+        ...(typeof (obj.bgColor ?? obj.backgroundColor) === 'string'
+          ? { bgColor: String(obj.bgColor ?? obj.backgroundColor) }
+          : {}),
+        ...(typeof obj.plotBgColor === 'string' ? { plotBgColor: obj.plotBgColor } : {}),
+        ...(typeof obj.borderColor === 'string' ? { borderColor: obj.borderColor } : {}),
+      };
+    }
+    case 'add_table': {
+      const headers = Array.isArray(obj.headers) ? obj.headers.map((c) => String(c)) : [];
+      const rawRows = Array.isArray(obj.rows)
+        ? obj.rows
+        : Array.isArray(obj.data)
+          ? obj.data
+          : [];
+      const rows = rawRows
+        .filter((r): r is unknown[] => Array.isArray(r))
+        .map((r) => r.map((cell) => String(cell ?? '')));
+      return {
+        op: 'add_table',
+        ...(slideIndex !== undefined ? { slideIndex } : {}),
+        headers,
+        rows,
+        x: x ?? 40,
+        y: y ?? 220,
+        w: w ?? 880,
+        h: h ?? 240,
+        ...(typeof obj.headerBgColor === 'string' ? { headerBgColor: obj.headerBgColor } : {}),
+        ...(typeof obj.headerTextColor === 'string' ? { headerTextColor: obj.headerTextColor } : {}),
+        ...(typeof obj.stripeBgColor === 'string' ? { stripeBgColor: obj.stripeBgColor } : {}),
+        ...(typeof obj.borderColor === 'string' ? { borderColor: obj.borderColor } : {}),
+        ...(typeof obj.textColor === 'string' ? { textColor: obj.textColor } : {}),
+        ...(asFiniteOpt(obj.fontSize) !== undefined ? { fontSize: asFiniteOpt(obj.fontSize) } : {}),
+        ...(Array.isArray(obj.colWidths)
+          ? { colWidths: obj.colWidths.map((n) => Math.max(24, Number(n) || 80)) }
+          : {}),
+      };
+    }
+    case 'add_shape':
+      return {
+        op: 'add_shape',
+        ...(slideIndex !== undefined ? { slideIndex } : {}),
+        ...(typeof (obj.presetGeom ?? obj.shape ?? obj.preset) === 'string'
+          ? { presetGeom: String(obj.presetGeom ?? obj.shape ?? obj.preset) }
+          : {}),
+        ...(typeof obj.shapeKind === 'string' ? { shapeKind: obj.shapeKind as SlideShapeKind } : {}),
+        ...(obj.adjustValues && typeof obj.adjustValues === 'object' && !Array.isArray(obj.adjustValues)
+          ? { adjustValues: obj.adjustValues as Record<string, number> }
+          : {}),
+        ...(typeof (obj.content ?? obj.text) === 'string'
+          ? { content: String(obj.content ?? obj.text) }
+          : {}),
+        x: x ?? 40,
+        y: y ?? 110,
+        w: w ?? 180,
+        h: h ?? 60,
+        ...(typeof (obj.bgColor ?? obj.backgroundColor ?? obj.fill) === 'string'
+          ? { bgColor: String(obj.bgColor ?? obj.backgroundColor ?? obj.fill) }
+          : {}),
+        ...(typeof obj.bgGradient === 'string' ? { bgGradient: obj.bgGradient } : {}),
+        ...(typeof obj.borderColor === 'string' ? { borderColor: obj.borderColor } : {}),
+        ...(asFiniteOpt(obj.borderWidth) !== undefined ? { borderWidth: asFiniteOpt(obj.borderWidth) } : {}),
+        ...(obj.borderDash === 'solid' || obj.borderDash === 'dashed' || obj.borderDash === 'dotted'
+          ? { borderDash: obj.borderDash }
+          : {}),
+        ...(asFiniteOpt(obj.borderRadius) !== undefined ? { borderRadius: asFiniteOpt(obj.borderRadius) } : {}),
+        ...(typeof (obj.textColor ?? obj.color) === 'string'
+          ? { textColor: String(obj.textColor ?? obj.color) }
+          : {}),
+        ...(asFiniteOpt(obj.fontSize) !== undefined ? { fontSize: asFiniteOpt(obj.fontSize) } : {}),
+        ...(typeof obj.bold === 'boolean' ? { bold: obj.bold } : {}),
+        ...(obj.align === 'left' || obj.align === 'center' || obj.align === 'right' || obj.align === 'justify'
+          ? { align: obj.align }
+          : {}),
+        ...(obj.valign === 'top' || obj.valign === 'middle' || obj.valign === 'bottom'
+          ? { valign: obj.valign }
+          : {}),
+        ...(asFiniteOpt(obj.rotation) !== undefined ? { rotation: asFiniteOpt(obj.rotation) } : {}),
+        ...(asFiniteOpt(obj.opacity) !== undefined ? { opacity: asFiniteOpt(obj.opacity) } : {}),
+        ...(typeof obj.shadow === 'string' ? { shadow: obj.shadow } : {}),
+      };
+    case 'add_line':
+      return {
+        op: 'add_line',
+        ...(slideIndex !== undefined ? { slideIndex } : {}),
+        ...(typeof (obj.presetGeom ?? obj.preset) === 'string'
+          ? { presetGeom: String(obj.presetGeom ?? obj.preset) }
+          : {}),
+        x: x ?? 40,
+        y: y ?? 90,
+        w: w ?? 880,
+        h: h ?? 2,
+        ...(typeof (obj.color ?? obj.borderColor) === 'string'
+          ? { color: String(obj.color ?? obj.borderColor) }
+          : {}),
+        ...(asFiniteOpt(obj.strokeWidth ?? obj.borderWidth) !== undefined
+          ? { strokeWidth: asFiniteOpt(obj.strokeWidth ?? obj.borderWidth) }
+          : {}),
+        ...(obj.dash === 'solid' || obj.dash === 'dashed' || obj.dash === 'dotted'
+          ? { dash: obj.dash }
+          : {}),
+        ...(typeof obj.startArrow === 'boolean' ? { startArrow: obj.startArrow } : {}),
+        ...(typeof obj.endArrow === 'boolean' ? { endArrow: obj.endArrow } : {}),
+      };
+    case 'update_element':
+      return {
+        op: 'update_element',
+        slideIndex: slideIndex ?? 1,
+        elementId: String(obj.elementId ?? obj.id ?? '').trim(),
+        ...(typeof (obj.content ?? obj.text) === 'string'
+          ? { content: String(obj.content ?? obj.text) }
+          : {}),
+        ...(Array.isArray(obj.paragraphs) ? { paragraphs: obj.paragraphs as SlideParagraph[] } : {}),
+        ...(x !== undefined ? { x } : {}),
+        ...(y !== undefined ? { y } : {}),
+        ...(w !== undefined ? { w } : {}),
+        ...(h !== undefined ? { h } : {}),
+        ...(typeof (obj.bgColor ?? obj.backgroundColor) === 'string'
+          ? { bgColor: String(obj.bgColor ?? obj.backgroundColor) }
+          : {}),
+        ...(typeof obj.bgGradient === 'string' ? { bgGradient: obj.bgGradient } : {}),
+        ...(typeof obj.borderColor === 'string' ? { borderColor: obj.borderColor } : {}),
+        ...(typeof (obj.textColor ?? obj.color) === 'string'
+          ? { textColor: String(obj.textColor ?? obj.color) }
+          : {}),
+        ...(asFiniteOpt(obj.fontSize) !== undefined ? { fontSize: asFiniteOpt(obj.fontSize) } : {}),
+        ...(typeof obj.bold === 'boolean' ? { bold: obj.bold } : {}),
+        ...(typeof obj.italic === 'boolean' ? { italic: obj.italic } : {}),
+        ...(obj.align === 'left' || obj.align === 'center' || obj.align === 'right' || obj.align === 'justify'
+          ? { align: obj.align }
+          : {}),
+        ...(obj.valign === 'top' || obj.valign === 'middle' || obj.valign === 'bottom'
+          ? { valign: obj.valign }
+          : {}),
+      };
+    case 'delete_element':
+      return {
+        op: 'delete_element',
+        slideIndex: slideIndex ?? 1,
+        elementId: String(obj.elementId ?? obj.id ?? '').trim(),
+      };
+    case 'duplicate_slide':
+      return { op: 'duplicate_slide', slideIndex: slideIndex ?? 1 };
+    case 'delete_slide':
+      return { op: 'delete_slide', slideIndex: slideIndex ?? 1 };
+    default:
+      throw new Error(
+        `不支持的 PPT 操作 op="${op}"，可用操作：add_slide / update_slide / add_element / add_chart / add_table / add_shape / add_line / update_element / delete_element / duplicate_slide / delete_slide`,
+      );
+  }
+}
+
+function elementBriefLabel(el: SlideElementData): string {
+  if (el.type === 'chart') return `图表「${el.chart?.title || el.content || el.chart?.chartType || 'chart'}」`;
+  if (el.type === 'table') return `表格(${el.table?.rows.length ?? 0}行)`;
+  const text = (el.content || '').replace(/\s+/g, ' ').trim();
+  if (text) return `「${text.slice(0, 18)}${text.length > 18 ? '…' : ''}」`;
+  return `${el.type}(${el.presetGeom ?? el.shapeKind ?? el.id})`;
+}
+
+/**
+ * Deterministic layout quality audit for AI/MCP-authored slides.
+ * Detects out-of-bounds overflow and unintended content-element collisions so the agent
+ * can self-correct coordinates before presenting a broken slide to the user.
+ */
+export function auditSlideLayout(
+  page: SlidePageData,
+  slideNumber: number,
+): { issues: string[]; warnings: string[] } {
+  const slideW = page.slideWidth ?? 960;
+  const slideH = page.slideHeight ?? 540;
+  const issues: string[] = [];
+  const warnings: string[] = [];
+  const visible = page.elements.filter((e) => !e.fromMaster);
+
+  for (const el of visible) {
+    const right = el.x + el.w;
+    const bottom = el.y + el.h;
+    if (el.x < -4 || el.y < -4 || right > slideW + 4 || bottom > slideH + 4) {
+      issues.push(
+        `版面越界：第 ${slideNumber} 页元素${elementBriefLabel(el)}坐标 (x=${Math.round(el.x)}, y=${Math.round(el.y)}, w=${Math.round(el.w)}, h=${Math.round(el.h)}) 超出画布 ${slideW}×${slideH}，请调整坐标使 x+w≤${slideW - 20} 且 y+h≤${slideH - 16}。`,
+      );
+    }
+  }
+
+  // Content-bearing boxes that must not seriously collide with one another
+  const contentBoxes = visible.filter((e) => {
+    if (e.type === 'line') return false;
+    if (Math.min(e.w, e.h) <= 10) return false;
+    if (e.type === 'shape' && !e.content.trim()) return false;
+    return true;
+  });
+
+  for (let i = 0; i < contentBoxes.length; i++) {
+    const a = contentBoxes[i];
+    const areaA = Math.max(1, a.w * a.h);
+    for (let j = i + 1; j < contentBoxes.length; j++) {
+      const b = contentBoxes[j];
+      const areaB = Math.max(1, b.w * b.h);
+      const interW = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+      const interH = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+      if (interW <= 8 || interH <= 8) continue;
+      const interArea = interW * interH;
+      const overlapRatio = interArea / Math.min(areaA, areaB);
+      if (overlapRatio >= 0.15) {
+        const bodyHint =
+          (a.id.endsWith('_b') || b.id.endsWith('_b'))
+            ? '（提示：检测到 add_slide 的 bodyText 占用了主区域，若需自定义卡片/图表/表格多区看板，请去掉 add_slide 的 bodyText，改用 title + 可选 subtitle！）'
+            : '';
+        issues.push(
+          `版面重叠：第 ${slideNumber} 页${elementBriefLabel(a)}(x=${Math.round(a.x)},y=${Math.round(a.y)},w=${Math.round(a.w)},h=${Math.round(a.h)}) 与 ${elementBriefLabel(b)}(x=${Math.round(b.x)},y=${Math.round(b.y)},w=${Math.round(b.w)},h=${Math.round(b.h)}) 严重重叠（覆盖 ${Math.round(overlapRatio * 100)}%）${bodyHint}`,
+        );
+      }
+    }
+  }
+
+  return { issues, warnings };
+}
+
+function resolveSlideTarget(
+  model: SlidesYjsModel,
+  slideIndex: number | undefined,
+): { target: SlidePageData; idx: number } {
+  const pages = model.listSlides();
+  if (pages.length === 0) throw new Error('演示文稿中暂无幻灯片');
+  const rawIdx =
+    slideIndex === undefined || slideIndex < 0
+      ? pages.length - 1
+      : Math.max(0, Math.min(pages.length - 1, Math.floor(slideIndex) - 1));
+  const target = pages[rawIdx];
+  if (!target) throw new Error(`第 ${slideIndex} 页幻灯片不存在`);
+  return { target, idx: rawIdx };
+}
+
+function buildStyledSlideTable(op: Extract<SlideToolOperation, { op: 'add_table' }>): SlideTableData {
+  const colCount = Math.max(
+    op.headers.length,
+    ...op.rows.map((r) => r.length),
+    1,
+  );
+  const headers = Array.from({ length: colCount }, (_, i) => op.headers[i] ?? `列 ${i + 1}`);
+  const headerBg = op.headerBgColor ?? '#1E3A8A';
+  const headerText = op.headerTextColor ?? (isDarkHexColor(headerBg) ? '#FFFFFF' : '#0F172A');
+  const stripeBg = op.stripeBgColor ?? '#F8FAFC';
+  const borderColor = op.borderColor ?? '#CBD5E1';
+  const bodyTextColor = op.textColor ?? '#1E293B';
+  const fontSize = op.fontSize ?? 11.5;
+
+  const totalRows = 1 + op.rows.length;
+  const headerH = Math.max(24, Math.min(36, Math.round((op.h / Math.max(totalRows, 1)) * 1.15)));
+  const bodyH = op.rows.length > 0
+    ? Math.max(20, Math.round((Math.max(24, op.h - headerH) / op.rows.length) * 10) / 10)
+    : 28;
+
+  const colWidths =
+    op.colWidths && op.colWidths.length === colCount
+      ? op.colWidths
+      : Array.from({ length: colCount }, () => Math.round((op.w / colCount) * 10) / 10);
+
+  const rowHeights = [headerH, ...op.rows.map(() => bodyH)];
+
+  const headerRow: SlideTableCell[] = headers.map((text, cIdx) => ({
+    text,
+    paragraphs: [
+      {
+        align: cIdx === 0 ? 'left' : 'right',
+        runs: [{ text, bold: true, color: headerText, fontSize }],
+      },
+    ],
+    bgColor: headerBg,
+    borderColor,
+    valign: 'middle',
+    padding: [4, 7, 4, 7],
+  }));
+
+  const dataRows: SlideTableCell[][] = op.rows.map((row, rIdx) =>
+    Array.from({ length: colCount }, (_, cIdx) => {
+      const text = String(row[cIdx] ?? '');
+      const isNumericLike = /^[+-]?[\d,]+(?:\.\d+)?[%万亿kKmM]?$/.test(text.trim());
+      return {
+        text,
+        paragraphs: [
+          {
+            align: cIdx === 0 ? 'left' : isNumericLike ? 'right' : 'left',
+            runs: [
+              {
+                text,
+                bold: cIdx === 0,
+                color: bodyTextColor,
+                fontSize: Math.max(9.5, fontSize - 0.5),
+              },
+            ],
+          },
+        ],
+        bgColor: rIdx % 2 === 1 ? stripeBg : '#FFFFFF',
+        borderColor,
+        valign: 'middle',
+        padding: [4, 7, 4, 7],
+      };
+    }),
+  );
+
+  return {
+    colWidths,
+    rowHeights,
+    rows: [headerRow, ...dataRows],
+  };
+}
+
 function executeSlideOpsInternal(
   ydoc: Y.Doc,
-  operations: SlideToolOperation[],
+  rawOperations: SlideToolOperation[],
   origin: string,
 ): Omit<SuiteBatchResult, 'dryRun'> {
-  if (!Array.isArray(operations) || operations.length === 0) {
+  if (!Array.isArray(rawOperations) || rawOperations.length === 0) {
     throw new Error('slideOperations 必须为非空数组');
   }
+  const operations = rawOperations.map((item) => normalizeSlideOperation(item));
   const model = new SlidesYjsModel(ydoc);
   const summaryLines: string[] = [];
+  const touchedSlideIds = new Set<string>();
   let isHighRisk = false;
 
   ydoc.transact(() => {
@@ -3435,70 +4070,274 @@ function executeSlideOpsInternal(
           const res = applySlideToolEdit(ydoc, {
             action: 'add_slide',
             title: op.title,
+            subtitle: op.subtitle,
             bodyText: op.bodyText,
             notes: op.notes,
+            background: op.background,
+            backgroundGradient: op.backgroundGradient,
+            layout: op.layout,
             origin,
           });
-          if (op.background) {
-            model.updateSlide(res.slideId, { background: op.background }, origin);
-          }
+          touchedSlideIds.add(res.slideId);
           summaryLines.push(res.summary);
           break;
         }
         case 'update_slide': {
-          const pages = model.listSlides();
-          const idx = Math.max(0, Math.min(pages.length - 1, Math.floor(op.slideIndex || 1) - 1));
-          const target = pages[idx];
-          if (!target) throw new Error(`第 ${op.slideIndex} 页幻灯片不存在`);
+          const { target, idx } = resolveSlideTarget(model, op.slideIndex);
           const patch: Record<string, unknown> = {};
           if (op.title !== undefined) patch.title = op.title;
           if (op.notes !== undefined) patch.notes = op.notes;
           if (op.background !== undefined) patch.background = op.background;
+          if (op.backgroundGradient !== undefined) patch.backgroundGradient = op.backgroundGradient;
           model.updateSlide(target.id, patch, origin);
           summaryLines.push(`更新第 ${idx + 1} 页属性（${Object.keys(patch).join('/')}）`);
           break;
         }
         case 'add_element': {
-          const pages = model.listSlides();
-          const idx = Math.max(0, Math.min(pages.length - 1, Math.floor(op.slideIndex || 1) - 1));
-          const target = pages[idx];
-          if (!target) throw new Error(`第 ${op.slideIndex} 页幻灯片不存在`);
+          const { target, idx } = resolveSlideTarget(model, op.slideIndex);
           const content = String(op.content ?? '').trim();
           if (!content) throw new Error('add_element 缺少内容 "content"');
           const elType = op.elementType === 'title' || op.elementType === 'card' ? op.elementType : 'text';
+          const bgColor = elType === 'card' ? (op.bgColor ?? '#EFF6FF') : op.bgColor;
+          const darkCard = isDarkHexColor(bgColor ?? target.background);
           model.addElement(
             target.id,
             {
               type: elType,
-              x: op.x ?? 64,
-              y: op.y ?? (elType === 'title' ? 44 : 260),
-              w: op.w ?? 832,
-              h: op.h ?? (elType === 'title' ? 72 : 160),
+              x: op.x ?? 40,
+              y: op.y ?? (elType === 'title' ? 24 : 260),
+              w: op.w ?? 880,
+              h: op.h ?? (elType === 'title' ? 48 : 140),
               content,
-              fontSize: op.fontSize ?? (elType === 'title' ? 30 : 18),
-              bold: elType === 'title',
-              textColor: op.textColor ?? (elType === 'card' ? '#1E3A8A' : '#1E293B'),
+              ...(op.paragraphs ? { paragraphs: op.paragraphs } : {}),
+              fontSize: op.fontSize ?? (elType === 'title' ? 26 : 15),
+              bold: op.bold ?? (elType === 'title'),
+              ...(op.italic ? { italic: true } : {}),
+              ...(op.align ? { align: op.align } : {}),
+              ...(op.valign ? { valign: op.valign } : {}),
+              ...(op.padding ? { padding: op.padding } : {}),
+              ...(op.shadow ? { shadow: op.shadow } : {}),
+              autoFit: op.autoFit ?? 'normal',
+              textColor: op.textColor ?? (darkCard ? '#F8FAFC' : elType === 'card' ? '#1E3A8A' : '#1E293B'),
               ...(elType === 'card'
                 ? {
-                    bgColor: op.bgColor ?? '#EFF6FF',
-                    borderColor: '#BFDBFE',
-                    borderWidth: 1,
-                    borderRadius: 10,
+                    bgColor,
+                    ...(op.bgGradient ? { bgGradient: op.bgGradient } : {}),
+                    borderColor: op.borderColor ?? '#BFDBFE',
+                    borderWidth: op.borderWidth ?? 1,
+                    borderRadius: op.borderRadius ?? 10,
                   }
-                : op.bgColor
-                  ? { bgColor: op.bgColor }
-                  : {}),
+                : {
+                    ...(bgColor ? { bgColor } : {}),
+                    ...(op.bgGradient ? { bgGradient: op.bgGradient } : {}),
+                    ...(op.borderColor ? { borderColor: op.borderColor } : {}),
+                    ...(op.borderWidth !== undefined ? { borderWidth: op.borderWidth } : {}),
+                    ...(op.borderRadius !== undefined ? { borderRadius: op.borderRadius } : {}),
+                  }),
             },
             origin,
           );
-          summaryLines.push(`向第 ${idx + 1} 页添加${elType === 'card' ? '高亮卡片' : '文本'}元素`);
+          touchedSlideIds.add(target.id);
+          summaryLines.push(`向第 ${idx + 1} 页添加${elType === 'card' ? '高亮卡片' : elType === 'title' ? '标题' : '文本'}元素`);
+          break;
+        }
+        case 'add_chart': {
+          const { target, idx } = resolveSlideTarget(model, op.slideIndex);
+          if (!Array.isArray(op.series) || op.series.length === 0) {
+            throw new Error('add_chart 必须提供至少一个 series 数据系列');
+          }
+          if (op.series.every((s) => !s.values || s.values.length === 0)) {
+            throw new Error('add_chart 的 series[].values 不能为空');
+          }
+          const maxLen = Math.max(...op.series.map((s) => s.values.length));
+          const categories =
+            op.categories.length > 0
+              ? op.categories
+              : Array.from({ length: maxLen }, (_, i) => `项目 ${i + 1}`);
+          const styledSeries: SlideChartSeries[] = op.series.map((s, sIdx) => ({
+            name: s.name || `系列 ${sIdx + 1}`,
+            values: s.values,
+            color: s.color ?? SLIDE_CHART_PALETTE[sIdx % SLIDE_CHART_PALETTE.length],
+            ...(s.pointColors
+              ? { pointColors: s.pointColors }
+              : op.chartType === 'pie' || op.chartType === 'doughnut'
+                ? { pointColors: categories.map((_, cIdx) => SLIDE_CHART_PALETTE[cIdx % SLIDE_CHART_PALETTE.length]) }
+                : {}),
+          }));
+          const darkSlide = isDarkHexColor(op.bgColor ?? target.background);
+          const chartBg = op.bgColor ?? (darkSlide ? '#1E293B' : '#FFFFFF');
+          const darkChart = isDarkHexColor(chartBg);
+          const chartData: SlideChartData = {
+            chartType: op.chartType,
+            title: op.title,
+            categories,
+            series: styledSeries,
+            showLegend: op.showLegend ?? (styledSeries.length > 1 || op.chartType === 'pie' || op.chartType === 'doughnut'),
+            legendPos: op.legendPos ?? (op.chartType === 'pie' || op.chartType === 'doughnut' ? 'r' : 'b'),
+            showDataLabels: op.showDataLabels ?? true,
+            dataLabelFormat: op.dataLabelFormat,
+            valMin: op.valMin,
+            valMax: op.valMax,
+            catReverseOrder: op.catReverseOrder,
+            bgColor: chartBg,
+            plotBgColor: op.plotBgColor,
+            borderColor: op.borderColor ?? (darkChart ? '#334155' : '#E2E8F0'),
+            titleColor: darkChart ? '#F8FAFC' : '#0F172A',
+            catLabelColor: darkChart ? '#CBD5E1' : '#334155',
+            valLabelColor: darkChart ? '#94A3B8' : '#64748B',
+            dataLabelColor: darkChart ? '#F8FAFC' : '#1E293B',
+            axisColor: darkChart ? '#475569' : '#CBD5E1',
+            gridColor: darkChart ? '#334155' : '#E2E8F0',
+          };
+          model.addElement(
+            target.id,
+            {
+              type: 'chart',
+              x: op.x,
+              y: op.y,
+              w: Math.max(140, op.w),
+              h: Math.max(100, op.h),
+              content: op.title || styledSeries.map((s) => s.name).join(' / '),
+              chart: chartData,
+              bgColor: chartBg,
+              borderColor: chartData.borderColor,
+            },
+            origin,
+          );
+          touchedSlideIds.add(target.id);
+          summaryLines.push(`向第 ${idx + 1} 页插入原生图表「${op.title || op.chartType}」(${op.chartType})`);
+          break;
+        }
+        case 'add_table': {
+          const { target, idx } = resolveSlideTarget(model, op.slideIndex);
+          if (op.headers.length === 0 && op.rows.length === 0) {
+            throw new Error('add_table 必须提供 headers 或 rows');
+          }
+          const table = buildStyledSlideTable(op);
+          model.addElement(
+            target.id,
+            {
+              type: 'table',
+              x: op.x,
+              y: op.y,
+              w: Math.max(160, op.w),
+              h: Math.max(64, op.h),
+              content: table.rows.map((r) => r.map((c) => c.text).join(' | ')).join('\n'),
+              table,
+            },
+            origin,
+          );
+          touchedSlideIds.add(target.id);
+          summaryLines.push(`向第 ${idx + 1} 页插入原生表格（${table.rows.length} 行 × ${table.colWidths.length} 列）`);
+          break;
+        }
+        case 'add_shape': {
+          const { target, idx } = resolveSlideTarget(model, op.slideIndex);
+          const presetGeom = op.presetGeom && isKnownPresetGeometry(op.presetGeom) ? op.presetGeom : undefined;
+          const bgColor = op.bgColor ?? '#2563EB';
+          const text = (op.content ?? '').trim();
+          model.addElement(
+            target.id,
+            {
+              type: text ? 'card' : 'shape',
+              x: op.x,
+              y: op.y,
+              w: Math.max(4, op.w),
+              h: Math.max(4, op.h),
+              content: text,
+              shapeKind: op.shapeKind ?? (presetGeom === 'ellipse' ? 'ellipse' : presetGeom === 'roundRect' ? 'roundRect' : 'rect'),
+              ...(presetGeom ? { presetGeom } : {}),
+              ...(op.adjustValues ? { adjustValues: op.adjustValues } : {}),
+              bgColor,
+              ...(op.bgGradient ? { bgGradient: op.bgGradient } : {}),
+              ...(op.borderColor ? { borderColor: op.borderColor } : {}),
+              ...(op.borderWidth !== undefined ? { borderWidth: op.borderWidth } : {}),
+              ...(op.borderDash ? { borderDash: op.borderDash } : {}),
+              ...(op.borderRadius !== undefined
+                ? { borderRadius: op.borderRadius }
+                : presetGeom === 'roundRect'
+                  ? { borderRadius: Math.round(Math.min(op.w, op.h) * 0.16) }
+                  : {}),
+              textColor: op.textColor ?? (isDarkHexColor(bgColor) ? '#FFFFFF' : '#0F172A'),
+              fontSize: op.fontSize ?? 13,
+              bold: op.bold ?? Boolean(text),
+              align: op.align ?? 'center',
+              valign: op.valign ?? 'middle',
+              autoFit: text ? 'normal' : undefined,
+              ...(op.rotation !== undefined ? { rotation: op.rotation } : {}),
+              ...(op.opacity !== undefined ? { opacity: op.opacity } : {}),
+              ...(op.shadow ? { shadow: op.shadow } : {}),
+            },
+            origin,
+          );
+          touchedSlideIds.add(target.id);
+          summaryLines.push(`向第 ${idx + 1} 页添加矢量图形（${presetGeom ?? op.shapeKind ?? 'rect'}）`);
+          break;
+        }
+        case 'add_line': {
+          const { target, idx } = resolveSlideTarget(model, op.slideIndex);
+          const presetGeom = op.presetGeom && isKnownPresetGeometry(op.presetGeom) ? op.presetGeom : undefined;
+          model.addElement(
+            target.id,
+            {
+              type: 'line',
+              shapeKind: 'line',
+              ...(presetGeom ? { presetGeom } : {}),
+              x: op.x,
+              y: op.y,
+              w: Math.max(1, op.w),
+              h: Math.max(1, op.h),
+              content: '',
+              borderColor: op.color ?? '#94A3B8',
+              borderWidth: op.strokeWidth ?? 1.5,
+              borderDash: op.dash ?? 'solid',
+              lineStartArrow: op.startArrow || undefined,
+              lineEndArrow: op.endArrow || undefined,
+            },
+            origin,
+          );
+          touchedSlideIds.add(target.id);
+          summaryLines.push(`向第 ${idx + 1} 页添加连接线/分隔线`);
+          break;
+        }
+        case 'update_element': {
+          const { target, idx } = resolveSlideTarget(model, op.slideIndex);
+          if (!op.elementId) throw new Error('update_element 缺少 elementId');
+          const exists = target.elements.find((e) => e.id === op.elementId);
+          if (!exists) throw new Error(`第 ${idx + 1} 页未找到元素 elementId="${op.elementId}"`);
+          const patch: Partial<SlideElementData> = {};
+          if (op.content !== undefined) patch.content = op.content;
+          if (op.paragraphs !== undefined) patch.paragraphs = op.paragraphs;
+          if (op.x !== undefined) patch.x = op.x;
+          if (op.y !== undefined) patch.y = op.y;
+          if (op.w !== undefined) patch.w = op.w;
+          if (op.h !== undefined) patch.h = op.h;
+          if (op.bgColor !== undefined) patch.bgColor = op.bgColor;
+          if (op.bgGradient !== undefined) patch.bgGradient = op.bgGradient;
+          if (op.borderColor !== undefined) patch.borderColor = op.borderColor;
+          if (op.textColor !== undefined) patch.textColor = op.textColor;
+          if (op.fontSize !== undefined) patch.fontSize = op.fontSize;
+          if (op.bold !== undefined) patch.bold = op.bold;
+          if (op.italic !== undefined) patch.italic = op.italic;
+          if (op.align !== undefined) patch.align = op.align;
+          if (op.valign !== undefined) patch.valign = op.valign;
+          model.updateElement(target.id, op.elementId, patch, origin);
+          touchedSlideIds.add(target.id);
+          summaryLines.push(`更新第 ${idx + 1} 页元素 ${op.elementId}`);
+          break;
+        }
+        case 'delete_element': {
+          const { target, idx } = resolveSlideTarget(model, op.slideIndex);
+          if (!op.elementId) throw new Error('delete_element 缺少 elementId');
+          const exists = target.elements.find((e) => e.id === op.elementId);
+          if (!exists) throw new Error(`第 ${idx + 1} 页未找到元素 elementId="${op.elementId}"`);
+          model.deleteElement(target.id, op.elementId, origin);
+          touchedSlideIds.add(target.id);
+          summaryLines.push(`删除第 ${idx + 1} 页元素 ${op.elementId}`);
           break;
         }
         case 'duplicate_slide': {
-          const pages = model.listSlides();
-          const idx = Math.max(0, Math.min(pages.length - 1, Math.floor(op.slideIndex || 1) - 1));
-          const target = pages[idx];
-          if (!target) throw new Error(`第 ${op.slideIndex} 页幻灯片不存在`);
+          const { target, idx } = resolveSlideTarget(model, op.slideIndex);
           model.duplicateSlide(target.id, origin);
           summaryLines.push(`复制第 ${idx + 1} 页幻灯片`);
           break;
@@ -3506,9 +4345,7 @@ function executeSlideOpsInternal(
         case 'delete_slide': {
           const pages = model.listSlides();
           if (pages.length <= 1) throw new Error('演示文稿至少保留 1 页幻灯片');
-          const idx = Math.max(0, Math.min(pages.length - 1, Math.floor(op.slideIndex || 1) - 1));
-          const target = pages[idx];
-          if (!target) throw new Error(`第 ${op.slideIndex} 页幻灯片不存在`);
+          const { target, idx } = resolveSlideTarget(model, op.slideIndex);
           model.deleteSlide(target.id, origin);
           isHighRisk = true;
           summaryLines.push(`删除第 ${idx + 1} 页幻灯片「${target.title}」`);
@@ -3520,7 +4357,17 @@ function executeSlideOpsInternal(
     }
   }, origin);
 
-  return { operationsApplied: operations.length, summaryLines, isHighRisk };
+  const warnings: string[] = [];
+  const layoutIssues: string[] = [];
+  const finalPages = model.listSlides();
+  finalPages.forEach((page, i) => {
+    if (!touchedSlideIds.has(page.id)) return;
+    const audit = auditSlideLayout(page, i + 1);
+    layoutIssues.push(...audit.issues);
+    warnings.push(...audit.warnings);
+  });
+
+  return { operationsApplied: operations.length, summaryLines, isHighRisk, warnings, layoutIssues };
 }
 
 export function applySlideOperations(

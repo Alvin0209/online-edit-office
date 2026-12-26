@@ -136,6 +136,27 @@ export interface PdfAnnotationData {
   updatedAt: number;
 }
 
+export interface DocPageSetup {
+  pageWidthPx?: number;
+  pageHeightPx?: number;
+  marginTopPx?: number;
+  marginRightPx?: number;
+  marginBottomPx?: number;
+  marginLeftPx?: number;
+  orientation?: 'portrait' | 'landscape';
+  headerText?: string;
+  footerText?: string;
+}
+
+export interface SheetDefinedName {
+  id: string;
+  name: string;
+  formulaOrRefString: string;
+  comment?: string;
+  localSheetId?: string;
+  hidden?: boolean;
+}
+
 export interface SheetCellData {
   v?: string | number | boolean | null;
   f?: string;
@@ -308,6 +329,8 @@ export interface SlideChartSeries {
 
 export interface SlideChartData {
   chartType: 'bar' | 'col' | 'line' | 'pie' | 'doughnut' | 'area';
+  /** OOXML bar/col/area chart grouping mode. */
+  grouping?: 'clustered' | 'stacked' | 'percentStacked';
   title?: string;
   categories: string[];
   series: SlideChartSeries[];
@@ -370,15 +393,24 @@ export interface SlideElementData {
   noWrap?: boolean;
   /** DrawingML bodyPr vert mapping for vertical East-Asian text boxes. */
   textOrientation?: 'horizontal' | 'vertical-rl' | 'vertical-lr';
+  /** DrawingML bodyPr autofit mode (noAutofit / normAutofit / spAutoFit). */
+  autoFit?: 'none' | 'normal' | 'shape';
+  /** DrawingML normAutofit fontScale ratio (e.g. 0.85 for 85%). */
+  fontScale?: number;
   /** Rich multi-paragraph / multi-run text formatting */
   paragraphs?: SlideParagraph[];
   /** Shape & vector styling */
   shapeKind?: SlideShapeKind;
+  /** Exact ECMA-376 DrawingML preset geometry name (187 standard shapes). */
+  presetGeom?: string;
+  /** Explicit OOXML <a:avLst> adjustment values for presetGeom (e.g. { adj: 25000 }). */
+  adjustValues?: Record<string, number>;
   borderColor?: string;
   borderWidth?: number;
   borderDash?: 'solid' | 'dashed' | 'dotted';
   borderRadius?: number;
   shadow?: string;
+  textShadow?: string;
   rotation?: number;
   flipH?: boolean;
   flipV?: boolean;
@@ -431,6 +463,15 @@ export interface SlidePackageSource {
   slides: Array<{ partPath: string; fingerprint: string }>;
   /** Versioned metadata so future exporters can evolve the contract safely. */
   version: 1;
+}
+
+export interface SlideEmbeddedFont {
+  family: string;
+  weight?: 'normal' | 'bold';
+  style?: 'normal' | 'italic';
+  url: string;
+  assetId?: string;
+  format?: 'truetype' | 'opentype' | 'woff2';
 }
 
 export interface UnifiedDocEnvelope {

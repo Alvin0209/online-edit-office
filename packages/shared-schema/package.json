@@ -22,6 +22,10 @@
     "./excel-templates": {
       "types": "./dist/excel-templates.d.ts",
       "import": "./dist/excel-templates.js"
+    },
+    "./pptx-preset-geometries": {
+      "types": "./dist/pptx-preset-geometries.d.ts",
+      "import": "./dist/pptx-preset-geometries.js"
     }
   },
   "scripts": {

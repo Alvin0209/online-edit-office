@@ -4,6 +4,7 @@ import type {
   SlidePageData,
   SlideParagraph,
   SlideShapeKind,
+  SlideTableBorderSide,
 } from '@online-office/shared-schema';
 import { fingerprintSlidePage } from '@online-office/shared-schema';
 
@@ -105,31 +106,44 @@ async function loadImageAsDataUrl(url: string, crop?: SlideImageCrop): Promise<s
 }
 
 /**
- * Rasterizes a CSS `linear-gradient(...)` slide background into a crisp PNG data URI
- * so PowerPoint displays the exact gradient instead of dropping it.
+ * Rasterizes a CSS `linear-gradient(...)` or `radial-gradient(...)` slide background into
+ * a crisp PNG data URI so PowerPoint displays the exact gradient instead of dropping it.
  */
 function rasterizeCssGradientToDataUrl(gradientCss: string, w: number, h: number): string | null {
   if (typeof document === 'undefined') return null;
   try {
     const colorMatches = gradientCss.match(/#[0-9a-fA-F]{3,8}|rgba?\([^)]+\)/g);
     if (!colorMatches || colorMatches.length < 2) return null;
-    const angleMatch = gradientCss.match(/(-?\d+(?:\.\d+)?)deg/i);
-    const angleDeg = angleMatch ? Number(angleMatch[1]) : 180;
-    const rad = ((angleDeg - 90) * Math.PI) / 180;
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(64, Math.min(1280, Math.round(w)));
     canvas.height = Math.max(36, Math.min(720, Math.round(h)));
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
-    const cx = canvas.width / 2;
-    const cy = canvas.height / 2;
-    const halfLen = Math.hypot(canvas.width, canvas.height) / 2;
-    const grad = ctx.createLinearGradient(
-      cx - Math.cos(rad) * halfLen,
-      cy - Math.sin(rad) * halfLen,
-      cx + Math.cos(rad) * halfLen,
-      cy + Math.sin(rad) * halfLen,
-    );
+
+    let grad: CanvasGradient;
+    if (/radial-gradient/i.test(gradientCss)) {
+      const atMatch = gradientCss.match(/at\s+(\d+(?:\.\d+)?)%\s+(\d+(?:\.\d+)?)%/i);
+      const rcx = atMatch ? (Number(atMatch[1]) / 100) * canvas.width : canvas.width / 2;
+      const rcy = atMatch ? (Number(atMatch[2]) / 100) * canvas.height : canvas.height / 2;
+      const radius = Math.hypot(
+        Math.max(rcx, canvas.width - rcx),
+        Math.max(rcy, canvas.height - rcy),
+      );
+      grad = ctx.createRadialGradient(rcx, rcy, 0, rcx, rcy, Math.max(1, radius));
+    } else {
+      const angleMatch = gradientCss.match(/(-?\d+(?:\.\d+)?)deg/i);
+      const angleDeg = angleMatch ? Number(angleMatch[1]) : 180;
+      const rad = ((angleDeg - 90) * Math.PI) / 180;
+      const cx = canvas.width / 2;
+      const cy = canvas.height / 2;
+      const halfLen = Math.hypot(canvas.width, canvas.height) / 2;
+      grad = ctx.createLinearGradient(
+        cx - Math.cos(rad) * halfLen,
+        cy - Math.sin(rad) * halfLen,
+        cx + Math.cos(rad) * halfLen,
+        cy + Math.sin(rad) * halfLen,
+      );
+    }
     colorMatches.forEach((col, i) => {
       grad.addColorStop(i / (colorMatches.length - 1), col);
     });
@@ -141,8 +155,81 @@ function rasterizeCssGradientToDataUrl(gradientCss: string, w: number, h: number
   }
 }
 
-function mapShapeKindToPptx(pptx: any, kind?: SlideShapeKind, borderRadius?: number): any {
+function parseCssShadowToPptx(shadowCss?: string):
+  | {
+      type: 'outer';
+      blur: number;
+      offset: number;
+      angle: number;
+      color: string;
+      opacity: number;
+    }
+  | undefined {
+  if (!shadowCss) return undefined;
+  const match = shadowCss.match(
+    /(-?\d+(?:\.\d+)?)px\s+(-?\d+(?:\.\d+)?)px\s+(\d+(?:\.\d+)?)px(?:\s+-?\d+(?:\.\d+)?px)?\s+(#[0-9a-fA-F]{3,8}|rgba?\([^)]+\))/,
+  );
+  if (!match) return undefined;
+  const ox = Number(match[1]);
+  const oy = Number(match[2]);
+  const blurPx = Number(match[3]);
+  const parsedCol = parsePptxColor(match[4]);
+  if (!parsedCol) return undefined;
+  const offset = Math.round(Math.hypot(ox, oy) * 0.75 * 10) / 10;
+  const blur = Math.max(1, Math.round(blurPx * 0.75 * 10) / 10);
+  const angle = offset > 0.01 ? ((Math.round((Math.atan2(oy, ox) * 180) / Math.PI) % 360) + 360) % 360 : 0;
+  const opacity = parsedCol.transparency !== undefined
+    ? Math.max(0.05, Math.min(1, Number(((100 - parsedCol.transparency) / 100).toFixed(2))))
+    : 0.35;
+  return {
+    type: 'outer',
+    blur,
+    offset,
+    angle,
+    color: parsedCol.color,
+    opacity,
+  };
+}
+
+function extractGradientFallbackColor(gradientCss?: string): { color: string; transparency?: number } | undefined {
+  if (!gradientCss) return undefined;
+  const match = gradientCss.match(/#[0-9a-fA-F]{3,8}|rgba?\([^)]+\)/);
+  return match ? parsePptxColor(match[0]) : undefined;
+}
+
+function toPptxTableBorderSide(
+  side: SlideTableBorderSide | undefined,
+  fallbackColor: string | undefined,
+): { type: 'none' | 'dash' | 'solid'; pt?: number; color?: string } {
+  if (side?.none) return { type: 'none' };
+  if (side?.color) {
+    const parsed = parsePptxColor(side.color);
+    if (parsed) {
+      return {
+        type: side.dash === 'dashed' || side.dash === 'dotted' ? 'dash' : 'solid',
+        pt: Math.max(0.5, Math.round((side.width ?? 0.75) * 0.75 * 10) / 10),
+        color: parsed.color,
+      };
+    }
+  }
+  if (fallbackColor) {
+    const parsed = parsePptxColor(fallbackColor);
+    if (parsed) return { type: 'solid', pt: 0.75, color: parsed.color };
+  }
+  return { type: 'none' };
+}
+
+function mapShapeKindToPptx(
+  pptx: any,
+  kind?: SlideShapeKind,
+  borderRadius?: number,
+  presetGeom?: string,
+): any {
   const st = pptx.ShapeType;
+  // Exact 187-shape OOXML preset match in PptxGenJS ShapeType dictionary
+  if (presetGeom && st && Object.prototype.hasOwnProperty.call(st, presetGeom)) {
+    return st[presetGeom];
+  }
   switch (kind) {
     case 'roundRect':
       return st.roundRect;
@@ -362,6 +449,8 @@ export async function exportSlidesToPptxBlob(
           if (typeof el.opacity === 'number' && el.opacity < 1) {
             imgOpts.transparency = Math.round((1 - Math.max(0, el.opacity)) * 100);
           }
+          const imgShadow = parseCssShadowToPptx(el.shadow);
+          if (imgShadow) imgOpts.shadow = imgShadow;
           if (el.href && /^(https?:|mailto:)/i.test(el.href)) {
             imgOpts.hyperlink = { url: el.href };
           } else if (typeof el.slideJumpIndex === 'number') {
@@ -406,6 +495,9 @@ export async function exportSlidesToPptxBlob(
           ...(chartColors.length > 0 ? { chartColors } : {}),
           ...(ch.chartType === 'bar' ? { barDir: 'bar' } : {}),
           ...(ch.chartType === 'col' ? { barDir: 'col' } : {}),
+          ...((ch.chartType === 'bar' || ch.chartType === 'col') && ch.grouping
+            ? { barGrouping: ch.grouping }
+            : {}),
           ...(ch.valMin !== undefined ? { valAxisMinVal: ch.valMin } : {}),
           ...(ch.valMax !== undefined ? { valAxisMaxVal: ch.valMax } : {}),
         };
@@ -425,10 +517,15 @@ export async function exportSlidesToPptxBlob(
         continue;
       }
 
-      // 4. Lines & Connectors
+      // 4. Lines & Connectors (preserves bent/curved preset connectors when supported by PptxGenJS)
       if (el.type === 'line' || el.shapeKind === 'line' || el.shapeKind === 'connector') {
         const lineColor = parsePptxColor(el.borderColor) ?? { color: '64748B' };
-        slide.addShape(pptx.ShapeType.line, {
+        const shapeTypes = pptx.ShapeType as Record<string, any>;
+        const connectorShape =
+          el.presetGeom && shapeTypes && Object.prototype.hasOwnProperty.call(shapeTypes, el.presetGeom)
+            ? shapeTypes[el.presetGeom]
+            : pptx.ShapeType.line;
+        slide.addShape(connectorShape, {
           x,
           y,
           w,
@@ -448,7 +545,7 @@ export async function exportSlidesToPptxBlob(
         continue;
       }
 
-      // 5. Native PowerPoint Tables
+      // 5. Native PowerPoint Tables (with per-side borders & cell padding)
       if (el.type === 'table' && el.table) {
         const tblRows = el.table.rows.map((row) =>
           row
@@ -456,6 +553,26 @@ export async function exportSlidesToPptxBlob(
             .map((cell) => {
               const fill = parsePptxColor(cell.bgColor);
               const borderCol = parsePptxColor(cell.borderColor) ?? { color: 'CBD5E1' };
+              const hasExplicitSides = Boolean(
+                cell.borderTop || cell.borderRight || cell.borderBottom || cell.borderLeft,
+              );
+              type PptxBorder = { type: 'none' | 'dash' | 'solid'; pt?: number; color?: string };
+              const cellBorder: PptxBorder | [PptxBorder, PptxBorder, PptxBorder, PptxBorder] = hasExplicitSides
+                ? [
+                    toPptxTableBorderSide(cell.borderTop, undefined),
+                    toPptxTableBorderSide(cell.borderRight, undefined),
+                    toPptxTableBorderSide(cell.borderBottom, undefined),
+                    toPptxTableBorderSide(cell.borderLeft, undefined),
+                  ]
+                : { type: 'solid', pt: 0.75, color: borderCol.color };
+              const cellMargin: [number, number, number, number] | undefined = cell.padding
+                ? [
+                    pxToPt(cell.padding[0], 3),
+                    pxToPt(cell.padding[1], 5),
+                    pxToPt(cell.padding[2], 3),
+                    pxToPt(cell.padding[3], 5),
+                  ]
+                : undefined;
               const cellText =
                 cell.paragraphs && cell.paragraphs.length > 0
                   ? buildTextPropsFromParagraphs(cell.paragraphs, el)
@@ -464,7 +581,8 @@ export async function exportSlidesToPptxBlob(
                 text: cellText,
                 options: {
                   ...(fill ? { fill } : {}),
-                  border: { type: 'solid' as const, pt: 0.75, color: borderCol.color },
+                  border: cellBorder,
+                  ...(cellMargin ? { margin: cellMargin } : {}),
                   fontSize: 10,
                   valign: cell.valign ?? 'middle',
                   colspan: cell.colSpan && cell.colSpan > 1 ? cell.colSpan : undefined,
@@ -493,13 +611,14 @@ export async function exportSlidesToPptxBlob(
       }
 
       // 6. Unified Shape + Text (or standalone Shape / Textbox)
-      const fill = parsePptxColor(el.bgColor);
+      const fill = parsePptxColor(el.bgColor) ?? extractGradientFallbackColor(el.bgGradient);
       const border = parsePptxColor(el.borderColor);
-      const hasVisualShape = Boolean(fill || border || el.type === 'shape' || el.type === 'card');
+      const shapeShadow = parseCssShadowToPptx(el.shadow);
+      const hasVisualShape = Boolean(fill || border || el.type === 'shape' || el.type === 'card' || el.presetGeom);
       const hasText =
         (el.paragraphs && el.paragraphs.some((p) => p.runs.some((r) => r.text.length > 0))) ||
         Boolean(el.content && el.content.trim().length > 0);
-      const pptxShape = mapShapeKindToPptx(pptx, el.shapeKind, el.borderRadius);
+      const pptxShape = mapShapeKindToPptx(pptx, el.shapeKind, el.borderRadius, el.presetGeom);
 
       const lineObj = border
         ? {
@@ -555,6 +674,7 @@ export async function exportSlidesToPptxBlob(
           ...(hasVisualShape ? { shape: pptxShape } : {}),
           ...(fillObj ? { fill: fillObj } : {}),
           ...(lineObj ? { line: lineObj } : {}),
+          ...(shapeShadow ? { shadow: shapeShadow } : {}),
         };
         if (el.fontFamily) {
           textOpts.fontFace = el.fontFamily.split(',')[0].replace(/['"]/g, '').trim();
@@ -576,6 +696,7 @@ export async function exportSlidesToPptxBlob(
           ...(el.flipV ? { flipV: true } : {}),
           ...(fillObj ? { fill: fillObj } : {}),
           ...(lineObj ? { line: lineObj } : {}),
+          ...(shapeShadow ? { shadow: shapeShadow } : {}),
         });
       }
     }

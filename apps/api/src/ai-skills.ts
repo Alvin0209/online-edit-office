@@ -115,12 +115,28 @@ export const WORD_OPERATIONS_SKILL = `
 `.trim();
 
 export const SLIDE_OPERATIONS_SKILL = `
-### 四、PPT 演示文稿操作精准规范（\`slideOperations\` / \`slide_edit_elements\`）
-操作前建议先读取演示文稿了解现有页数、布局与主题风格。支持的结构化操作（均可在 \`operations[]\` 中原子批处理）：
-- 新增一页幻灯片（支持标题、要点正文、演讲备注与主题背景色）：\`{ "op": "add_slide", "title": "Q1 核心成果", "bodyText": "• 营收同比增长 32%\\n• 交付准时率达 98.5%", "notes": "重点强调增长来源", "background": "#FFFFFF" }\`
-- 更新指定页（1-based \`slideIndex\`）标题/背景/演讲备注：\`{ "op": "update_slide", "slideIndex": 1, "title": "新标题", "notes": "新备注" }\`
-- 向指定页添加文本框或高亮卡片：\`{ "op": "add_element", "slideIndex": 1, "elementType": "card", "content": "关键结论：...", "x": 64, "y": 340, "w": 832, "h": 120, "bgColor": "#EFF6FF", "textColor": "#1E3A8A" }\`
-- 复制/删除指定页：\`{ "op": "duplicate_slide", "slideIndex": 1 }\` / \`{ "op": "delete_slide", "slideIndex": 3 }\`
+### 四、PPT 演示文稿专业排版与操作规范（\`slideOperations\` / \`slide_edit_elements\`）
+操作前建议先读取演示文稿了解现有页数、尺寸、主题配色与已有元素坐标。
+
+**画布坐标与硬性防碰撞红线（必须严格遵守！）**：
+1. **逻辑画布尺寸默认为 \`960 × 540\`（16:9）**：所有元素必须严格落在安全区内：**\`x ≥ 32\`、\`x + w ≤ 928\`、\`y ≥ 20\`、\`y + h ≤ 524\`**，严禁把注脚或卡片放到 \`y + h > 540\` 掉出页面底部！
+2. **自定义复杂版面严禁在 \`add_slide\` 中传 \`bodyText\`**：\`add_slide\` 的 \`bodyText\` 会铺满整页主区域（\`x=40..920, y=84..516\`）。只要你打算在同一页用 \`add_element\` / \`add_chart\` / \`add_table\` / \`add_shape\` 排布卡片、图表或表格，**\`add_slide\` 只能传 \`title\`（可选 \`subtitle\`、\`background\`、\`notes\`），绝不能同时传 \`bodyText\`**，否则必然重叠！
+3. **数据统计/趋势/占比/看板页面必须使用原生图表（\`add_chart\`）和原生表格（\`add_table\`）**，禁止只用纯文字卡片假装柱状图/折线图/饼图！
+4. **16:9 复杂数据看板推荐栅格（零重叠参考模板）**：
+   - 标题区：\`add_slide({ title: "主标题", subtitle: "副标题与口径说明" })\` → 占用 \`y = 24..94\`
+   - 第一排 4 张 KPI 卡片：\`y = 104, h = 84\`，\`x = 40 / 264 / 488 / 712\`，\`w = 208\`（间距 16px，右边缘 920）
+   - 第二排双区（如左原生图表 + 右原生图表/表格）：\`y = 202, h = 286\`，左 \`x = 40, w = 432\` + 右 \`x = 488, w = 432\`（也可三栏 \`w = 282\`，\`x = 40 / 339 / 638\`）
+   - 底部注释条（可选）：\`y = 498, h = 22, x = 40, w = 880, fontSize = 11\`（底边 520 ≤ 540）
+
+**支持的全部 11 种结构化操作（在 \`operations[]\` / \`slideOperations[]\` 中原子批处理，省略 \`slideIndex\` 默认作用于当前最新页）**：
+- 新增幻灯片：\`{ "op": "add_slide", "title": "核心结论标题", "subtitle": "统计口径与周期", "notes": "演讲备注", "background": "#F8FAFC" }\`（仅纯要点页才传 \`bodyText\`；全自定义画布可传 \`"layout": "blank"\`）
+- 插入原生矢量图表（自动导出为 PowerPoint 可编辑原生图表）：\`{ "op": "add_chart", "slideIndex": 2, "chartType": "col|bar|line|area|pie|doughnut", "title": "周度协同趋势", "categories": ["W1","W2","W3","W4"], "series": [{ "name": "编辑次数", "values": [5120,6480,7930,10240], "color": "#2563EB" }], "x": 40, "y": 202, "w": 432, "h": 286, "showDataLabels": true, "showLegend": true }\`
+- 插入原生样式表格：\`{ "op": "add_table", "slideIndex": 2, "headers": ["部门","协作者","提升幅度"], "rows": [["研发","486","+46%"],["产品","280","+39%"]], "x": 488, "y": 202, "w": 432, "h": 286, "headerBgColor": "#1E3A8A" }\`
+- 插入文本框/KPI 卡片：\`{ "op": "add_element", "slideIndex": 2, "elementType": "card|text|title", "content": "协同效率提升\\n+42.8%\\n同比 Q4 +8.2pp", "x": 40, "y": 104, "w": 208, "h": 84, "bgColor": "#EFF6FF", "borderColor": "#BFDBFE", "textColor": "#1E3A8A", "fontSize": 14, "valign": "middle" }\`
+- 插入 187 种 ECMA-376 矢量图形（徽章/流程箭头/标注框/立方体等）：\`{ "op": "add_shape", "slideIndex": 2, "presetGeom": "chevron|rightArrow|roundRect|wedgeRoundRectCallout|ellipse|hexagon|cube", "content": "阶段一", "x": 40, "y": 110, "w": 180, "h": 54, "bgColor": "#2563EB", "textColor": "#FFFFFF" }\`
+- 插入分隔线/箭头连接线：\`{ "op": "add_line", "slideIndex": 2, "presetGeom": "line|bentConnector3", "x": 40, "y": 96, "w": 880, "h": 2, "color": "#CBD5E1", "endArrow": false }\`
+- 更新/删除已有元素（用 \`slide_read_deck\` 返回的 \`id\`）：\`{ "op": "update_element", "slideIndex": 1, "elementId": "el_xxx", "x": 40, "y": 120, "w": 400, "h": 120, "content": "..." }\` / \`{ "op": "delete_element", "slideIndex": 1, "elementId": "el_xxx" }\`
+- 更新页面属性 / 复制页 / 删除页：\`update_slide\` / \`duplicate_slide\` / \`delete_slide\`
 `.trim();
 
 export const PDF_OPERATIONS_SKILL = `
@@ -141,8 +157,8 @@ const EXPERT_WORKFLOWS: Record<AiExpertId, readonly string[]> = {
     '修改公式前检查依赖范围，避免合计重复计入和循环引用。对比用柱状图、时间趋势用折线图，标明单位。',
   ],
   slide: [
-    '根据 slide_read_deck 的页序、标题、版面和演讲备注，按听众关心的问题组织内容。每页标题表达一个结论，用少量证据支撑，详细解释放入 notes。',
-    '保持现有配色和页边距。添加文字或卡片前核对页面尺寸与已有元素的边界，避免重叠、越界和过密。无法确定空位时先询问，新增页面优先使用 add_slide。',
+    '根据 slide_read_deck 的页序、尺寸（默认 960×540）、标题、版面和演讲备注组织内容。每页标题表达一个结论，复杂解释放入 notes。',
+    '多卡片/图表/表格看板严禁在 add_slide 中同时传 bodyText（改用 title + subtitle），所有元素控制在 x∈[32,928]、y∈[20,524] 且零重叠。数据统计页优先使用 add_chart（原生柱/条/折/面/饼/环图）与 add_table（原生表格）搭配 KPI 卡片。',
   ],
   pdf: [
     '用 pdf_read_annotations 按页梳理已有批注，区分原有意见、待确认问题与处理建议。保留不同审阅者的分歧。同页同主题的重复意见合并汇报。',
@@ -185,8 +201,8 @@ const EXPERT_WORKFLOWS: Record<AiExpertId, readonly string[]> = {
     '写入演讲稿用 update_slide 的 slideIndex 与 notes。先检查已有备注，补充时合并保留原文，不改幻灯片正文。',
   ],
   layout: [
-    '按页面 width、height 和元素 x、y、w、h 检查越界、边距、对齐与相交面积。区分有意叠放和疑似遮挡，按页给出证据和精确调整建议。',
-    '已有元素无法直接移动、缩放或改写。仅在用户要求且有可靠空位时用 add_element 新增文字或卡片，不重复添加已有内容。',
+    '按页面 width、height（默认 960×540）和元素 id、x、y、w、h 检查越界、边距、对齐与相交面积。区分有意叠放和疑似遮挡，按页给出证据和精确调整方案。',
+    '需要落地修订时，可用 update_element 调整已有元素坐标/尺寸/文案，用 delete_element 移除重叠冗余元素，或用 add_element / add_chart / add_table / add_shape 在安全空位补齐视觉层次。',
   ],
   triage: [
     '读取 pdf_read_annotations，按页码和议题合并同义批注，保留作者、原始页码及相互矛盾的意见。区分待核实、待修改与已有明确结论的事项。',
@@ -282,7 +298,7 @@ export function buildAgentSystemPrompt(
       '当前工具只能查看批注和用户提供的信息，看不到 PDF 原文或扫描图像，不得声称完成全文提取或 OCR。添加批注先核实目标页，高亮还需确认具体区域，缺少定位信息时询问用户。不能修改底稿。',
     ] : []),
     ...(docType === 'slide' ? [
-      '依据可见页面数据检查内容和位置，不得声称已经渲染或核验最终版面。',
+      '依据可见页面尺寸（默认 960×540）和元素坐标规划版面。stage_plan 会自动执行越界与重叠校验，若返回版面报错请立即按精确坐标修正并重新提交；不得声称已经肉眼核验最终渲染像素。',
     ] : []),
     ...(docType === 'sheet' ? [
       '仅传表头时只用已提供的表结构和表头，不调用未开放的明细读取工具，不猜测明细。预演不等于公式重算，未验证的结果要注明。',
@@ -311,7 +327,7 @@ export function buildExternalMcpSystemPrompt(): string {
     '4. **原子批处理 + 干跑护栏**：',
     '   - Excel 优先用 `sheet_batch_ops` 在单次事务中完成建表 + 写活公式 + 样式 + 条件格式 + 嵌入式图表（`add_chart`）+ `auto_fit` + 冻结窗格；高危改写先传 `dryRun: true`。',
     '   - Word 用 `word_edit_blocks(docId, operations: [...], dryRun?)` 批量执行 Markdown、原生表格、查找替换、自动目录与空行清理。',
-    '   - PPT 用 `slide_edit_elements(docId, operations: [...], dryRun?)` 批量增页、改标题/背景/备注、插入高亮卡片或复制/删除页。',
+    '   - PPT 用 `slide_edit_elements(docId, operations: [...], dryRun?)` 批量增页、插入原生图表（`add_chart`）、原生表格（`add_table`）、187 种矢量图形（`add_shape`）、连接线（`add_line`）、KPI 卡片（`add_element`）以及调整/删除已有元素（`update_element`/`delete_element`）。',
     '   - 协同评论用 `office_add_comment`（支持新建评论、回复线程与解决/重开）；PDF 批注用 `pdf_add_annotation`（支持单条或 `operations[]` 批量添加）。',
     '   - 对外分享预览用 `preview_create_link` 签发带锁死水印、防下载/防打印的防篡改 `/preview?ticket=...` 链接与 iframe 代码。',
     '5. **复核与回溯**：执行完毕后，基于工具返回的 `summaryLines`、`warnings` 和 `backupSnapshotId` 向用户清晰汇报改动细节；如返回 `403 越权拦截`，立即停止并如实告知缺少的权限。',
