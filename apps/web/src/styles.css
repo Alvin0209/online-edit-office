@@ -546,6 +546,14 @@ body {
   cursor: pointer;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.tool-btn svg {
+  display: block;
+  flex-shrink: 0;
 }
 
 .tool-btn:hover:not(:disabled) { background: #e2e8f0; }
@@ -5209,6 +5217,7 @@ textarea:focus-visible,
   height: 28px;
   padding: 0;
   border-radius: 6px;
+  justify-content: center;
 }
 
 .editor-toolbar .toolbar-divider {
