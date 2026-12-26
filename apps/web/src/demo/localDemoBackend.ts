@@ -34,6 +34,8 @@ import type {
   OrgNodeAclEntry,
   OrgNodeAclResponse,
   OrgNodesListResponse,
+  PrintCapabilitiesResponse,
+  PrintPdfRequest,
   SheetAgentRequest,
   SheetAgentResponse,
   SheetAgentTraceStep,
@@ -3145,4 +3147,18 @@ export const demoApi = {
   revokeMcpToken: async (_userId: string, _tokenId: string) => ({ ok: true }),
 
   listMcpAudit: async (_userId: string): Promise<{ logs: McpAuditLogItem[] }> => ({ logs: [] }),
+
+  getPrintCapabilities: async (): Promise<PrintCapabilitiesResponse> => ({
+    serverPdfAvailable: false,
+    engine: 'client-fallback',
+    browserName: null,
+  }),
+
+  compilePrintPdf: async (
+    _userId: string,
+    _body: PrintPdfRequest,
+    _signal?: AbortSignal,
+  ): Promise<Blob> => {
+    throw new ApiError('纯前端演示模式自动使用洁净零网址前端直打引擎', 503);
+  },
 };

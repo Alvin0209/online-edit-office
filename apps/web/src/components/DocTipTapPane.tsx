@@ -59,6 +59,7 @@ import {
 import { api } from '../api';
 import { exportTipTapJsonToDocxBlob } from '../exporters/docxExporter';
 import { fileToBase64, stripExtension } from '../fileUploadUtils';
+import type { PrintDocumentSource } from '../print/printEngine';
 import {
   type CalloutTone,
   type DocSearchMatch,
@@ -93,6 +94,8 @@ interface DocTipTapPaneProps {
   userName: string;
   userColor: string;
   onDocReplaced?: (msg: string) => void;
+  onRegisterPrintProvider?: (fn: (() => PrintDocumentSource | null) | null) => void;
+  onOpenPrintPreview?: (source: PrintDocumentSource) => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
@@ -437,6 +440,7 @@ interface WordToolbarProps {
   onTriggerDocxUpload: () => void;
   onExportDocx: () => void;
   onExportHtml: () => void;
+  onPrint: () => void;
   openPopover: 'text' | 'bg' | 'lineHeight' | 'link' | 'callout' | null;
   setOpenPopover: React.Dispatch<
     React.SetStateAction<'text' | 'bg' | 'lineHeight' | 'link' | 'callout' | null>
@@ -464,6 +468,7 @@ const WordToolbar = memo(function WordToolbar({
   onTriggerDocxUpload,
   onExportDocx,
   onExportHtml,
+  onPrint,
   openPopover,
   setOpenPopover,
 }: WordToolbarProps) {
@@ -947,7 +952,7 @@ const WordToolbar = memo(function WordToolbar({
         >
           <SeparatorHorizontal size={15} />
         </button>
-        <button className="tool-btn" onClick={() => window.print()} title="A4 打印预览 / 另存为 PDF">
+        <button className="tool-btn" onClick={onPrint} title="Office 打印预览 / 导出高清 PDF（Ctrl+P）">
           <Printer size={15} />
         </button>
         <button
@@ -1429,6 +1434,8 @@ function DocTipTapPaneImpl({
   userName,
   userColor,
   onDocReplaced,
+  onRegisterPrintProvider,
+  onOpenPrintPreview,
   onNotify,
 }: DocTipTapPaneProps) {
   const [findOpen, setFindOpen] = useState(false);
@@ -2095,6 +2102,31 @@ function DocTipTapPaneImpl({
     }
   }, [editor, pageSetup, onNotify]);
 
+  const collectWordPrintSource = useCallback((): PrintDocumentSource | null => {
+    if (!editor) return null;
+    return {
+      docType: 'doc',
+      docTitle: docTitleRef.current,
+      editorHtml: editor.getHTML(),
+      pageSetup,
+    };
+  }, [editor, pageSetup]);
+
+  useEffect(() => {
+    if (!onRegisterPrintProvider) return;
+    onRegisterPrintProvider(collectWordPrintSource);
+    return () => onRegisterPrintProvider(null);
+  }, [onRegisterPrintProvider, collectWordPrintSource]);
+
+  const handlePrintWord = useCallback(() => {
+    const src = collectWordPrintSource();
+    if (src && onOpenPrintPreview) {
+      onOpenPrintPreview(src);
+      return;
+    }
+    window.print();
+  }, [collectWordPrintSource, onOpenPrintPreview]);
+
   const handleExportHtml = useCallback(() => {
     if (!editor) return;
     try {
@@ -2239,6 +2271,7 @@ function DocTipTapPaneImpl({
           onTriggerDocxUpload={handleTriggerDocxUpload}
           onExportDocx={handleExportDocx}
           onExportHtml={handleExportHtml}
+          onPrint={handlePrintWord}
           openPopover={openPopover}
           setOpenPopover={setOpenPopover}
         />

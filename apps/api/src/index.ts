@@ -23,6 +23,8 @@ import { registerAiRoutes } from './ai-routes.js';
 import { registerHttpCompression } from './http-compression.js';
 import { registerMcpRoutes } from './mcp-routes.js';
 import { registerPreviewRoutes } from './preview-routes.js';
+import { shutdownPrintPdfBrowser } from './print-pdf-service.js';
+import { registerPrintRoutes } from './print-routes.js';
 import {
   detectDocTypeFromFileName,
   stripFileExtension,
@@ -734,6 +736,9 @@ async function buildOrgNodeAclResponse(
 
 // Standalone stateless URL Preview module (/api/preview/*)
 registerPreviewRoutes(app);
+
+// Headless Chromium CDP Vector PDF Print Compilation (/api/print/*)
+registerPrintRoutes(app);
 
 // Opt-in BYOK / Local Ollama AI Proposal & Multi-Turn Spreadsheet Agent routes (/api/ai/*)
 registerAiRoutes(app, {
@@ -3266,6 +3271,7 @@ async function shutdown(signal: string): Promise<void> {
   sseClients.clear();
   try {
     await app.close();
+    await shutdownPrintPdfBrowser().catch(() => {});
     await valkeyPub.quit().catch(() => {});
     await pool.end();
   } catch (err) {

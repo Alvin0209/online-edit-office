@@ -20,6 +20,8 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
     id: 'global',
     title: '全局通用（全家桶生效）',
     items: [
+      { keys: ['Alt', '1'], desc: '切换至文件空间（亦支持 Ctrl+1）' },
+      { keys: ['Alt', '2'], desc: '切换至文档编辑工作台（亦支持 Ctrl+2）' },
       { keys: ['Ctrl', 'K'], desc: '打开全局命令面板（快速检索全部文档、部门与快捷命令）' },
       { keys: ['Ctrl', '\\'], desc: '展开 / 收起左侧导航栏，切换沉浸专注模式' },
       { keys: ['Ctrl', 'S'], desc: '立即保存当前版本快照（拦截浏览器默认保存）' },
@@ -30,6 +32,21 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { keys: ['Ctrl', 'Shift', 'H'], desc: '展开 / 收起版本历史抽屉' },
       { keys: ['Ctrl', 'Shift', 'M'], desc: '展开 / 收起协同评论抽屉' },
       { keys: ['Ctrl', 'P'], desc: '打印当前页面 / 输出打印版式' },
+    ],
+  },
+  {
+    id: 'drive',
+    title: '文件空间快捷键',
+    items: [
+      { keys: ['方向键'], desc: '在文件夹与文档间移动焦点' },
+      { keys: ['Enter'], desc: '进入选中目录或打开选中文档' },
+      { keys: ['Space'], desc: '勾选 / 取消勾选选中文档' },
+      { keys: ['F2'], desc: '内联重命名选中目录或文档' },
+      { keys: ['Backspace'], desc: '返回上级目录并还原焦点' },
+      { keys: ['/'], desc: '聚焦当前目录筛选搜索框' },
+      { keys: ['I'], desc: '展开 / 收起右侧详情预览抽屉' },
+      { keys: ['Ctrl', 'A'], desc: '全选当前目录可操作文档' },
+      { keys: ['Esc'], desc: '依次关闭浮层、退出重命名或清空选中' },
     ],
   },
   {

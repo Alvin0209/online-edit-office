@@ -21,6 +21,8 @@ import {
   type OpenDocResponse,
   type OrgNodeAclResponse,
   type OrgNodesListResponse,
+  type PrintCapabilitiesResponse,
+  type PrintPdfRequest,
   type SheetAgentRequest,
   type SheetAgentResponse,
   type SheetAgentTraceStep,
@@ -636,6 +638,46 @@ const liveApi = {
       userId,
       { method: 'POST', body: JSON.stringify({ targetSnapshotId }) },
     ),
+
+  getPrintCapabilities: async (): Promise<PrintCapabilitiesResponse> => {
+    try {
+      const res = await fetch(`${API_BASE}/api/print/capabilities`);
+      if (!res.ok) {
+        return { serverPdfAvailable: false, engine: 'client-fallback', browserName: null };
+      }
+      return (await res.json()) as PrintCapabilitiesResponse;
+    } catch {
+      return { serverPdfAvailable: false, engine: 'client-fallback', browserName: null };
+    }
+  },
+
+  compilePrintPdf: async (
+    userId: string,
+    body: PrintPdfRequest,
+    signal?: AbortSignal,
+  ): Promise<Blob> => {
+    const res = await fetch(`${API_BASE}/api/print/pdf`, {
+      method: 'POST',
+      headers: {
+        'X-User-Id': userId,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      let detail = text;
+      try {
+        const parsed = JSON.parse(text) as { message?: string };
+        if (parsed?.message) detail = parsed.message;
+      } catch {
+        // keep raw text
+      }
+      throw new ApiError(detail || `生成打印 PDF 失败（状态码 ${res.status}）`, res.status);
+    }
+    return res.blob();
+  },
 };
 
 export const api: typeof liveApi = IS_DEMO_MODE ? demoApi : liveApi;

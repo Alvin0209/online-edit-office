@@ -6,6 +6,7 @@ import {
   FileSpreadsheet,
   FileText,
   FileType2,
+  HardDrive,
   LayoutTemplate,
   Moon,
   PanelLeft,
@@ -26,6 +27,9 @@ interface CommandPaletteModalProps {
   orgNodes: OrgNodeDto[];
   theme: 'light' | 'dark';
   sidebarCollapsed: boolean;
+  viewMode?: 'drive' | 'workspace';
+  onSwitchToDrive?: () => void;
+  onSwitchToWorkspace?: () => void;
   onClose: () => void;
   onOpenDoc: (docId: string) => void;
   onSelectOrg: (orgNodeId: string) => void;
@@ -53,6 +57,9 @@ export function CommandPaletteModal({
   orgNodes,
   theme,
   sidebarCollapsed,
+  viewMode,
+  onSwitchToDrive,
+  onSwitchToWorkspace,
   onClose,
   onOpenDoc,
   onSelectOrg,
@@ -89,7 +96,39 @@ export function CommandPaletteModal({
   const orgOptions = useMemo(() => buildOrgPathOptions(orgNodes), [orgNodes]);
 
   const allItems = useMemo<PaletteItem[]>(() => {
+    const viewSwitchActions: PaletteItem[] = [
+      ...(onSwitchToDrive && viewMode !== 'drive'
+        ? [
+            {
+              id: 'act-switch-drive',
+              group: '快捷操作' as const,
+              title: '切换至文件空间',
+              subtitle: '管理组织目录、权限与拖拽上传 · Alt+1',
+              keywords: '切换 文件空间 目录 网盘 drive alt+1',
+              icon: <HardDrive size={15} style={{ color: '#2563EB' }} />,
+              badge: 'Alt+1',
+              action: onSwitchToDrive,
+            },
+          ]
+        : []),
+      ...(onSwitchToWorkspace && viewMode !== 'workspace'
+        ? [
+            {
+              id: 'act-switch-workspace',
+              group: '快捷操作' as const,
+              title: '切换至文档编辑工作台',
+              subtitle: '返回正在编辑的文档或进入协同编辑视图 · Alt+2',
+              keywords: '切换 文档编辑 工作台 编辑器 workspace editor alt+2',
+              icon: <FileText size={15} className="icon-doc" />,
+              badge: 'Alt+2',
+              action: onSwitchToWorkspace,
+            },
+          ]
+        : []),
+    ];
+
     const actions: PaletteItem[] = [
+      ...viewSwitchActions,
       {
         id: 'act-new-doc',
         group: '快捷操作',
@@ -204,6 +243,9 @@ export function CommandPaletteModal({
     orgOptions,
     theme,
     sidebarCollapsed,
+    viewMode,
+    onSwitchToDrive,
+    onSwitchToWorkspace,
     onCreateDoc,
     onOpenExcelTemplates,
     onOpenBatchUpload,

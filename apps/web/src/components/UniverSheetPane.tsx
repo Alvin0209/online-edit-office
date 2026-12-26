@@ -56,6 +56,7 @@ import {
 import { api } from '../api';
 import { prepareXlsxSnapshot, readUnformattedCell } from '../exporters/xlsxCells';
 import { fileToBase64, stripExtension } from '../fileUploadUtils';
+import type { PrintDocumentSource } from '../print/printEngine';
 import {
   type LiveCellReader,
   SheetChartHostBridge,
@@ -90,6 +91,8 @@ interface UniverSheetPaneProps {
   onOpenTemplates?: () => void;
   onSheetReplaced?: (msg: string) => void;
   onSelectionChange?: (sel: { sheetId: string; sheetName: string; rangeA1: string }) => void;
+  onRegisterPrintProvider?: (fn: (() => PrintDocumentSource | null) | null) => void;
+  onOpenPrintPreview?: (source: PrintDocumentSource) => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
@@ -295,6 +298,8 @@ function UniverSheetPaneImpl({
   onOpenTemplates,
   onSheetReplaced,
   onSelectionChange,
+  onRegisterPrintProvider,
+  onOpenPrintPreview,
   onNotify,
 }: UniverSheetPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -2968,8 +2973,43 @@ function UniverSheetPaneImpl({
     onNotify?.(`已为「${sheetName}」数据区启用表头自动筛选`, 'success');
   };
 
+  const collectSheetPrintSource = useCallback((): PrintDocumentSource | null => {
+    try {
+      flushOutboundRef.current?.();
+      const model = new UniverYjsModel(ydoc);
+      const snap = prepareXlsxSnapshot(
+        model.toWorkbookSnapshot(),
+        univerApiRef.current?.getActiveWorkbook?.(),
+      );
+      const targetSheetId =
+        snap.sheets[effectiveActiveSheetId] ? effectiveActiveSheetId : (snap.sheetOrder[0] ?? '');
+      if (!targetSheetId || !snap.sheets[targetSheetId]) return null;
+      return {
+        docType: 'sheet',
+        docTitle: docTitleRef.current,
+        snapshot: snap,
+        activeSheetId: targetSheetId,
+      };
+    } catch {
+      return null;
+    }
+  }, [ydoc, effectiveActiveSheetId]);
+
+  useEffect(() => {
+    if (!onRegisterPrintProvider) return;
+    onRegisterPrintProvider(collectSheetPrintSource);
+    return () => onRegisterPrintProvider(null);
+  }, [onRegisterPrintProvider, collectSheetPrintSource]);
+
   // Clean paginated HTML table + embedded SVG charts Print / PDF Preview respecting pageSetup
   const handlePrintSheet = async () => {
+    if (onOpenPrintPreview) {
+      const src = collectSheetPrintSource();
+      if (src) {
+        onOpenPrintPreview(src);
+        return;
+      }
+    }
     setPrinting(true);
     try {
       flushOutboundRef.current?.();

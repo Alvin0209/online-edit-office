@@ -409,6 +409,37 @@ export interface SnapshotListItem {
   createdByName: string | null;
 }
 
+export type PrintPaperSize = 'A4' | 'A3' | 'Letter' | 'B5';
+export type PrintOrientation = 'portrait' | 'landscape';
+export type PrintMarginPreset = 'normal' | 'narrow' | 'wide' | 'none';
+export type PrintPageNumberFormat = 'none' | 'simple' | 'of-total';
+
+export interface PrintCapabilitiesResponse {
+  serverPdfAvailable: boolean;
+  engine: 'chromium-cdp' | 'client-fallback';
+  browserName: string | null;
+}
+
+export interface PrintPdfRenderOptions {
+  paperSize: PrintPaperSize;
+  orientation: PrintOrientation;
+  margins: PrintMarginPreset;
+  scale: number;
+  printBackground: boolean;
+  showHeaderFooter: boolean;
+  headerText?: string;
+  footerText?: string;
+  pageNumberFormat: PrintPageNumberFormat;
+  pageRanges?: string;
+  preferCSSPageSize?: boolean;
+}
+
+export interface PrintPdfRequest {
+  title: string;
+  html: string;
+  options: PrintPdfRenderOptions;
+}
+
 export interface SnapshotPayloadResponse {
   snapshot: {
     id: string;

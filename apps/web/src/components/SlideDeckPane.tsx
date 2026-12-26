@@ -47,6 +47,7 @@ import {
   Pause,
   Play,
   Plus,
+  Printer,
   Redo2,
   RotateCcw,
   Shapes,
@@ -66,6 +67,7 @@ import {
 import { api } from '../api';
 import { exportSlidesToPptxBlob } from '../exporters/pptxExporter';
 import { fileToBase64, stripExtension } from '../fileUploadUtils';
+import type { PrintDocumentSource } from '../print/printEngine';
 import { type ResizeHandleDir, SlideSurface, type TableMutateAction } from './SlideSurface';
 
 interface SlideDeckPaneProps {
@@ -79,6 +81,8 @@ interface SlideDeckPaneProps {
   userName: string;
   userColor: string;
   onPptReplaced?: (msg: string) => void;
+  onRegisterPrintProvider?: (fn: (() => PrintDocumentSource | null) | null) => void;
+  onOpenPrintPreview?: (source: PrintDocumentSource) => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
@@ -763,6 +767,8 @@ function SlideDeckPaneImpl({
   userName,
   userColor,
   onPptReplaced,
+  onRegisterPrintProvider,
+  onOpenPrintPreview,
   onNotify,
 }: SlideDeckPaneProps) {
   const model = useMemo(() => new SlidesYjsModel(ydoc), [ydoc]);
@@ -2643,6 +2649,30 @@ function SlideDeckPaneImpl({
     }
   };
 
+  const collectSlidePrintSource = useCallback((): PrintDocumentSource | null => {
+    flushAllPendingText();
+    const list = model.listSlides();
+    if (list.length === 0) return null;
+    return {
+      docType: 'slide',
+      docTitle: docTitleRef.current,
+      slides: list,
+    };
+  }, [flushAllPendingText, model]);
+
+  useEffect(() => {
+    if (!onRegisterPrintProvider) return;
+    onRegisterPrintProvider(collectSlidePrintSource);
+    return () => onRegisterPrintProvider(null);
+  }, [onRegisterPrintProvider, collectSlidePrintSource]);
+
+  const handlePrintSlides = useCallback(() => {
+    const src = collectSlidePrintSource();
+    if (src && onOpenPrintPreview) {
+      onOpenPrintPreview(src);
+    }
+  }, [collectSlidePrintSource, onOpenPrintPreview]);
+
   const handleExportPptx = async () => {
     setExporting(true);
     try {
@@ -3386,6 +3416,16 @@ function SlideDeckPaneImpl({
               onClick={() => pptFileInputRef.current?.click()}
             >
               <Upload size={14} /> {importingPpt ? '解析导入中...' : '导入 PPT'}
+            </button>
+          )}
+          {onOpenPrintPreview && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={handlePrintSlides}
+              title="PPT 打印预览 / 讲义与备注排版 / 导出高清 PDF（Ctrl+P）"
+            >
+              <Printer size={14} /> 打印 / PDF
             </button>
           )}
           <button

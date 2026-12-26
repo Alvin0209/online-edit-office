@@ -162,13 +162,19 @@ export function FolderAclModal({
     >
       <div className="folder-acl-summary">
         <div className="folder-acl-summary-main">
-          <span className={`folder-acl-node-badge type-${node.nodeType}`}>
+          <span
+            className={`folder-acl-node-badge type-${node.nodeType}`}
+            data-node-type={node.nodeType}
+          >
             {renderNodeIcon()}
             <span>{ORG_NODE_TYPE_LABELS[node.nodeType]}</span>
           </span>
           <strong className="folder-acl-node-name">{aclData?.nodeName ?? node.name}</strong>
           {aclData && (
-            <span className={`folder-acl-inherit-pill ${aclData.inherited ? 'inherited' : 'direct'}`}>
+            <span
+              className={`folder-acl-inherit-pill ${aclData.inherited ? 'inherited' : 'direct'}`}
+              data-inherited={aclData.inherited ? 'true' : 'false'}
+            >
               <GitBranch size={11} />
               {aclData.inherited && aclData.sourceNodeName
                 ? `继承自「${aclData.sourceNodeName}」`
@@ -177,8 +183,16 @@ export function FolderAclModal({
           )}
         </div>
         {(aclData?.myRole ?? node.myRole) && (
-          <span className={`badge role-${aclData?.myRole ?? node.myRole}`}>
-            我的角色：{ROLE_LABELS[(aclData?.myRole ?? node.myRole)!]}
+          <span
+            className="folder-acl-role-pill"
+            data-role={(aclData?.myRole ?? node.myRole)!}
+          >
+            <span
+              className="drive-role-dot"
+              data-role={(aclData?.myRole ?? node.myRole)!}
+              aria-hidden="true"
+            />
+            <span>我的角色：{ROLE_LABELS[(aclData?.myRole ?? node.myRole)!]}</span>
           </span>
         )}
       </div>
@@ -257,12 +271,21 @@ export function FolderAclModal({
         </div>
       )}
 
+      <div className="folder-acl-member-count">
+        <span>目录协作成员 ({entries.length})</span>
+        {aclData && (
+          <small className="folder-acl-member-count-sub">
+            {aclData.inherited ? '包含上级继承授权' : '本级独立授权列表'}
+          </small>
+        )}
+      </div>
+
       {loading && entries.length === 0 ? (
-        <div className="muted-text" style={{ padding: '20px 4px', textAlign: 'center' }}>
+        <div className="muted-text folder-acl-empty-state">
           正在加载目录权限成员列表...
         </div>
       ) : entries.length === 0 ? (
-        <div className="muted-text" style={{ padding: '18px 4px', textAlign: 'center' }}>
+        <div className="muted-text folder-acl-empty-state">
           当前目录暂无可见成员记录
         </div>
       ) : (
@@ -294,6 +317,7 @@ export function FolderAclModal({
                 <div className="acl-row-controls">
                   <select
                     className="acl-select"
+                    aria-label={`调整 ${entry.name} 的目录角色`}
                     disabled={savingId === entry.userId}
                     value={entry.role}
                     onChange={(e) => void handleRoleChange(entry.userId, e.target.value as DocRole)}
@@ -305,7 +329,7 @@ export function FolderAclModal({
                   </select>
                   <button
                     type="button"
-                    className="btn btn-ghost btn-sm"
+                    className="btn btn-ghost btn-sm folder-acl-revoke-btn"
                     style={{ color: 'var(--danger)' }}
                     disabled={savingId === entry.userId}
                     title={`移除 ${entry.name} 的目录权限`}
@@ -316,7 +340,10 @@ export function FolderAclModal({
                   </button>
                 </div>
               ) : (
-                <span className={`badge role-${entry.role}`}>{ROLE_LABELS[entry.role]}</span>
+                <span className="folder-acl-role-pill" data-role={entry.role}>
+                  <span className="drive-role-dot" data-role={entry.role} aria-hidden="true" />
+                  <span>{ROLE_LABELS[entry.role]}</span>
+                </span>
               )}
             </div>
           ))}

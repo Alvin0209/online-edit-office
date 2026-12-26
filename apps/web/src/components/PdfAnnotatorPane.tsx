@@ -64,6 +64,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { api } from '../api';
+import type { PrintDocumentSource } from '../print/printEngine';
 import { IS_DEMO_MODE, loadDemoAssetBytes } from '../demo/localDemoBackend';
 import { fileToBase64 } from '../fileUploadUtils';
 
@@ -91,6 +92,8 @@ interface PdfAnnotatorPaneProps {
   userName: string;
   userColor: string;
   onPdfReplaced: () => void;
+  onRegisterPrintProvider?: (fn: (() => PrintDocumentSource | null) | null) => void;
+  onOpenPrintPreview?: (source: PrintDocumentSource) => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
@@ -2161,6 +2164,8 @@ function PdfAnnotatorPaneImpl({
   userName,
   userColor,
   onPdfReplaced,
+  onRegisterPrintProvider,
+  onOpenPrintPreview,
   onNotify,
 }: PdfAnnotatorPaneProps) {
   const pdfModel = useMemo(() => new PdfYjsModel(ydoc), [ydoc]);
@@ -3382,8 +3387,46 @@ function PdfAnnotatorPaneImpl({
     [allowDownload, effectivePdfUrl, baseAssetId, getPdfBytesForExport, buildAnnotatedPdfBytes, onNotify],
   );
 
+  const collectPdfPrintSource = useCallback((): PrintDocumentSource | null => {
+    if (!allowPrint || (!effectivePdfUrl && !baseAssetId)) return null;
+    const hasAnns = pdfModel.listAnnotations().length > 0 || rotation !== 0;
+    return {
+      docType: 'pdf',
+      docTitle: docTitle || '文档',
+      hasAnnotations: hasAnns,
+      buildPdfBytes: async (includeAnnotations: boolean) => {
+        if (includeAnnotations && (pdfModel.listAnnotations().length > 0 || rotation !== 0)) {
+          return buildAnnotatedPdfBytes('flattened');
+        }
+        return getPdfBytesForExport();
+      },
+    };
+  }, [
+    allowPrint,
+    effectivePdfUrl,
+    baseAssetId,
+    pdfModel,
+    rotation,
+    docTitle,
+    buildAnnotatedPdfBytes,
+    getPdfBytesForExport,
+  ]);
+
+  useEffect(() => {
+    if (!onRegisterPrintProvider) return;
+    onRegisterPrintProvider(collectPdfPrintSource);
+    return () => onRegisterPrintProvider(null);
+  }, [onRegisterPrintProvider, collectPdfPrintSource]);
+
   const handlePrintPdf = useCallback(async () => {
     if (!allowPrint || (!effectivePdfUrl && !baseAssetId)) return;
+    if (onOpenPrintPreview) {
+      const src = collectPdfPrintSource();
+      if (src) {
+        onOpenPrintPreview(src);
+        return;
+      }
+    }
     setExporting(true);
     try {
       const hasAnns = pdfModel.listAnnotations().length > 0 || rotation !== 0;
@@ -3429,6 +3472,8 @@ function PdfAnnotatorPaneImpl({
     allowPrint,
     effectivePdfUrl,
     baseAssetId,
+    onOpenPrintPreview,
+    collectPdfPrintSource,
     pdfModel,
     rotation,
     buildAnnotatedPdfBytes,
