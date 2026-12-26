@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { Readable } from 'node:stream';
 import {
   CreateBucketCommand,
   GetObjectCommand,
@@ -86,6 +87,61 @@ export async function downloadS3(key: string): Promise<Buffer> {
   const bytes = await out.Body?.transformToByteArray();
   if (!bytes) throw new Error(`Missing S3 object: ${key}`);
   return Buffer.from(bytes);
+}
+
+export interface S3RangeDownloadResult {
+  stream: Readable;
+  contentLength?: number;
+  contentRange?: string;
+  contentType?: string;
+  eTag?: string;
+}
+
+/**
+ * Streams an S3 object (or an exact HTTP byte range) directly without buffering the entire file in RAM.
+ */
+export async function downloadS3Range(
+  key: string,
+  rangeHeader?: string,
+): Promise<S3RangeDownloadResult> {
+  const out = await s3.send(
+    new GetObjectCommand({
+      Bucket: config.s3.bucket,
+      Key: key,
+      ...(rangeHeader ? { Range: rangeHeader } : {}),
+    }),
+  );
+  const body = out.Body;
+  if (!body) throw new Error(`Missing S3 object: ${key}`);
+
+  let stream: Readable;
+  if (body instanceof Readable) {
+    stream = body;
+  } else if (typeof (body as { pipe?: unknown }).pipe === 'function') {
+    stream = body as unknown as Readable;
+  } else if (
+    typeof (body as unknown as { transformToWebStream?: () => unknown }).transformToWebStream ===
+    'function'
+  ) {
+    stream = Readable.fromWeb(
+      (
+        body as unknown as {
+          transformToWebStream: () => Parameters<typeof Readable.fromWeb>[0];
+        }
+      ).transformToWebStream(),
+    );
+  } else {
+    const bytes = await body.transformToByteArray();
+    stream = Readable.from(Buffer.from(bytes));
+  }
+
+  return {
+    stream,
+    contentLength: out.ContentLength,
+    contentRange: out.ContentRange,
+    contentType: out.ContentType,
+    eTag: out.ETag,
+  };
 }
 
 /**

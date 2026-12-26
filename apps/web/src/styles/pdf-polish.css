@@ -1,0 +1,716 @@
+/* ============================================================================
+   PDF Engine Polish: pdfjs-dist@6.5.438 TextLayer Contract, Search Highlights,
+   Native Hyperlinks, Sticky Notes, Annotations Panel, Dark-Invert & Controls
+   ============================================================================ */
+
+/* 1. Page Frame & pdfjs-dist@6.5.438 Scale Variables */
+.pdf-page-frame {
+  --scale-factor: 1;
+  --user-unit: 1;
+  --total-scale-factor: calc(var(--scale-factor) * var(--user-unit));
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
+  contain: layout style;
+  border-radius: 2px;
+  overflow: visible;
+}
+
+.pdf-base-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* 2. Apache-2.0 pdfjs-dist@6.5.438 TextLayer Contract (overrides legacy opacity: 0.28) */
+.pdf-text-layer,
+.textLayer {
+  color-scheme: only light;
+  position: absolute;
+  text-align: initial;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  letter-spacing: normal;
+  word-spacing: normal;
+  -webkit-text-size-adjust: none;
+  -moz-text-size-adjust: none;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: CanvasText;
+  z-index: 2;
+  pointer-events: none;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.pdf-text-layer.is-selectable {
+  pointer-events: auto;
+  -webkit-user-select: text;
+  -moz-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+
+.pdf-text-layer :is(span, br),
+.textLayer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  -webkit-user-select: text;
+  -moz-user-select: text;
+  user-select: text;
+}
+
+.pdf-text-layer > :not(.markedContent),
+.pdf-text-layer .markedContent span:not(.markedContent),
+.textLayer > :not(.markedContent),
+.textLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+
+.pdf-text-layer .markedContent,
+.textLayer .markedContent {
+  display: contents;
+}
+
+.pdf-text-layer span[role="img"],
+.textLayer span[role="img"] {
+  -webkit-user-select: none;
+  -moz-user-select: none;
+  user-select: none;
+  cursor: default;
+}
+
+.pdf-text-layer[data-main-rotation="90"],
+.textLayer[data-main-rotation="90"] {
+  transform: rotate(90deg) translateY(-100%);
+}
+
+.pdf-text-layer[data-main-rotation="180"],
+.textLayer[data-main-rotation="180"] {
+  transform: rotate(180deg) translate(-100%, -100%);
+}
+
+.pdf-text-layer[data-main-rotation="270"],
+.textLayer[data-main-rotation="270"] {
+  transform: rotate(270deg) translateX(-100%);
+}
+
+.pdf-text-layer ::selection,
+.textLayer ::selection {
+  background: rgba(37, 99, 235, 0.32);
+  color: transparent;
+}
+
+.pdf-text-layer ::-moz-selection,
+.textLayer ::-moz-selection {
+  background: rgba(37, 99, 235, 0.32);
+  color: transparent;
+}
+
+.pdf-text-layer br::selection,
+.textLayer br::selection {
+  background: transparent;
+}
+
+.pdf-text-layer .endOfContent,
+.textLayer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  -webkit-user-select: none;
+  -moz-user-select: none;
+  user-select: none;
+}
+
+/* 3. Exact Character-Range Search Highlights (CSS Custom Highlight API + Fallback) */
+::highlight(pdf-search) {
+  background-color: rgba(250, 204, 21, 0.48);
+  color: transparent;
+}
+
+::highlight(pdf-search-active) {
+  background-color: rgba(249, 115, 22, 0.68);
+  color: transparent;
+}
+
+.pdf-text-layer span.pdf-text-search-hit {
+  background: rgba(250, 204, 21, 0.45) !important;
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px rgba(217, 119, 6, 0.55);
+}
+
+.pdf-text-layer span.pdf-text-search-hit-active {
+  background: rgba(249, 115, 22, 0.65) !important;
+  border-radius: 2px;
+  box-shadow: 0 0 0 1.5px rgba(234, 88, 12, 0.9);
+}
+
+/* 4. Native PDF Hyperlink Layer */
+.pdf-link-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.pdf-link-hotspot {
+  position: absolute;
+  display: block;
+  pointer-events: auto;
+  cursor: pointer;
+  border-radius: 2px;
+  transition: background-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.pdf-link-hotspot:hover {
+  background: rgba(37, 99, 235, 0.14);
+  box-shadow: inset 0 -1.5px 0 rgba(37, 99, 235, 0.65);
+}
+
+/* 5. Aspect-True Annotation Overlay & Eraser Hit Affordance */
+.pdf-overlay-svg {
+  z-index: 3;
+  overflow: visible;
+}
+
+.pdf-overlay-svg.tool-erase .pdf-ann-interactive:hover {
+  filter: drop-shadow(0 0 3px rgba(239, 68, 68, 0.85));
+}
+
+.pdf-erase-hit {
+  cursor: pointer;
+}
+
+/* 6. Streaming Progress Bar */
+.pdf-load-progress-track {
+  position: relative;
+  width: 100%;
+  height: 3px;
+  background: rgba(148, 163, 184, 0.22);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.pdf-load-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #2563eb, #38bdf8);
+  transition: width 0.18s ease-out;
+}
+
+.pdf-load-progress-fill.indeterminate {
+  width: 35%;
+  animation: pdf-progress-slide 1.15s infinite ease-in-out;
+}
+
+@keyframes pdf-progress-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
+/* 7. Space + Drag Hand Pan Mode & Dark-Mode Invert Reading */
+.pdf-scroll-stage.is-space-pan {
+  cursor: grab !important;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.pdf-scroll-stage.is-space-pan.is-panning {
+  cursor: grabbing !important;
+}
+
+.pdf-scroll-stage.is-space-pan * {
+  pointer-events: none !important;
+}
+
+.pdf-scroll-stage.pdf-invert-reading .pdf-base-canvas {
+  filter: invert(0.92) hue-rotate(180deg) contrast(0.96);
+}
+
+.pdf-scroll-stage.pdf-invert-reading .pdf-page-frame {
+  background: #14171f;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+}
+
+.pdf-scroll-stage.pdf-invert-reading .pdf-highlight-rect {
+  mix-blend-mode: screen !important;
+}
+
+/* 8. Editable Page Input, Ink Controls & Export Dropdown */
+.pdf-page-jump-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.pdf-page-jump-input {
+  width: 44px;
+  height: 24px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+
+.pdf-page-jump-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16);
+}
+
+.pdf-ink-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 7px;
+  background: rgba(148, 163, 184, 0.14);
+}
+
+.pdf-ink-width-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  border-radius: 4px;
+  height: 22px;
+  padding: 0 5px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.pdf-ink-width-btn:hover {
+  background: rgba(148, 163, 184, 0.22);
+}
+
+.pdf-ink-width-btn.active {
+  background: var(--surface);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.pdf-ink-width-dot {
+  display: inline-block;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.pdf-export-menu-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.pdf-export-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 244px;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pdf-export-option {
+  width: 100%;
+  border: none;
+  background: transparent;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text);
+}
+
+.pdf-export-option:hover {
+  background: rgba(37, 99, 235, 0.1);
+}
+
+.pdf-export-option-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pdf-export-option-desc {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+/* 9. Search Case Toggle */
+.pdf-search-case-btn {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  border-radius: 5px;
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.pdf-search-case-btn:hover {
+  color: var(--text);
+  border-color: var(--primary);
+}
+
+.pdf-search-case-btn.active {
+  background: rgba(37, 99, 235, 0.15);
+  color: var(--primary);
+  border-color: var(--primary);
+}
+
+/* 10. Collapsible / Draggable / Editable Sticky Notes (Light + Dark) */
+.pdf-sticky-note {
+  z-index: 5;
+  padding: 0;
+  min-width: 176px;
+  max-width: 248px;
+  border-radius: 8px;
+  overflow: hidden;
+  transition: box-shadow 0.15s ease;
+}
+
+.pdf-sticky-note.is-collapsed {
+  min-width: 0;
+  width: 28px;
+  height: 28px;
+  border-left-width: 3px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.pdf-sticky-note.is-dragging {
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.28);
+  opacity: 0.94;
+  z-index: 20;
+}
+
+.pdf-sticky-note-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 6px;
+  background: rgba(250, 204, 21, 0.22);
+  border-bottom: 1px solid rgba(202, 138, 4, 0.2);
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.pdf-sticky-note-header:active {
+  cursor: grabbing;
+}
+
+.pdf-sticky-note-author {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #713f12;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pdf-sticky-note-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.pdf-sticky-note-btn {
+  border: none;
+  background: transparent;
+  color: #854d0e;
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.pdf-sticky-note-btn:hover {
+  background: rgba(202, 138, 4, 0.18);
+}
+
+.pdf-sticky-note-body {
+  padding: 6px 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: #1e293b;
+}
+
+.pdf-sticky-note-editor {
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.pdf-sticky-note-editor textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 54px;
+  border: 1px solid rgba(202, 138, 4, 0.45);
+  border-radius: 5px;
+  padding: 5px 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  background: #ffffff;
+  color: #0f172a;
+  outline: none;
+}
+
+.pdf-sticky-note-editor textarea:focus {
+  border-color: var(--primary);
+}
+
+.pdf-sticky-note-editor-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+/* 11. Aspect-Exact Thumbnails & 3rd Sidebar Tab (Annotations) */
+.pdf-thumb-sidebar {
+  width: 214px;
+}
+
+.pdf-thumb-canvas-box {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.pdf-thumb-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+}
+
+.pdf-ann-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pdf-ann-item {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 8px 9px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.pdf-ann-item:hover {
+  border-color: var(--primary);
+  background: rgba(37, 99, 235, 0.06);
+}
+
+.pdf-ann-item.active-page {
+  border-color: rgba(37, 99, 235, 0.55);
+}
+
+.pdf-ann-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.pdf-ann-item-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.pdf-ann-color-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.15);
+}
+
+.pdf-ann-item-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pdf-ann-page-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+  background: rgba(148, 163, 184, 0.16);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pdf-ann-del-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.pdf-ann-del-btn:hover {
+  background: rgba(239, 68, 68, 0.14);
+  color: #ef4444;
+}
+
+.pdf-ann-item-text {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+/* 12. Dark Theme Parity for All New & Upgraded PDF Controls */
+[data-theme="dark"] .pdf-sticky-note {
+  background: #272215;
+  border-color: #6b5617;
+  color: #fef3c7;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+
+[data-theme="dark"] .pdf-sticky-note-header {
+  background: rgba(234, 179, 8, 0.14);
+  border-bottom-color: rgba(234, 179, 8, 0.24);
+}
+
+[data-theme="dark"] .pdf-sticky-note-author,
+[data-theme="dark"] .pdf-sticky-note-btn {
+  color: #fde68a;
+}
+
+[data-theme="dark"] .pdf-sticky-note-btn:hover {
+  background: rgba(250, 204, 21, 0.18);
+}
+
+[data-theme="dark"] .pdf-sticky-note-body {
+  color: #f8fafc;
+}
+
+[data-theme="dark"] .pdf-sticky-note-editor textarea,
+[data-theme="dark"] .pdf-note-popover {
+  background: #1e293b;
+  color: #f1f5f9;
+  border-color: #334155;
+}
+
+[data-theme="dark"] .pdf-note-popover textarea {
+  background: #0f172a;
+  color: #f1f5f9;
+  border-color: #334155;
+}
+
+[data-theme="dark"] .pdf-export-dropdown {
+  background: #111827;
+  border-color: #334155;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+}
+
+[data-theme="dark"] .pdf-export-option:hover {
+  background: rgba(59, 130, 246, 0.18);
+}
+
+[data-theme="dark"] .pdf-ann-item {
+  background: #1e293b;
+  border-color: #334155;
+}
+
+[data-theme="dark"] .pdf-ann-item:hover {
+  background: #273549;
+  border-color: #60a5fa;
+}
+
+[data-theme="dark"] .pdf-ink-controls {
+  background: rgba(148, 163, 184, 0.12);
+}
+
+[data-theme="dark"] .pdf-ink-width-btn.active {
+  background: #1e293b;
+  border-color: #60a5fa;
+  color: #60a5fa;
+}

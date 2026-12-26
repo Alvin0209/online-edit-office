@@ -873,6 +873,8 @@ export function StandalonePreviewPage() {
                       role="viewer"
                       canAnnotate={false}
                       canReplaceBase={false}
+                      allowDownload={allowDownload}
+                      allowPrint={allowPrint}
                       userId="preview-viewer"
                       userName="预览访客"
                       userColor="#64748B"

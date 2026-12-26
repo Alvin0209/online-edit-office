@@ -166,33 +166,54 @@ function perpendicularDistance(
 }
 
 /**
- * Ramer-Douglas-Peucker polyline thinning for normalized [0..1] freehand ink paths.
- * Typically shrinks CRDT payload by 70%+ with negligible visual loss.
+ * Iterative stack-based Ramer-Douglas-Peucker polyline thinning for normalized [0..1] freehand ink paths.
+ * Produces identical output to recursive RDP with zero recursive slice() allocations and zero stack overflow risk.
  */
 export function simplifyInkPath(
   points: Array<[number, number]>,
   epsilon = 0.0015,
 ): Array<[number, number]> {
-  if (points.length <= 2) return points;
+  const n = points.length;
+  if (n <= 2) return points;
 
-  let maxDist = 0;
-  let splitIdx = 0;
-  const end = points.length - 1;
+  const eps = Number.isFinite(epsilon) && epsilon >= 0 ? epsilon : 0;
+  const keep = new Uint8Array(n);
+  keep[0] = 1;
+  keep[n - 1] = 1;
 
-  for (let i = 1; i < end; i++) {
-    const dist = perpendicularDistance(points[i], points[0], points[end]);
-    if (dist > maxDist) {
-      maxDist = dist;
-      splitIdx = i;
+  // Flat stack of [startIdx, endIdx] index pairs
+  const stack: number[] = [0, n - 1];
+
+  while (stack.length > 0) {
+    const end = stack.pop()!;
+    const start = stack.pop()!;
+    if (end - start <= 1) continue;
+
+    let maxDist = 0;
+    let splitIdx = start;
+    const pStart = points[start];
+    const pEnd = points[end];
+
+    for (let i = start + 1; i < end; i++) {
+      const dist = perpendicularDistance(points[i], pStart, pEnd);
+      if (dist > maxDist) {
+        maxDist = dist;
+        splitIdx = i;
+      }
+    }
+
+    if (maxDist > eps && splitIdx > start && splitIdx < end) {
+      keep[splitIdx] = 1;
+      stack.push(splitIdx, end);
+      stack.push(start, splitIdx);
     }
   }
 
-  if (maxDist > epsilon) {
-    const left = simplifyInkPath(points.slice(0, splitIdx + 1), epsilon);
-    const right = simplifyInkPath(points.slice(splitIdx), epsilon);
-    return [...left.slice(0, -1), ...right];
+  const result: Array<[number, number]> = [];
+  for (let i = 0; i < n; i++) {
+    if (keep[i]) result.push(points[i]);
   }
-  return [points[0], points[end]];
+  return result;
 }
 
 /**

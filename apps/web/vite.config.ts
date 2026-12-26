@@ -1,5 +1,95 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
 import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
+
+const require = createRequire(import.meta.url);
+const PDFJS_ROOT_DIR = path.dirname(require.resolve('pdfjs-dist/package.json'));
+const PDFJS_ASSET_SUBDIRS = ['cmaps', 'standard_fonts', 'wasm'] as const;
+
+function guessPdfAssetMime(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.wasm') return 'application/wasm';
+  if (ext === '.js' || ext === '.mjs') return 'application/javascript; charset=utf-8';
+  if (ext === '.pfb' || ext === '.ttf' || ext === '.otf') return 'font/opentype';
+  if (ext === '.bcmap') return 'application/octet-stream';
+  return 'application/octet-stream';
+}
+
+function servePdfJsStaticAssetsPlugin(): Plugin {
+  let outDir = path.resolve(process.cwd(), 'dist');
+  let baseUrl = '/';
+  return {
+    name: 'serve-pdfjs-static-assets',
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+      baseUrl = config.base.endsWith('/') ? config.base : `${config.base}/`;
+    },
+    configureServer(server) {
+      const prefix = `${baseUrl}pdfjs-assets/`;
+      server.middlewares.use((req, res, next) => {
+        const rawUrl = req.url?.split('?')[0] ?? '';
+        if (!rawUrl.startsWith(prefix)) {
+          next();
+          return;
+        }
+        const rel = decodeURIComponent(rawUrl.slice(prefix.length));
+        const segments = rel.split('/').filter(Boolean);
+        const topDir = segments[0];
+        if (!topDir || !PDFJS_ASSET_SUBDIRS.includes(topDir as (typeof PDFJS_ASSET_SUBDIRS)[number])) {
+          next();
+          return;
+        }
+        const candidate = path.resolve(PDFJS_ROOT_DIR, ...segments);
+        const allowedRoot = path.resolve(PDFJS_ROOT_DIR, topDir);
+        if (!candidate.startsWith(allowedRoot + path.sep) || !fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
+          next();
+          return;
+        }
+        res.setHeader('Content-Type', guessPdfAssetMime(candidate));
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        fs.createReadStream(candidate).pipe(res);
+      });
+    },
+    configurePreviewServer(server) {
+      const prefix = `${baseUrl}pdfjs-assets/`;
+      server.middlewares.use((req, res, next) => {
+        const rawUrl = req.url?.split('?')[0] ?? '';
+        if (!rawUrl.startsWith(prefix)) {
+          next();
+          return;
+        }
+        const rel = decodeURIComponent(rawUrl.slice(prefix.length));
+        const segments = rel.split('/').filter(Boolean);
+        const topDir = segments[0];
+        if (!topDir || !PDFJS_ASSET_SUBDIRS.includes(topDir as (typeof PDFJS_ASSET_SUBDIRS)[number])) {
+          next();
+          return;
+        }
+        const candidate = path.resolve(PDFJS_ROOT_DIR, ...segments);
+        const allowedRoot = path.resolve(PDFJS_ROOT_DIR, topDir);
+        if (!candidate.startsWith(allowedRoot + path.sep) || !fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
+          next();
+          return;
+        }
+        res.setHeader('Content-Type', guessPdfAssetMime(candidate));
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        fs.createReadStream(candidate).pipe(res);
+      });
+    },
+    writeBundle() {
+      const targetBase = path.join(outDir, 'pdfjs-assets');
+      for (const subdir of PDFJS_ASSET_SUBDIRS) {
+        const src = path.join(PDFJS_ROOT_DIR, subdir);
+        if (!fs.existsSync(src)) continue;
+        const dst = path.join(targetBase, subdir);
+        fs.mkdirSync(dst, { recursive: true });
+        fs.cpSync(src, dst, { recursive: true, force: true });
+      }
+    },
+  };
+}
 
 /**
  * `@univerjs/engine-render` ships 71 dynamic TeX hyphenation pattern tables
@@ -50,7 +140,7 @@ function pruneUniverHyphenationPlugin(): Plugin {
 
 export default defineConfig({
   base: process.env.VITE_BASE_PATH || '/',
-  plugins: [pruneUniverHyphenationPlugin(), react()],
+  plugins: [pruneUniverHyphenationPlugin(), servePdfJsStaticAssetsPlugin(), react()],
   worker: {
     format: 'es',
     plugins: () => [pruneUniverHyphenationPlugin()],
@@ -82,6 +172,15 @@ export default defineConfig({
           }
           if (id.includes('/lucide-react/')) {
             return 'vendor-icons';
+          }
+          if (id.includes('/exceljs/')) {
+            return 'vendor-exceljs';
+          }
+          if (id.includes('/pdfjs-dist/')) {
+            return 'vendor-pdfjs';
+          }
+          if (id.includes('/pptxgenjs/')) {
+            return 'vendor-pptxgen';
           }
           return undefined;
         },

@@ -3,6 +3,10 @@ import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import './styles.css';
+import './styles/excel-polish.css';
+import './styles/word-polish.css';
+import './styles/ppt-polish.css';
+import './styles/pdf-polish.css';
 
 const StandalonePreviewPage = lazy(() =>
   import('./components/StandalonePreviewPage').then((m) => ({

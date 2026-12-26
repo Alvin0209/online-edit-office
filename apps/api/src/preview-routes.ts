@@ -914,9 +914,15 @@ const MAX_TICKETS = 2048;
       entry.extension === '.html' ||
       entry.extension === '.htm';
 
+    const etag = `"${entry.cacheId}-${total}-${entry.createdAt}"`;
     reply.header('Content-Type', effectiveMime);
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('Accept-Ranges', 'bytes');
+    reply.header(
+      'Access-Control-Expose-Headers',
+      'Accept-Ranges, Content-Range, Content-Length, ETag',
+    );
+    reply.header('ETag', etag);
     reply.header('Cache-Control', 'private, max-age=1800');
     reply.header(
       'Content-Security-Policy',

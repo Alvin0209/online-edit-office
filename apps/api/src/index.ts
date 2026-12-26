@@ -31,6 +31,7 @@ import {
   callCollabInternal,
   createDocumentWithInitialSnapshot,
   downloadS3,
+  downloadS3Range,
   duplicateDocument,
   loadLiveYDoc,
   loadSnapshotBytes,
@@ -1528,7 +1529,7 @@ app.post<{
   });
 });
 
-// Serve content-addressed binary assets (supports HTTP Range for PDF.js progressive streaming)
+// Serve content-addressed binary assets (true S3 HTTP Range streaming for PDF.js without full-file RAM buffering)
 app.get<{ Params: { assetId: string } }>('/api/assets/:assetId', async (req, reply) => {
   const { assetId } = req.params;
   if (!UUID_RE.test(assetId)) {
@@ -1538,8 +1539,9 @@ app.get<{ Params: { assetId: string } }>('/api/assets/:assetId', async (req, rep
     object_key: string;
     mime_type: string;
     byte_size: string;
+    sha256: string;
   }>(
-    `SELECT object_key, mime_type, byte_size::text FROM document_assets WHERE id = $1`,
+    `SELECT object_key, mime_type, byte_size::text, sha256 FROM document_assets WHERE id = $1`,
     [assetId],
   );
   const asset = res.rows[0];
@@ -1547,13 +1549,18 @@ app.get<{ Params: { assetId: string } }>('/api/assets/:assetId', async (req, rep
     return reply.code(404).send({ error: '资源不存在' });
   }
 
-  const buffer = await downloadS3(asset.object_key);
-  const total = buffer.byteLength;
+  const total = Number(asset.byte_size);
   const rangeHeader = req.headers.range;
+  const etag = `"${asset.sha256}"`;
   const isActiveContent =
     asset.mime_type.includes('svg') || asset.mime_type.includes('html');
 
   reply.header('Accept-Ranges', 'bytes');
+  reply.header(
+    'Access-Control-Expose-Headers',
+    'Accept-Ranges, Content-Range, Content-Length, ETag',
+  );
+  reply.header('ETag', etag);
   reply.header('Content-Type', asset.mime_type);
   reply.header('X-Content-Type-Options', 'nosniff');
   if (isActiveContent) {
@@ -1561,7 +1568,19 @@ app.get<{ Params: { assetId: string } }>('/api/assets/:assetId', async (req, rep
   }
   reply.header('Cache-Control', 'public, max-age=31536000, immutable');
 
+  const ifNoneMatch = req.headers['if-none-match'];
+  if (
+    !rangeHeader &&
+    typeof ifNoneMatch === 'string' &&
+    (ifNoneMatch === etag || ifNoneMatch === `W/${etag}`)
+  ) {
+    return reply.code(304).send();
+  }
+
   if (rangeHeader && rangeHeader.startsWith('bytes=')) {
+    if (!Number.isFinite(total) || total <= 0) {
+      return reply.code(416).header('Content-Range', 'bytes */0').send('');
+    }
     const m = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
     if (!m || (!m[1] && !m[2])) {
       return reply.code(416).header('Content-Range', `bytes */${total}`).send('');
@@ -1570,24 +1589,46 @@ app.get<{ Params: { assetId: string } }>('/api/assets/:assetId', async (req, rep
     let end: number;
     if (!m[1]) {
       const suffix = Number(m[2]);
+      if (!Number.isFinite(suffix) || suffix <= 0) {
+        return reply.code(416).header('Content-Range', `bytes */${total}`).send('');
+      }
       start = Math.max(0, total - suffix);
       end = total - 1;
     } else {
       start = Number(m[1]);
       end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
     }
-    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || start > end) {
+    if (
+      !Number.isFinite(start) ||
+      !Number.isFinite(end) ||
+      start < 0 ||
+      start >= total ||
+      start > end
+    ) {
       return reply.code(416).header('Content-Range', `bytes */${total}`).send('');
     }
-    const slice = buffer.subarray(start, end + 1);
+
+    const ranged = await downloadS3Range(asset.object_key, `bytes=${start}-${end}`);
+    req.raw.once('close', () => {
+      if (!reply.raw.writableEnded && !ranged.stream.destroyed) {
+        ranged.stream.destroy();
+      }
+    });
+    const chunkLen = end - start + 1;
     reply.code(206);
     reply.header('Content-Range', `bytes ${start}-${end}/${total}`);
-    reply.header('Content-Length', slice.byteLength);
-    return reply.send(slice);
+    reply.header('Content-Length', ranged.contentLength ?? chunkLen);
+    return reply.send(ranged.stream);
   }
 
-  reply.header('Content-Length', total);
-  return reply.send(buffer);
+  const full = await downloadS3Range(asset.object_key);
+  req.raw.once('close', () => {
+    if (!reply.raw.writableEnded && !full.stream.destroyed) {
+      full.stream.destroy();
+    }
+  });
+  reply.header('Content-Length', full.contentLength ?? total);
+  return reply.send(full.stream);
 });
 
 app.get<{ Params: { docId: string } }>('/api/docs/:docId/acl', async (req) => {
