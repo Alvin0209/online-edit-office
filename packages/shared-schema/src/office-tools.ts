@@ -1,5 +1,6 @@
 import * as Y from 'yjs';
 import {
+  type PdfAnnotationType,
   type SheetCellData,
   type SheetChartConfig,
   type SheetChartPalette,
@@ -39,8 +40,43 @@ export function colIndexToLetters(colIdx: number): string {
   return out || 'A';
 }
 
+/**
+ * Normalizes fullwidth ASCII letters/digits/punctuation and trims spaces around `:` and `!`
+ * while preserving spaces inside quoted sheet names (e.g. `'Q1 汇总' ！ ＄Ｃ＄１２` -> `'Q1 汇总'!$C$12`).
+ */
+export function normalizeA1Ref(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code === 0x3000) {
+      out += ' ';
+    } else if (
+      (code >= 0xff21 && code <= 0xff3a) || // Ａ-Ｚ
+      (code >= 0xff41 && code <= 0xff5a) || // ａ-ｚ
+      (code >= 0xff10 && code <= 0xff19) || // ０-９
+      code === 0xff1a || // ：
+      code === 0xff01 || // ！
+      code === 0xff04 || // ＄
+      code === 0xff07 // ＇
+    ) {
+      out += String.fromCharCode(code - 0xfee0);
+    } else {
+      out += raw[i];
+    }
+  }
+  const trimmed = out.trim();
+  const bangIdx = trimmed.lastIndexOf('!');
+  if (bangIdx >= 0) {
+    const sheetPart = trimmed.slice(0, bangIdx).trim();
+    const bodyPart = trimmed.slice(bangIdx + 1).trim().replace(/\s*:\s*/g, ':');
+    return `${sheetPart}!${bodyPart}`;
+  }
+  return trimmed.replace(/\s*:\s*/g, ':');
+}
+
 export function colLettersToIndex(letters: string): number {
-  const clean = letters.trim().toUpperCase();
+  const clean = normalizeA1Ref(letters).trim().toUpperCase();
   if (!/^[A-Z]+$/.test(clean)) {
     throw new Error(`Invalid column letters: "${letters}"`);
   }
@@ -81,7 +117,7 @@ export interface ParsedA1Range {
 }
 
 function splitSheetPrefix(ref: string): { sheetName?: string; body: string } {
-  const trimmed = ref.trim();
+  const trimmed = normalizeA1Ref(ref);
   const bangIdx = trimmed.lastIndexOf('!');
   if (bangIdx < 0) return { body: trimmed };
   let rawSheet = trimmed.slice(0, bangIdx).trim();
@@ -187,9 +223,10 @@ export function shiftFormulaReferences(
   let out = '';
   let i = 0;
   let inQuotes = false;
+  let inSingleQuotes = false;
   while (i < formula.length) {
     const ch = formula[i];
-    if (ch === '"') {
+    if (ch === '"' && !inSingleQuotes) {
       inQuotes = !inQuotes;
       out += ch;
       i++;
@@ -200,12 +237,28 @@ export function shiftFormulaReferences(
       i++;
       continue;
     }
+    if (ch === "'") {
+      if (inSingleQuotes && formula[i + 1] === "'") {
+        out += "''";
+        i += 2;
+        continue;
+      }
+      inSingleQuotes = !inSingleQuotes;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (inSingleQuotes) {
+      out += ch;
+      i++;
+      continue;
+    }
     // Avoid matching mid-identifier (e.g. "LOG10" or "SUMIF" or "Sheet1")
     const prev = i > 0 ? formula[i - 1] : '';
     const isBoundary = !/[A-Za-z0-9_.]/.test(prev);
     if (isBoundary) {
       const sub = formula.slice(i);
-      const m = sub.match(/^(\$?)([A-Z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(])/);
+      const m = sub.match(/^(\$?)([A-Za-z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(])/);
       if (m) {
         const [full, colLock, colStr, rowLock, rowStr] = m;
         // Skip if immediately followed by '!' (sheet name like Q1!)
@@ -889,6 +942,36 @@ export type SheetToolOperation =
       sheetName?: string;
       cell: string;
       note: string;
+    }
+  | {
+      op: 'create_styled_table';
+      sheetName?: string;
+      startCell?: string;
+      headers: string[];
+      rows: Array<Array<string | number | boolean | null>>;
+      totalRow?: boolean;
+      totalLabel?: string;
+      numberFormats?: Record<string, string>;
+      theme?: 'business' | 'emerald' | 'slate';
+      freezeHeader?: boolean;
+      autoFit?: boolean;
+    }
+  | {
+      op: 'add_total_row';
+      sheetName?: string;
+      label?: string;
+      startRow?: number;
+      endRow?: number;
+    }
+  | {
+      op: 'add_calculated_column';
+      sheetName?: string;
+      header: string;
+      formula: string;
+      col?: string;
+      startRow?: number;
+      endRow?: number;
+      numberFormat?: string;
     };
 
 export interface SheetCellDiffItem {
@@ -919,18 +1002,85 @@ function hashStyleObj(obj: Record<string, unknown>): string {
   return `ai_st_${(h >>> 0).toString(36)}`;
 }
 
+const NAMED_HEX_COLORS: Record<string, string> = {
+  red: '#DC2626',
+  blue: '#2563EB',
+  green: '#16A34A',
+  gray: '#64748B',
+  grey: '#64748B',
+  yellow: '#EAB308',
+  orange: '#EA580C',
+  white: '#FFFFFF',
+  black: '#000000',
+  purple: '#7C3AED',
+  cyan: '#0891B2',
+  teal: '#0D9488',
+  pink: '#EC4899',
+  navy: '#1E3A8A',
+  lightgray: '#F1F5F9',
+  lightgrey: '#F1F5F9',
+  lightblue: '#EFF6FF',
+  lightgreen: '#ECFDF5',
+  lightyellow: '#FEF9C3',
+  lightred: '#FEE2E2',
+};
+
 function normalizeHexColor(raw?: string): string | undefined {
   if (!raw || typeof raw !== 'string') return undefined;
   const clean = raw.trim();
+  if (!clean) return undefined;
+  const lower = clean.toLowerCase();
+  if (NAMED_HEX_COLORS[lower]) return NAMED_HEX_COLORS[lower];
   if (/^#[0-9a-fA-F]{6}$/.test(clean)) return clean.toUpperCase();
   if (/^[0-9a-fA-F]{6}$/.test(clean)) return `#${clean.toUpperCase()}`;
+  if (/^#[0-9a-fA-F]{3}$/.test(clean)) {
+    const h = clean.slice(1).toUpperCase();
+    return `#${h[0]}${h[0]}${h[1]}${h[1]}${h[2]}${h[2]}`;
+  }
+  if (/^[0-9a-fA-F]{3}$/.test(clean)) {
+    const h = clean.toUpperCase();
+    return `#${h[0]}${h[0]}${h[1]}${h[1]}${h[2]}${h[2]}`;
+  }
   return undefined;
+}
+
+function normalizeSheetStylePatch(raw: unknown): SheetCellStylePatch {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const s = raw as Record<string, unknown>;
+  const patch: SheetCellStylePatch = {};
+  if (s.bold !== undefined) patch.bold = Boolean(s.bold);
+  else if (typeof s.fontWeight === 'string' && s.fontWeight.toLowerCase() === 'bold') patch.bold = true;
+  if (s.italic !== undefined) patch.italic = Boolean(s.italic);
+  if (s.underline !== undefined) patch.underline = Boolean(s.underline);
+  if (s.strike !== undefined) patch.strike = Boolean(s.strike);
+  const fs = typeof s.fontSize === 'number' ? s.fontSize : typeof s.fontSize === 'string' ? Number(s.fontSize) : undefined;
+  if (fs !== undefined && Number.isFinite(fs)) patch.fontSize = fs;
+  if (typeof s.fontFamily === 'string' && s.fontFamily.trim()) patch.fontFamily = s.fontFamily.trim();
+  const rawTextColor = s.textColor ?? s.color;
+  if (typeof rawTextColor === 'string' && rawTextColor.trim()) patch.textColor = rawTextColor.trim();
+  const rawBgColor = s.bgColor ?? s.backgroundColor ?? s.fill ?? s.fillColor;
+  if (typeof rawBgColor === 'string' && rawBgColor.trim()) patch.bgColor = rawBgColor.trim();
+  const rawAlign = String(s.align ?? s.horizontalAlign ?? s.textAlign ?? '').trim().toLowerCase();
+  if (rawAlign === 'left' || rawAlign === 'center' || rawAlign === 'right') patch.align = rawAlign;
+  const rawVAlign = String(s.verticalAlign ?? s.vAlign ?? '').trim().toLowerCase();
+  if (rawVAlign === 'top' || rawVAlign === 'middle' || rawVAlign === 'bottom') patch.verticalAlign = rawVAlign;
+  else if (rawVAlign === 'center') patch.verticalAlign = 'middle';
+  const rawWrap = s.wrapText ?? s.wrap;
+  if (rawWrap !== undefined) patch.wrapText = Boolean(rawWrap);
+  const rawNumFmt = s.numberFormat ?? s.numFmt ?? s.format;
+  if (typeof rawNumFmt === 'string' && rawNumFmt.trim()) patch.numberFormat = rawNumFmt.trim();
+  const rawBorder = String(s.border ?? '').trim().toLowerCase();
+  if (rawBorder === 'thin' || rawBorder === 'medium' || rawBorder === 'none') patch.border = rawBorder;
+  else if (s.border === true) patch.border = 'thin';
+  if (typeof s.borderColor === 'string' && s.borderColor.trim()) patch.borderColor = s.borderColor.trim();
+  return patch;
 }
 
 function compileStylePatchToUniver(
   existing: Record<string, unknown> | undefined,
-  patch: SheetCellStylePatch,
+  rawPatch: SheetCellStylePatch,
 ): Record<string, unknown> {
+  const patch = normalizeSheetStylePatch(rawPatch);
   const next: Record<string, unknown> = existing ? { ...existing } : {};
   if (patch.bold !== undefined) next.bl = patch.bold ? 1 : 0;
   if (patch.italic !== undefined) next.it = patch.italic ? 1 : 0;
@@ -996,25 +1146,245 @@ function validateFormulaSyntaxBasic(formula: string): string | null {
   return null;
 }
 
+const CHINESE_FORMULA_FUNCTIONS: Array<[string, string]> = [
+  ['多条件求和', 'SUMIFS'],
+  ['条件求和', 'SUMIF'],
+  ['四舍五入', 'ROUND'],
+  ['平均值', 'AVERAGE'],
+  ['最大值', 'MAX'],
+  ['最小值', 'MIN'],
+  ['平均', 'AVERAGE'],
+  ['求和', 'SUM'],
+  ['计数', 'COUNT'],
+  ['如果', 'IF'],
+];
+
+const FULLWIDTH_FORMULA_CHAR_MAP: Record<string, string> = {
+  '＝': '=',
+  '（': '(',
+  '）': ')',
+  '，': ',',
+  '：': ':',
+  '！': '!',
+  '＋': '+',
+  '－': '-',
+  '＊': '*',
+  '／': '/',
+  '＜': '<',
+  '＞': '>',
+  '＄': '$',
+  '＇': "'",
+  '％': '%',
+  '＾': '^',
+  '＆': '&',
+  '．': '.',
+};
+
+function transformOutsideFormulaQuotes(
+  formula: string,
+  transformChunk: (chunk: string) => string,
+): string {
+  let out = '';
+  let buf = '';
+  let inDouble = false;
+  let inSingle = false;
+  const flush = () => {
+    if (buf) {
+      out += transformChunk(buf);
+      buf = '';
+    }
+  };
+  for (let i = 0; i < formula.length; i++) {
+    const ch = formula[i];
+    if (inDouble) {
+      out += ch;
+      if (ch === '"') {
+        if (formula[i + 1] === '"') {
+          out += '"';
+          i++;
+        } else {
+          inDouble = false;
+        }
+      }
+      continue;
+    }
+    if (inSingle) {
+      out += ch;
+      if (ch === "'") {
+        if (formula[i + 1] === "'") {
+          out += "'";
+          i++;
+        } else {
+          inSingle = false;
+        }
+      }
+      continue;
+    }
+    if (ch === '"') {
+      flush();
+      inDouble = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "'") {
+      flush();
+      inSingle = true;
+      out += ch;
+      continue;
+    }
+    buf += ch;
+  }
+  flush();
+  return out;
+}
+
 /**
  * Automatically wraps unquoted sheet names containing CJK or spaces before `!` in single quotes
  * (e.g. `=利润表!C4` -> `='利润表'!C4`) so Univer's formula engine never throws `#NAME?`.
  */
 export function sanitizeExcelFormulaSheetRefs(formula: string, knownSheetNames: string[]): string {
   if (!formula.startsWith('=') || !formula.includes('!')) return formula;
-  let out = formula;
   // Sort longest names first so partial matches don't collide
   const sorted = [...knownSheetNames]
     .filter((n) => n && (/[^A-Za-z0-9_]/.test(n) || /^\d/.test(n)))
     .sort((a, b) => b.length - a.length);
-  for (const name of sorted) {
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    // Match `name!` not already preceded by a single quote
-    const re = new RegExp(`(?<![A-Za-z0-9_'])${escaped}!`, 'g');
-    const quoted = `'${name.replace(/'/g, "''")}'!`;
-    out = out.replace(re, quoted);
+  return transformOutsideFormulaQuotes(formula, (chunk) => {
+    let next = chunk;
+    for (const name of sorted) {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`(?<![A-Za-z0-9_'])${escaped}!`, 'g');
+      const quoted = `'${name.replace(/'/g, "''")}'!`;
+      next = next.replace(re, quoted);
+    }
+    return next;
+  });
+}
+
+/**
+ * Normalizes LLM-generated Excel formulas: converts leading fullwidth `＝` to `=`,
+ * fixes fullwidth punctuation/operators/letters/digits and smart quotes outside string literals,
+ * translates common Chinese function names (`求和`->`SUM`, `如果`->`IF`, etc.),
+ * and quotes unquoted CJK or spaced sheet references before `!`.
+ */
+export function normalizeExcelFormula(raw: string, knownSheetNames?: string[]): string {
+  if (typeof raw !== 'string') return '';
+  let trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('＝')) {
+    trimmed = `=${trimmed.slice(1)}`;
   }
-  return out;
+  if (!trimmed.startsWith('=')) return trimmed;
+
+  // Step 1: Convert smart quotes & fullwidth punctuation/alphanumerics outside double-quoted literals
+  let normalized = '';
+  let inQuotes = false;
+  let openedBySmartQuote = false;
+  let inSingle = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (inQuotes) {
+      if (openedBySmartQuote && ch === '”') {
+        normalized += '"';
+        inQuotes = false;
+        openedBySmartQuote = false;
+      } else if (!openedBySmartQuote && ch === '"') {
+        normalized += '"';
+        if (trimmed[i + 1] === '"') {
+          normalized += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        normalized += ch;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'" || ch === '＇') {
+        normalized += "'";
+        if (trimmed[i + 1] === "'" || trimmed[i + 1] === '＇') {
+          normalized += "'";
+          i++;
+        } else {
+          inSingle = false;
+        }
+      } else {
+        normalized += ch;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+      openedBySmartQuote = false;
+      normalized += '"';
+      continue;
+    }
+    if (ch === '“') {
+      inQuotes = true;
+      openedBySmartQuote = true;
+      normalized += '"';
+      continue;
+    }
+    if (ch === '”') {
+      normalized += '"';
+      continue;
+    }
+    if (ch === "'" || ch === '＇') {
+      inSingle = true;
+      normalized += "'";
+      continue;
+    }
+    const mapped = FULLWIDTH_FORMULA_CHAR_MAP[ch];
+    if (mapped) {
+      normalized += mapped;
+      continue;
+    }
+    const code = ch.charCodeAt(0);
+    if (
+      (code >= 0xff21 && code <= 0xff3a) ||
+      (code >= 0xff41 && code <= 0xff5a) ||
+      (code >= 0xff10 && code <= 0xff19)
+    ) {
+      normalized += String.fromCharCode(code - 0xfee0);
+    } else if (code === 0x3000) {
+      normalized += ' ';
+    } else {
+      normalized += ch;
+    }
+  }
+
+  // Step 2: Map common Chinese Excel function names outside quoted strings
+  normalized = transformOutsideFormulaQuotes(normalized, (chunk) => {
+    let next = chunk;
+    for (const [zh, en] of CHINESE_FORMULA_FUNCTIONS) {
+      const re = new RegExp(`(?<![\\u4e00-\\u9fffA-Za-z0-9_])${zh}(?=\\s*\\()`, 'g');
+      next = next.replace(re, en);
+    }
+    return next;
+  });
+
+  // Step 3: Quote known sheet names containing spaces/CJK/symbols
+  if (knownSheetNames && knownSheetNames.length > 0) {
+    normalized = sanitizeExcelFormulaSheetRefs(normalized, knownSheetNames);
+  }
+
+  // Step 4: Quote any remaining unquoted CJK or multi-word sheet names before `!` outside string literals
+  if (normalized.includes('!')) {
+    normalized = transformOutsideFormulaQuotes(normalized, (chunk) =>
+      chunk
+        .replace(
+          /(?<=[=(,:+\-*/<>\s]|^)([A-Za-z0-9_\-\u4e00-\u9fff\u3400-\u4dbf]+(?: [A-Za-z0-9_\-\u4e00-\u9fff\u3400-\u4dbf]+)+)!/g,
+          "'$1'!",
+        )
+        .replace(
+          /(?<![A-Za-z0-9_'\u4e00-\u9fff])([A-Za-z0-9_\-\u4e00-\u9fff\u3400-\u4dbf]*[\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\-\u4e00-\u9fff\u3400-\u4dbf]*)!/g,
+          "'$1'!",
+        ),
+    );
+  }
+
+  return normalized;
 }
 
 const VALID_CHART_TYPES = new Set<SheetChartType>([
@@ -1257,6 +1627,107 @@ export function computeSmartChartAnchor(
 const MAX_CELLS_PER_BATCH = 5_000;
 const MAX_OPS_PER_BATCH = 80;
 
+const SHEET_OP_ALIASES: Record<string, SheetToolOperation['op']> = {
+  write_range: 'write_range',
+  set_cell: 'write_range',
+  set_cells: 'write_range',
+  set_value: 'write_range',
+  write_cell: 'write_range',
+  write_cells: 'write_range',
+  update_cell: 'write_range',
+  update_range: 'write_range',
+  set_range: 'write_range',
+  fill_formula: 'fill_formula',
+  set_formula: 'fill_formula',
+  write_formula: 'fill_formula',
+  apply_formula: 'fill_formula',
+  autofill: 'fill_formula',
+  clear_range: 'clear_range',
+  format_range: 'format_range',
+  style_range: 'format_range',
+  set_style: 'format_range',
+  format_cells: 'format_range',
+  format_cell: 'format_range',
+  insert_rows: 'insert_rows',
+  delete_rows: 'delete_rows',
+  insert_cols: 'insert_cols',
+  delete_cols: 'delete_cols',
+  merge_cells: 'merge_cells',
+  merge: 'merge_cells',
+  unmerge_cells: 'unmerge_cells',
+  unmerge: 'unmerge_cells',
+  set_column_width: 'set_column_width',
+  set_row_height: 'set_row_height',
+  set_freeze: 'set_freeze',
+  freeze: 'set_freeze',
+  freeze_panes: 'set_freeze',
+  create_sheet: 'create_sheet',
+  add_sheet: 'create_sheet',
+  new_sheet: 'create_sheet',
+  insert_sheet: 'create_sheet',
+  rename_sheet: 'rename_sheet',
+  delete_sheet: 'delete_sheet',
+  sort_range: 'sort_range',
+  sort: 'sort_range',
+  deduplicate_rows: 'deduplicate_rows',
+  dedupe: 'deduplicate_rows',
+  deduplicate: 'deduplicate_rows',
+  create_summary_sheet: 'create_summary_sheet',
+  add_chart: 'add_chart',
+  chart: 'add_chart',
+  create_chart: 'add_chart',
+  insert_chart: 'add_chart',
+  update_chart: 'update_chart',
+  delete_chart: 'delete_chart',
+  auto_fit: 'auto_fit',
+  autofit: 'auto_fit',
+  auto_resize: 'auto_fit',
+  set_filter: 'set_filter',
+  filter: 'set_filter',
+  add_conditional_format: 'add_conditional_format',
+  conditional_format: 'add_conditional_format',
+  set_cell_note: 'set_cell_note',
+  add_note: 'set_cell_note',
+  add_comment: 'set_cell_note',
+  create_styled_table: 'create_styled_table',
+  create_table: 'create_styled_table',
+  styled_table: 'create_styled_table',
+  add_total_row: 'add_total_row',
+  append_total_row: 'add_total_row',
+  total_row: 'add_total_row',
+  add_calculated_column: 'add_calculated_column',
+  add_formula_column: 'add_calculated_column',
+  calculated_column: 'add_calculated_column',
+};
+
+const FLAT_STYLE_KEYS = [
+  'bold',
+  'italic',
+  'underline',
+  'strike',
+  'fontSize',
+  'fontFamily',
+  'fontWeight',
+  'textColor',
+  'color',
+  'bgColor',
+  'backgroundColor',
+  'fill',
+  'fillColor',
+  'align',
+  'horizontalAlign',
+  'textAlign',
+  'verticalAlign',
+  'vAlign',
+  'wrapText',
+  'wrap',
+  'numberFormat',
+  'numFmt',
+  'format',
+  'border',
+  'borderColor',
+];
+
 /**
  * Normalizes common LLM field aliases into canonical SheetToolOperation shapes
  * and emits crystal-clear actionable errors when required parameters are missing.
@@ -1266,8 +1737,10 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
     throw new Error('操作项必须是 JSON 对象，且包含 "op" 字段');
   }
   const r = rawOp as Record<string, unknown>;
-  const op = typeof r.op === 'string' ? r.op.trim() : '';
-  if (!op) throw new Error('缺少必需字段 "op"');
+  const rawOpName = String(r.op ?? r.action ?? r.type ?? '').trim();
+  if (!rawOpName) throw new Error('缺少必需字段 "op"');
+  const typeIsOp = r.op === undefined && r.action === undefined;
+  const op = SHEET_OP_ALIASES[rawOpName.toLowerCase()] ?? rawOpName;
 
   const str = (...keys: string[]): string | undefined => {
     for (const k of keys) {
@@ -1276,6 +1749,8 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
     }
     return undefined;
   };
+  const sheetAlias = (): string | undefined =>
+    str('sheetName', 'sheet', 'sheetId', 'sheet_id', 'sheet_name', 'tabName', 'worksheet', 'worksheetName');
   const num = (...keys: string[]): number | undefined => {
     for (const k of keys) {
       const v = r[k];
@@ -1287,32 +1762,40 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
 
   switch (op) {
     case 'write_range': {
-      const rawRef = str('startCell', 'cell', 'range', 'targetRange');
+      const rawRef = str('startCell', 'cell', 'ref', 'targetCell', 'range', 'targetRange');
       if (!rawRef) {
         throw new Error('write_range 缺少 "startCell"（例如 "A1"）');
       }
       // If LLM passed a range like "A1:C4" or "'Sheet1'!A1:C4", extract top-left cell
       const parsed = parseA1Range(rawRef);
       const startCell = formatA1Cell(parsed.startRow, parsed.startCol);
-      const sheetName = parsed.sheetName ?? str('sheetName', 'sheet');
+      const sheetName = parsed.sheetName ?? sheetAlias();
       const rawValues = r.values ?? r.rows ?? r.data;
-      if (!Array.isArray(rawValues) || rawValues.length === 0) {
+      let values: Array<Array<string | number | boolean | null>>;
+      if (Array.isArray(rawValues) && rawValues.length > 0) {
+        values = Array.isArray(rawValues[0])
+          ? (rawValues as Array<Array<string | number | boolean | null>>)
+          : [rawValues as Array<string | number | boolean | null>];
+      } else if (r.value !== undefined) {
+        values = [[r.value as string | number | boolean | null]];
+      } else if (r.formula !== undefined) {
+        values = [[String(r.formula)]];
+      } else {
         throw new Error('write_range 缺少非空二维数组 "values"（例如 [["标题", "金额"], ["收入", 100]]）');
       }
-      const values = Array.isArray(rawValues[0])
-        ? (rawValues as Array<Array<string | number | boolean | null>>)
-        : [rawValues as Array<string | number | boolean | null>];
       return { op: 'write_range', ...(sheetName ? { sheetName } : {}), startCell, values };
     }
 
     case 'fill_formula': {
-      const sourceCell = str('sourceCell', 'startCell', 'cell');
-      const targetRange = str('targetRange', 'range');
-      if (!sourceCell || !targetRange) {
+      const rawSource = str('sourceCell', 'startCell', 'cell', 'ref');
+      const rawTarget = str('targetRange', 'range') ?? rawSource;
+      if (!rawSource || !rawTarget) {
         throw new Error('fill_formula 需要 "sourceCell"（如 "E2"）和 "targetRange"（如 "E2:E20"）');
       }
-      const formula = str('formula');
-      const sheetName = str('sheetName', 'sheet');
+      const sourceCell = normalizeA1Ref(rawSource);
+      const targetRange = normalizeA1Ref(rawTarget);
+      const formula = str('formula', 'value');
+      const sheetName = sheetAlias();
       return {
         op: 'fill_formula',
         ...(sheetName ? { sheetName } : {}),
@@ -1325,21 +1808,28 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
     case 'clear_range': {
       const range = str('range', 'cell', 'targetRange');
       if (!range) throw new Error('clear_range 缺少 "range"（如 "A5:D10"）');
-      const sheetName = str('sheetName', 'sheet');
+      const sheetName = sheetAlias();
       return {
         op: 'clear_range',
         ...(sheetName ? { sheetName } : {}),
-        range,
+        range: normalizeA1Ref(range),
         ...(r.clearStyles !== undefined ? { clearStyles: Boolean(r.clearStyles) } : {}),
       };
     }
 
     case 'format_range': {
-      const range = str('range', 'cell', 'targetRange');
+      const range = str('range', 'cell', 'targetRange', 'cells');
       if (!range) throw new Error('format_range 缺少 "range"（如 "A1:E1"）');
-      const style = (r.style && typeof r.style === 'object' ? r.style : {}) as SheetCellStylePatch;
-      const sheetName = str('sheetName', 'sheet');
-      return { op: 'format_range', ...(sheetName ? { sheetName } : {}), range, style };
+      const lifted: Record<string, unknown> = {};
+      for (const k of FLAT_STYLE_KEYS) {
+        if (r[k] !== undefined) lifted[k] = r[k];
+      }
+      const nested = r.style && typeof r.style === 'object' && !Array.isArray(r.style)
+        ? (r.style as Record<string, unknown>)
+        : {};
+      const style = normalizeSheetStylePatch({ ...lifted, ...nested });
+      const sheetName = sheetAlias();
+      return { op: 'format_range', ...(sheetName ? { sheetName } : {}), range: normalizeA1Ref(range), style };
     }
 
     case 'insert_rows':
@@ -1349,7 +1839,7 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
         throw new Error(`${op} 缺少 1-based 行号 "atRow"（如 5）`);
       }
       const count = num('count') ?? 1;
-      const sheetName = str('sheetName', 'sheet');
+      const sheetName = sheetAlias();
       return { op, ...(sheetName ? { sheetName } : {}), atRow, count };
     }
 
@@ -1358,16 +1848,16 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
       const atCol = str('atCol', 'col', 'column');
       if (!atCol) throw new Error(`${op} 缺少列字母 "atCol"（如 "C"）`);
       const count = num('count') ?? 1;
-      const sheetName = str('sheetName', 'sheet');
-      return { op, ...(sheetName ? { sheetName } : {}), atCol, count };
+      const sheetName = sheetAlias();
+      return { op, ...(sheetName ? { sheetName } : {}), atCol: normalizeA1Ref(atCol), count };
     }
 
     case 'merge_cells':
     case 'unmerge_cells': {
       const range = str('range', 'cells', 'targetRange');
       if (!range) throw new Error(`${op} 缺少 "range"（如 "A1:E1"）`);
-      const sheetName = str('sheetName', 'sheet');
-      return { op, ...(sheetName ? { sheetName } : {}), range };
+      const sheetName = sheetAlias();
+      return { op, ...(sheetName ? { sheetName } : {}), range: normalizeA1Ref(range) };
     }
 
     case 'set_column_width': {
@@ -1376,8 +1866,8 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
       if (!range || width === undefined) {
         throw new Error('set_column_width 需要 "range"（如 "A:E"）和 "width"（如 160）');
       }
-      const sheetName = str('sheetName', 'sheet');
-      return { op: 'set_column_width', ...(sheetName ? { sheetName } : {}), range, width };
+      const sheetName = sheetAlias();
+      return { op: 'set_column_width', ...(sheetName ? { sheetName } : {}), range: normalizeA1Ref(range), width };
     }
 
     case 'set_row_height': {
@@ -1387,7 +1877,7 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
       if (startRow === undefined || height === undefined) {
         throw new Error('set_row_height 需要 "startRow"（1-based）和 "height"（如 32）');
       }
-      const sheetName = str('sheetName', 'sheet');
+      const sheetName = sheetAlias();
       return {
         op: 'set_row_height',
         ...(sheetName ? { sheetName } : {}),
@@ -1398,7 +1888,7 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
     }
 
     case 'set_freeze': {
-      const sheetName = str('sheetName', 'sheet');
+      const sheetName = sheetAlias();
       let rows = num('rows', 'freezeRows', 'ySplit', 'row');
       let cols = num('cols', 'freezeCols', 'xSplit', 'col');
       const cellRef = str('cell', 'atCell');
@@ -1419,14 +1909,14 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
     }
 
     case 'create_sheet': {
-      const name = str('name', 'sheetName', 'title', 'newName');
+      const name = str('name', 'sheetName', 'title', 'newName', 'tabName', 'worksheet', 'worksheetName', 'sheet_name');
       if (!name) throw new Error('create_sheet 缺少工作表名 "name"（例如 "财务摘要"）');
       const index = num('index');
       return { op: 'create_sheet', name, ...(index !== undefined ? { index } : {}) };
     }
 
     case 'rename_sheet': {
-      const sheetName = str('sheetName', 'oldName', 'fromName', 'sheet') ?? '';
+      const sheetName = str('sheetName', 'oldName', 'fromName', 'sheet', 'sheetId', 'sheet_id', 'sheet_name', 'tabName', 'worksheet', 'worksheetName') ?? '';
       const newName = str('newName', 'name', 'toName', 'title');
       if (!newName) {
         throw new Error('rename_sheet 缺少新工作表名 "newName"（例如 "利润表2026"）');
@@ -1435,7 +1925,7 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
     }
 
     case 'delete_sheet': {
-      const sheetName = str('sheetName', 'name', 'sheet');
+      const sheetName = str('sheetName', 'name', 'sheet', 'sheetId', 'sheet_id', 'sheet_name', 'tabName', 'worksheet', 'worksheetName');
       if (!sheetName) throw new Error('delete_sheet 缺少 "sheetName"');
       return { op: 'delete_sheet', sheetName };
     }
@@ -1446,13 +1936,13 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
       if (!range || !sortByCol) {
         throw new Error('sort_range 需要 "range"（如 "A1:E20"）和 "sortByCol"（如 "C"）');
       }
-      const sheetName = str('sheetName', 'sheet');
+      const sheetName = sheetAlias();
       const order = r.order === 'desc' ? 'desc' : 'asc';
       return {
         op: 'sort_range',
         ...(sheetName ? { sheetName } : {}),
-        range,
-        sortByCol,
+        range: normalizeA1Ref(range),
+        sortByCol: normalizeA1Ref(sortByCol),
         order,
         hasHeader: r.hasHeader !== false,
       };
@@ -1461,28 +1951,28 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
     case 'deduplicate_rows': {
       const range = str('range', 'targetRange');
       if (!range) throw new Error('deduplicate_rows 需要 "range"（如 "A1:E20"）');
-      const sheetName = str('sheetName', 'sheet');
+      const sheetName = sheetAlias();
       const keyCols = Array.isArray(r.keyCols)
-        ? r.keyCols.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+        ? r.keyCols.filter((k): k is string => typeof k === 'string' && k.trim().length > 0).map(normalizeA1Ref)
         : undefined;
       return {
         op: 'deduplicate_rows',
         ...(sheetName ? { sheetName } : {}),
-        range,
+        range: normalizeA1Ref(range),
         ...(keyCols && keyCols.length > 0 ? { keyCols } : {}),
         hasHeader: r.hasHeader !== false,
       };
     }
 
     case 'create_summary_sheet': {
-      const sourceSheetName = str('sourceSheetName', 'sheetName', 'sourceSheet');
+      const sourceSheetName = str('sourceSheetName', 'sheetName', 'sourceSheet', 'sheet', 'sheet_name', 'worksheet', 'worksheetName');
       const targetSheetName = str('targetSheetName', 'name', 'targetSheet') ?? '智能汇总';
       const groupByCol = str('groupByCol', 'groupCol', 'groupBy');
       const rawValCols = r.valueCols ?? r.sumCols ?? r.metricsCols;
       const valueCols = Array.isArray(rawValCols)
-        ? rawValCols.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+        ? rawValCols.filter((c): c is string => typeof c === 'string' && c.trim().length > 0).map(normalizeA1Ref)
         : typeof rawValCols === 'string' && rawValCols.trim()
-          ? [rawValCols.trim()]
+          ? [normalizeA1Ref(rawValCols)]
           : [];
       if (!groupByCol || valueCols.length === 0) {
         throw new Error('create_summary_sheet 需要 "groupByCol"（如 "A"）和 "valueCols"（如 ["C","D"]）');
@@ -1494,7 +1984,7 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
         op: 'create_summary_sheet',
         ...(sourceSheetName ? { sourceSheetName } : {}),
         targetSheetName,
-        groupByCol,
+        groupByCol: normalizeA1Ref(groupByCol),
         valueCols,
         aggregation: agg,
         ...(headerRow !== undefined ? { headerRow } : {}),
@@ -1502,12 +1992,14 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
     }
 
     case 'add_chart': {
-      const sheetName = str('sheetName', 'sheet');
-      const chartType = normalizeChartType(r.chartType ?? r.type ?? r.kind);
+      const sheetName = sheetAlias();
+      const chartType = normalizeChartType(r.chartType ?? r.kind ?? (typeIsOp ? undefined : r.type));
       const title = str('title', 'name', 'chartTitle') ?? '数据图表';
       const subtitle = str('subtitle');
-      const dataRange = str('dataRange', 'range', 'sourceRange');
-      const categoriesRange = str('categoriesRange', 'xRange', 'labelsRange', 'categories');
+      const rawDataRange = str('dataRange', 'range', 'sourceRange');
+      const dataRange = rawDataRange ? normalizeA1Ref(rawDataRange) : undefined;
+      const rawCatRange = str('categoriesRange', 'xRange', 'labelsRange', 'categories');
+      const categoriesRange = rawCatRange ? normalizeA1Ref(rawCatRange) : undefined;
       const series = normalizeChartSeriesList(r.series);
       if (!dataRange && (!series || series.length === 0)) {
         throw new Error('add_chart 需要提供 "dataRange"（如 "A4:D12"）或 "series"（包含 valuesRange 的系列数组）');
@@ -1549,7 +2041,7 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
         ...(dataRange ? { dataRange } : {}),
         ...(categoriesRange ? { categoriesRange } : {}),
         ...(series ? { series } : {}),
-        ...(anchorCell ? { anchorCell } : {}),
+        ...(anchorCell ? { anchorCell: normalizeA1Ref(anchorCell) } : {}),
         ...(anchorRow !== undefined ? { anchorRow } : {}),
         ...(anchorCol !== undefined ? { anchorCol } : {}),
         ...(colSpan !== undefined ? { colSpan } : {}),
@@ -1570,14 +2062,16 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
     case 'update_chart': {
       const chartId = str('chartId', 'id');
       const titleMatch = str('titleMatch', 'matchTitle');
-      const sheetName = str('sheetName', 'sheet');
+      const sheetName = sheetAlias();
       const chartType = r.chartType !== undefined || r.type !== undefined
         ? normalizeChartType(r.chartType ?? r.type)
         : undefined;
       const title = str('title', 'newTitle');
       const subtitle = str('subtitle');
-      const dataRange = str('dataRange', 'range');
-      const categoriesRange = str('categoriesRange', 'xRange');
+      const rawDataRange = str('dataRange', 'range');
+      const dataRange = rawDataRange ? normalizeA1Ref(rawDataRange) : undefined;
+      const rawCatRange = str('categoriesRange', 'xRange');
+      const categoriesRange = rawCatRange ? normalizeA1Ref(rawCatRange) : undefined;
       const series = normalizeChartSeriesList(r.series);
       const anchorCell = str('anchorCell', 'positionCell', 'cell');
       let anchorRow = num('anchorRow');
@@ -1618,7 +2112,7 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
         ...(dataRange ? { dataRange } : {}),
         ...(categoriesRange ? { categoriesRange } : {}),
         ...(series ? { series } : {}),
-        ...(anchorCell ? { anchorCell } : {}),
+        ...(anchorCell ? { anchorCell: normalizeA1Ref(anchorCell) } : {}),
         ...(anchorRow !== undefined ? { anchorRow } : {}),
         ...(anchorCol !== undefined ? { anchorCol } : {}),
         ...(colSpan !== undefined ? { colSpan } : {}),
@@ -1639,7 +2133,7 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
     case 'delete_chart': {
       const chartId = str('chartId', 'id');
       const titleMatch = str('titleMatch', 'title', 'matchTitle');
-      const sheetName = str('sheetName', 'sheet');
+      const sheetName = sheetAlias();
       if (!chartId && !titleMatch) {
         throw new Error('delete_chart 需要提供 "chartId" 或 "titleMatch"');
       }
@@ -1652,20 +2146,21 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
     }
 
     case 'auto_fit': {
-      const sheetName = str('sheetName', 'sheet');
-      const range = str('range');
+      const sheetName = sheetAlias();
+      const rawRange = str('range');
       return {
         op: 'auto_fit',
         ...(sheetName ? { sheetName } : {}),
-        ...(range ? { range } : {}),
+        ...(rawRange ? { range: normalizeA1Ref(rawRange) } : {}),
         ...(r.columns !== undefined ? { columns: Boolean(r.columns) } : {}),
         ...(r.rows !== undefined ? { rows: Boolean(r.rows) } : {}),
       };
     }
 
     case 'set_filter': {
-      const sheetName = str('sheetName', 'sheet');
-      const range = str('range', 'targetRange');
+      const sheetName = sheetAlias();
+      const rawRange = str('range', 'targetRange');
+      const range = rawRange ? normalizeA1Ref(rawRange) : undefined;
       const clear = Boolean(r.clear) || !range;
       return {
         op: 'set_filter',
@@ -1676,10 +2171,10 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
     }
 
     case 'add_conditional_format': {
-      const sheetName = str('sheetName', 'sheet');
+      const sheetName = sheetAlias();
       const range = str('range', 'targetRange');
       if (!range) throw new Error('add_conditional_format 缺少 "range"（如 "B5:E25"）');
-      const rawType = String(r.ruleType ?? r.type ?? 'dataBar').trim();
+      const rawType = String(r.ruleType ?? (typeIsOp ? undefined : r.type) ?? 'dataBar').trim();
       const validTypes = new Set([
         'dataBar',
         'colorScale',
@@ -1706,12 +2201,12 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
       return {
         op: 'add_conditional_format',
         ...(sheetName ? { sheetName } : {}),
-        range,
+        range: normalizeA1Ref(range),
         ruleType,
         ...(value !== undefined ? { value } : {}),
         ...(value2 !== undefined ? { value2 } : {}),
-        ...(str('bgColor') ? { bgColor: str('bgColor') } : {}),
-        ...(str('textColor') ? { textColor: str('textColor') } : {}),
+        ...(str('bgColor', 'backgroundColor') ? { bgColor: str('bgColor', 'backgroundColor') } : {}),
+        ...(str('textColor', 'color') ? { textColor: str('textColor', 'color') } : {}),
         ...(str('positiveColor') ? { positiveColor: str('positiveColor') } : {}),
         ...(str('negativeColor') ? { negativeColor: str('negativeColor') } : {}),
         ...(str('minColor') ? { minColor: str('minColor') } : {}),
@@ -1721,20 +2216,100 @@ export function normalizeSheetOperation(rawOp: unknown): SheetToolOperation {
     }
 
     case 'set_cell_note': {
-      const sheetName = str('sheetName', 'sheet');
+      const sheetName = sheetAlias();
       const cell = str('cell', 'ref', 'startCell');
       if (!cell) throw new Error('set_cell_note 缺少单元格坐标 "cell"（如 "D30"）');
-      const note = typeof r.note === 'string' ? r.note : typeof r.comment === 'string' ? r.comment : '';
+      const note = typeof r.note === 'string' ? r.note : typeof r.comment === 'string' ? r.comment : typeof r.text === 'string' ? r.text : '';
       return {
         op: 'set_cell_note',
         ...(sheetName ? { sheetName } : {}),
-        cell,
+        cell: normalizeA1Ref(cell),
         note,
       };
     }
 
+    case 'create_styled_table': {
+      const sheetName = sheetAlias();
+      const rawStart = str('startCell', 'cell', 'range');
+      const startCell = rawStart ? formatA1Cell(parseA1Range(rawStart).startRow, parseA1Range(rawStart).startCol) : undefined;
+      const rawHeaders = r.headers ?? r.columns;
+      const headers = Array.isArray(rawHeaders) ? rawHeaders.map((h) => String(h ?? '')) : [];
+      if (headers.length === 0) {
+        throw new Error('create_styled_table 缺少非空表头数组 "headers"');
+      }
+      const rawRows = r.rows ?? r.data ?? r.values;
+      const rows = Array.isArray(rawRows)
+        ? rawRows
+            .filter((row): row is unknown[] => Array.isArray(row))
+            .map((row) => row.map((v) => (v === undefined ? null : (v as string | number | boolean | null))))
+        : [];
+      const rawTheme = str('theme');
+      const theme =
+        rawTheme === 'emerald' || rawTheme === 'slate' || rawTheme === 'business'
+          ? rawTheme
+          : undefined;
+      const numberFormats =
+        r.numberFormats && typeof r.numberFormats === 'object' && !Array.isArray(r.numberFormats)
+          ? Object.fromEntries(
+              Object.entries(r.numberFormats as Record<string, unknown>)
+                .filter(([, v]) => typeof v === 'string' && v.trim())
+                .map(([k, v]) => [k, String(v).trim()]),
+            )
+          : undefined;
+      return {
+        op: 'create_styled_table',
+        ...(sheetName ? { sheetName } : {}),
+        ...(startCell ? { startCell } : {}),
+        headers,
+        rows,
+        ...(r.totalRow !== undefined ? { totalRow: Boolean(r.totalRow) } : {}),
+        ...(str('totalLabel') ? { totalLabel: str('totalLabel') } : {}),
+        ...(numberFormats && Object.keys(numberFormats).length > 0 ? { numberFormats } : {}),
+        ...(theme ? { theme } : {}),
+        ...(r.freezeHeader !== undefined ? { freezeHeader: Boolean(r.freezeHeader) } : {}),
+        ...(r.autoFit !== undefined ? { autoFit: Boolean(r.autoFit) } : {}),
+      };
+    }
+
+    case 'add_total_row': {
+      const sheetName = sheetAlias();
+      const label = str('label', 'totalLabel', 'title');
+      const startRow = num('startRow');
+      const endRow = num('endRow');
+      return {
+        op: 'add_total_row',
+        ...(sheetName ? { sheetName } : {}),
+        ...(label ? { label } : {}),
+        ...(startRow !== undefined ? { startRow } : {}),
+        ...(endRow !== undefined ? { endRow } : {}),
+      };
+    }
+
+    case 'add_calculated_column': {
+      const sheetName = sheetAlias();
+      const header = str('header', 'title', 'name', 'columnName');
+      const formula = str('formula', 'expression');
+      if (!header || !formula) {
+        throw new Error('add_calculated_column 需要 "header"（列名）和 "formula"（首行公式，如 "=C2*D2"）');
+      }
+      const rawCol = str('col', 'column', 'targetCol');
+      const startRow = num('startRow');
+      const endRow = num('endRow');
+      const numberFormat = str('numberFormat', 'numFmt', 'format');
+      return {
+        op: 'add_calculated_column',
+        ...(sheetName ? { sheetName } : {}),
+        header,
+        formula,
+        ...(rawCol ? { col: normalizeA1Ref(rawCol) } : {}),
+        ...(startRow !== undefined ? { startRow } : {}),
+        ...(endRow !== undefined ? { endRow } : {}),
+        ...(numberFormat ? { numberFormat } : {}),
+      };
+    }
+
     default:
-      throw new Error(`不支持的表格操作 op="${op}"`);
+      throw new Error(`不支持的表格操作 op="${rawOpName}"`);
   }
 }
 
@@ -1799,11 +2374,11 @@ function executeSheetOpsInternal(
               let next: SheetCellData | null;
               if (raw === null || raw === undefined || raw === '') {
                 next = prev?.s ? { s: prev.s } : null;
-              } else if (typeof raw === 'string' && raw.trim().startsWith('=')) {
+              } else if (typeof raw === 'string' && (raw.trim().startsWith('=') || raw.trim().startsWith('＝'))) {
                 const knownSheetNames = wb.sheetOrder
                   .map((id) => wb.sheets[id]?.name)
                   .filter((n): n is string => Boolean(n));
-                const formula = sanitizeExcelFormulaSheetRefs(raw.trim(), knownSheetNames);
+                const formula = normalizeExcelFormula(raw.trim(), knownSheetNames);
                 const err = validateFormulaSyntaxBasic(formula);
                 if (err) throw new Error(err);
                 next = {
@@ -1838,7 +2413,7 @@ function executeSheetOpsInternal(
           const knownSheetNames = wb.sheetOrder
             .map((id) => wb.sheets[id]?.name)
             .filter((n): n is string => Boolean(n));
-          const baseFormula = sanitizeExcelFormulaSheetRefs(
+          const baseFormula = normalizeExcelFormula(
             (op.formula?.trim() || existingFormula?.trim() || '').trim(),
             knownSheetNames,
           );
@@ -2342,11 +2917,35 @@ function executeSheetOpsInternal(
 
         case 'add_chart': {
           const sheet = resolveSheetFromSnapshot(wb, op.sheetName);
-          // Validate A1 ranges so broken chart references are caught at dry-run
-          if (op.dataRange) parseA1Range(op.dataRange);
-          if (op.categoriesRange) parseA1Range(op.categoriesRange);
+          const countPopulatedInRange = (rangeStr: string, requirePopulated: boolean) => {
+            const parsed = parseA1Range(rangeStr);
+            const targetSheet = resolveSheetFromSnapshot(wb, parsed.sheetName ?? sheet.name);
+            if (!requirePopulated) return;
+            let populated = 0;
+            for (let r = parsed.startRow; r <= parsed.endRow; r++) {
+              const rowObj = targetSheet.cellData[r];
+              if (!rowObj) continue;
+              for (let c = parsed.startCol; c <= parsed.endCol; c++) {
+                const cell = rowObj[c];
+                if (!cell) continue;
+                if (extractCellDisplayValue(cell) !== null || (typeof cell.f === 'string' && cell.f.trim())) {
+                  populated++;
+                  break;
+                }
+              }
+              if (populated > 0) break;
+            }
+            if (populated === 0) {
+              throw new Error(
+                `add_chart 数据范围「${rangeStr}」在工作表「${targetSheet.name}」中完全为空，请先写入有效数据或核对坐标范围`,
+              );
+            }
+          };
+          // Validate A1 ranges, sheet existence, and non-empty data cells so broken charts are caught at dry-run
+          if (op.dataRange) countPopulatedInRange(op.dataRange, true);
+          if (op.categoriesRange) countPopulatedInRange(op.categoriesRange, false);
           if (op.series) {
-            for (const s of op.series) parseA1Range(s.valuesRange);
+            for (const s of op.series) countPopulatedInRange(s.valuesRange, true);
           }
           const existingOnSheet = (wb.charts ?? []).filter((c) => c.sheetId === sheet.id);
           const smart = computeSmartChartAnchor(sheet, existingOnSheet, {
@@ -2619,6 +3218,400 @@ function executeSheetOpsInternal(
           break;
         }
 
+        case 'create_styled_table': {
+          const parsedStart = op.startCell ? parseA1Cell(op.startCell) : { row: 0, col: 0, sheetName: undefined };
+          const sheet = resolveSheetFromSnapshot(wb, parsedStart.sheetName ?? op.sheetName);
+          if (!Array.isArray(op.headers) || op.headers.length === 0) {
+            throw new Error('create_styled_table 需要非空 headers');
+          }
+          const themeMap = {
+            business: {
+              headerBg: '#1E3A8A',
+              headerText: '#FFFFFF',
+              stripeBg: '#F8FAFC',
+              totalBg: '#EFF6FF',
+              totalText: '#1E3A8A',
+              border: '#CBD5E1',
+            },
+            emerald: {
+              headerBg: '#065F46',
+              headerText: '#FFFFFF',
+              stripeBg: '#F0FDF4',
+              totalBg: '#ECFDF5',
+              totalText: '#065F46',
+              border: '#A7F3D0',
+            },
+            slate: {
+              headerBg: '#1E293B',
+              headerText: '#FFFFFF',
+              stripeBg: '#F8FAFC',
+              totalBg: '#F1F5F9',
+              totalText: '#0F172A',
+              border: '#CBD5E1',
+            },
+          } as const;
+          const theme = themeMap[op.theme ?? 'business'];
+          const knownSheetNames = wb.sheetOrder
+            .map((id) => wb.sheets[id]?.name)
+            .filter((n): n is string => Boolean(n));
+          const colCount = Math.max(op.headers.length, ...op.rows.map((row) => (Array.isArray(row) ? row.length : 0)));
+          const newStyles: Record<string, Record<string, unknown>> = {};
+          const registerStyle = (patch: SheetCellStylePatch): string => {
+            const compiled = compileStylePatchToUniver(undefined, patch);
+            const id = hashStyleObj(compiled);
+            newStyles[id] = compiled;
+            return id;
+          };
+
+          const headerStyleId = registerStyle({
+            bold: true,
+            bgColor: theme.headerBg,
+            textColor: theme.headerText,
+            align: 'center',
+            verticalAlign: 'middle',
+            border: 'thin',
+            borderColor: theme.border,
+          });
+
+          const resolveColNumFmt = (cOff: number): string | undefined => {
+            if (!op.numberFormats) return undefined;
+            const colLetter = colIndexToLetters(parsedStart.col + cOff);
+            const headerLabel = op.headers[cOff] ?? '';
+            return (
+              op.numberFormats[colLetter] ??
+              op.numberFormats[colLetter.toLowerCase()] ??
+              (headerLabel ? op.numberFormats[headerLabel] : undefined)
+            );
+          };
+
+          const updates: Array<{ row: number; col: number; cell: SheetCellData }> = [];
+          const colNumericCounts = new Array<number>(colCount).fill(0);
+          const colTextCounts = new Array<number>(colCount).fill(0);
+
+          for (let cOff = 0; cOff < colCount; cOff++) {
+            const r = parsedStart.row;
+            const c = parsedStart.col + cOff;
+            const prev = sheet.cellData[r]?.[c];
+            const next: SheetCellData = { v: op.headers[cOff] ?? `列 ${cOff + 1}`, t: 1, s: headerStyleId };
+            updates.push({ row: r, col: c, cell: next });
+            recordDiff(sheet.name, r, c, prev, next);
+          }
+
+          for (let rOff = 0; rOff < op.rows.length; rOff++) {
+            const rowArr = Array.isArray(op.rows[rOff]) ? op.rows[rOff] : [];
+            const r = parsedStart.row + 1 + rOff;
+            const isStripe = rOff % 2 === 1;
+            for (let cOff = 0; cOff < colCount; cOff++) {
+              const c = parsedStart.col + cOff;
+              const raw = rowArr[cOff];
+              const prev = sheet.cellData[r]?.[c];
+              const numFmt = resolveColNumFmt(cOff);
+              const isFormula = typeof raw === 'string' && (raw.trim().startsWith('=') || raw.trim().startsWith('＝'));
+              const isNum = typeof raw === 'number' && Number.isFinite(raw);
+              if (isNum || isFormula) colNumericCounts[cOff]++;
+              else if (raw !== null && raw !== undefined && String(raw).trim() !== '') colTextCounts[cOff]++;
+
+              const cellStyleId = registerStyle({
+                ...(isStripe ? { bgColor: theme.stripeBg } : {}),
+                align: cOff === 0 ? 'left' : isNum || isFormula ? 'right' : 'left',
+                verticalAlign: 'middle',
+                border: 'thin',
+                borderColor: theme.border,
+                ...(numFmt ? { numberFormat: numFmt } : {}),
+              });
+
+              let next: SheetCellData;
+              if (raw === null || raw === undefined || raw === '') {
+                next = { s: cellStyleId };
+              } else if (isFormula) {
+                const formula = normalizeExcelFormula(raw.trim(), knownSheetNames);
+                const err = validateFormulaSyntaxBasic(formula);
+                if (err) throw new Error(err);
+                next = { f: formula, s: cellStyleId };
+              } else {
+                next = {
+                  v: raw,
+                  t: typeof raw === 'number' ? 2 : typeof raw === 'boolean' ? 3 : 1,
+                  s: cellStyleId,
+                };
+              }
+              updates.push({ row: r, col: c, cell: next });
+              recordDiff(sheet.name, r, c, prev, next);
+            }
+          }
+
+          let lastRow = parsedStart.row + op.rows.length;
+          if (op.totalRow && op.rows.length > 0) {
+            const totalR = parsedStart.row + 1 + op.rows.length;
+            lastRow = totalR;
+            const dataStart1 = parsedStart.row + 2;
+            const dataEnd1 = parsedStart.row + 1 + op.rows.length;
+            for (let cOff = 0; cOff < colCount; cOff++) {
+              const c = parsedStart.col + cOff;
+              const prev = sheet.cellData[totalR]?.[c];
+              const numFmt = resolveColNumFmt(cOff);
+              const totalStyleId = registerStyle({
+                bold: true,
+                bgColor: theme.totalBg,
+                textColor: theme.totalText,
+                align: cOff === 0 ? 'left' : 'right',
+                verticalAlign: 'middle',
+                border: 'thin',
+                borderColor: theme.border,
+                ...(numFmt ? { numberFormat: numFmt } : {}),
+              });
+              let next: SheetCellData;
+              if (cOff === 0) {
+                next = { v: op.totalLabel?.trim() || '合计', t: 1, s: totalStyleId };
+              } else if (colNumericCounts[cOff] > 0 && colNumericCounts[cOff] >= colTextCounts[cOff]) {
+                const colL = colIndexToLetters(c);
+                next = { f: `=SUM(${colL}${dataStart1}:${colL}${dataEnd1})`, s: totalStyleId };
+              } else {
+                next = { s: totalStyleId };
+              }
+              updates.push({ row: totalR, col: c, cell: next });
+              recordDiff(sheet.name, totalR, c, prev, next);
+            }
+          }
+
+          model.upsertStyles(newStyles, origin);
+          model.setRangeCells(sheet.id, updates, origin);
+          model.setRowData(sheet.id, [{ row: parsedStart.row, data: { h: 30 } }], origin);
+          if (op.freezeHeader !== false && parsedStart.row <= 5) {
+            model.setFreeze(
+              sheet.id,
+              { xSplit: 0, ySplit: parsedStart.row + 1, startRow: parsedStart.row + 1, startColumn: 0 },
+              origin,
+            );
+          }
+          if (op.autoFit !== false) {
+            const refreshedWb = model.toWorkbookSnapshot();
+            const refreshedSheet = refreshedWb.sheets[sheet.id];
+            if (refreshedSheet) {
+              const fit = computeSheetAutoFit(refreshedSheet, refreshedWb.styles, {
+                range: {
+                  startRow: parsedStart.row,
+                  startCol: parsedStart.col,
+                  endRow: lastRow,
+                  endCol: parsedStart.col + colCount - 1,
+                },
+                columns: true,
+                rows: true,
+              });
+              if (fit.colUpdates.length > 0) model.setColumnData(sheet.id, fit.colUpdates, origin);
+              if (fit.rowUpdates.length > 0) model.setRowData(sheet.id, fit.rowUpdates, origin);
+            }
+          }
+          const rangeStr = `${sheet.name}!${formatA1Range(parsedStart.row, parsedStart.col, lastRow, parsedStart.col + colCount - 1)}`;
+          affectedRanges.push(rangeStr);
+          summaryLines.push(
+            `一键生成格式化数据表 ${rangeStr}（${op.rows.length} 行数据${op.totalRow ? ' + 动态合计行' : ''}，主题 ${op.theme ?? 'business'}）`,
+          );
+          break;
+        }
+
+        case 'add_total_row': {
+          const sheet = resolveSheetFromSnapshot(wb, op.sheetName);
+          const bounds = getSheetBounds(sheet);
+          if (bounds.usedRows < 2 || bounds.usedCols < 1) {
+            throw new Error(`工作表「${sheet.name}」数据不足，无法添加合计行`);
+          }
+          let detectedHeaderRow = 0;
+          for (let r = 0; r < Math.min(5, bounds.usedRows); r++) {
+            const rowCells = sheet.cellData[r];
+            if (!rowCells) continue;
+            const nonEmpty = Object.values(rowCells).filter((c) => extractCellDisplayValue(c) !== null).length;
+            if (nonEmpty >= 2) {
+              detectedHeaderRow = r;
+              break;
+            }
+          }
+          const startRow1 = op.startRow ? Math.max(1, Math.floor(op.startRow)) : detectedHeaderRow + 2;
+          const endRow1 = op.endRow ? Math.max(startRow1, Math.floor(op.endRow)) : Math.max(startRow1, bounds.usedRows);
+          const targetRow = endRow1; // 0-based row right below endRow1
+
+          let firstCol = bounds.usedCols;
+          let lastCol = -1;
+          for (let r = startRow1 - 1; r <= endRow1 - 1; r++) {
+            const rowObj = sheet.cellData[r];
+            if (!rowObj) continue;
+            for (const cKey of Object.keys(rowObj)) {
+              const c = Number(cKey);
+              if (!Number.isInteger(c) || c < 0) continue;
+              const cell = rowObj[c];
+              if (extractCellDisplayValue(cell) !== null || (typeof cell.f === 'string' && cell.f.trim())) {
+                if (c < firstCol) firstCol = c;
+                if (c > lastCol) lastCol = c;
+              }
+            }
+          }
+          if (lastCol < firstCol) {
+            throw new Error(`工作表「${sheet.name}」第 ${startRow1}-${endRow1} 行范围内没有有效数据`);
+          }
+
+          const styleDict = wb.styles ?? {};
+          const newStyles: Record<string, Record<string, unknown>> = {};
+          const updates: Array<{ row: number; col: number; cell: SheetCellData }> = [];
+          const label = op.label?.trim() || '合计';
+          let sumColsAdded = 0;
+
+          for (let c = firstCol; c <= lastCol; c++) {
+            let numOrFormula = 0;
+            let plainText = 0;
+            let sampleNumFmt: string | undefined;
+            for (let r = startRow1 - 1; r <= endRow1 - 1; r++) {
+              const cell = sheet.cellData[r]?.[c];
+              if (!cell) continue;
+              if (typeof cell.s === 'string' && !sampleNumFmt) {
+                const st = styleDict[cell.s] as { n?: { pattern?: string } } | undefined;
+                if (st?.n?.pattern) sampleNumFmt = st.n.pattern;
+              }
+              const val = extractCellDisplayValue(cell);
+              const hasF = typeof cell.f === 'string' && cell.f.trim().length > 0;
+              if (typeof val === 'number' || hasF) numOrFormula++;
+              else if (val !== null && String(val).trim() !== '') plainText++;
+            }
+
+            const compiled = compileStylePatchToUniver(undefined, {
+              bold: true,
+              bgColor: '#EFF6FF',
+              textColor: '#1E3A8A',
+              align: c === firstCol ? 'left' : 'right',
+              verticalAlign: 'middle',
+              border: 'thin',
+              borderColor: '#CBD5E1',
+              ...(sampleNumFmt ? { numberFormat: sampleNumFmt } : {}),
+            });
+            const styleId = hashStyleObj(compiled);
+            newStyles[styleId] = compiled;
+            const prev = sheet.cellData[targetRow]?.[c];
+
+            let next: SheetCellData;
+            if (c === firstCol) {
+              next = { v: label, t: 1, s: styleId };
+            } else if (numOrFormula > 0 && numOrFormula >= plainText) {
+              const colL = colIndexToLetters(c);
+              next = { f: `=SUM(${colL}${startRow1}:${colL}${endRow1})`, s: styleId };
+              sumColsAdded++;
+            } else {
+              next = { s: styleId };
+            }
+            updates.push({ row: targetRow, col: c, cell: next });
+            recordDiff(sheet.name, targetRow, c, prev, next);
+          }
+
+          model.upsertStyles(newStyles, origin);
+          model.setRangeCells(sheet.id, updates, origin);
+          const rangeStr = `${sheet.name}!${formatA1Range(targetRow, firstCol, targetRow, lastCol)}`;
+          affectedRanges.push(rangeStr);
+          summaryLines.push(`在 ${rangeStr} 自动添加「${label}」动态汇总行（${sumColsAdded} 列 SUM 活公式）`);
+          break;
+        }
+
+        case 'add_calculated_column': {
+          const sheet = resolveSheetFromSnapshot(wb, op.sheetName);
+          const bounds = getSheetBounds(sheet);
+          let headerRow = 0;
+          if (op.startRow !== undefined) {
+            headerRow = Math.max(0, Math.floor(op.startRow) - 2);
+          } else {
+            for (let r = 0; r < Math.min(5, bounds.usedRows); r++) {
+              const rowCells = sheet.cellData[r];
+              if (!rowCells) continue;
+              const nonEmpty = Object.values(rowCells).filter((c) => extractCellDisplayValue(c) !== null).length;
+              if (nonEmpty >= 2) {
+                headerRow = r;
+                break;
+              }
+            }
+          }
+          const dataStart1 = op.startRow ? Math.max(1, Math.floor(op.startRow)) : headerRow + 2;
+          const dataEnd1 = op.endRow ? Math.max(dataStart1, Math.floor(op.endRow)) : Math.max(dataStart1, bounds.usedRows);
+          const targetCol = op.col ? colLettersToIndex(op.col) : Math.max(0, bounds.usedCols);
+          const knownSheetNames = wb.sheetOrder
+            .map((id) => wb.sheets[id]?.name)
+            .filter((n): n is string => Boolean(n));
+          const baseFormula = normalizeExcelFormula(op.formula.trim(), knownSheetNames);
+          if (!baseFormula.startsWith('=')) {
+            throw new Error(`add_calculated_column 公式必须以 "=" 开头: "${op.formula}"`);
+          }
+          const syntaxErr = validateFormulaSyntaxBasic(baseFormula);
+          if (syntaxErr) throw new Error(syntaxErr);
+
+          const styleDict = wb.styles ?? {};
+          const newStyles: Record<string, Record<string, unknown>> = {};
+          const adjHeaderCell = targetCol > 0 ? sheet.cellData[headerRow]?.[targetCol - 1] : undefined;
+          let headerStyleId: string;
+          if (typeof adjHeaderCell?.s === 'string' && styleDict[adjHeaderCell.s]) {
+            headerStyleId = adjHeaderCell.s;
+          } else {
+            const compiled = compileStylePatchToUniver(undefined, {
+              bold: true,
+              bgColor: '#EFF6FF',
+              textColor: '#1E3A8A',
+              align: 'center',
+              verticalAlign: 'middle',
+              border: 'thin',
+              borderColor: '#CBD5E1',
+            });
+            headerStyleId = hashStyleObj(compiled);
+            newStyles[headerStyleId] = compiled;
+          }
+
+          let dataStyleId: string | undefined;
+          if (op.numberFormat) {
+            const compiled = compileStylePatchToUniver(undefined, {
+              align: 'right',
+              numberFormat: op.numberFormat,
+              border: 'thin',
+              borderColor: '#CBD5E1',
+            });
+            dataStyleId = hashStyleObj(compiled);
+            newStyles[dataStyleId] = compiled;
+          }
+
+          const updates: Array<{ row: number; col: number; cell: SheetCellData }> = [];
+          const prevHeader = sheet.cellData[headerRow]?.[targetCol];
+          const nextHeader: SheetCellData = { v: op.header.trim(), t: 1, s: headerStyleId };
+          updates.push({ row: headerRow, col: targetCol, cell: nextHeader });
+          recordDiff(sheet.name, headerRow, targetCol, prevHeader, nextHeader);
+
+          for (let r1 = dataStart1; r1 <= dataEnd1; r1++) {
+            const r = r1 - 1;
+            const shifted = shiftFormulaReferences(baseFormula, r1 - dataStart1, 0);
+            const prev = sheet.cellData[r]?.[targetCol];
+            const styleToUse = dataStyleId ?? (typeof prev?.s === 'string' ? prev.s : undefined);
+            const next: SheetCellData = {
+              ...(styleToUse ? { s: styleToUse } : {}),
+              f: shifted,
+            };
+            updates.push({ row: r, col: targetCol, cell: next });
+            recordDiff(sheet.name, r, targetCol, prev, next);
+          }
+
+          if (Object.keys(newStyles).length > 0) model.upsertStyles(newStyles, origin);
+          model.setRangeCells(sheet.id, updates, origin);
+
+          const refreshedWb = model.toWorkbookSnapshot();
+          const refreshedSheet = refreshedWb.sheets[sheet.id];
+          if (refreshedSheet) {
+            const fit = computeSheetAutoFit(refreshedSheet, refreshedWb.styles, {
+              range: { startRow: headerRow, startCol: targetCol, endRow: dataEnd1 - 1, endCol: targetCol },
+              columns: true,
+              rows: false,
+            });
+            if (fit.colUpdates.length > 0) model.setColumnData(sheet.id, fit.colUpdates, origin);
+          }
+
+          const colL = colIndexToLetters(targetCol);
+          const rangeStr = `${sheet.name}!${colL}${headerRow + 1}:${colL}${dataEnd1}`;
+          affectedRanges.push(rangeStr);
+          summaryLines.push(
+            `新增计算列「${op.header.trim()}」（${rangeStr}，首行公式 ${baseFormula}）`,
+          );
+          break;
+        }
+
         default: {
           throw new Error(`Unsupported sheet operation: ${String((op as Record<string, unknown>).op)}`);
         }
@@ -2626,26 +3619,64 @@ function executeSheetOpsInternal(
     }
   }, origin);
 
-  // Static Formula Pitfall Guard: detect `#VALUE!` trap where a formula returns a string placeholder
-  // like `IFERROR(..., "-")` and a downstream formula performs arithmetic on that cell!
+  // Static Formula & Data Integrity Guardrails
   const postWb = model.toWorkbookSnapshot();
+  const sheetByNameLower = new Map<string, SheetSnapshotView>();
+  const allSheetNames: string[] = [];
+  for (const sid of postWb.sheetOrder) {
+    const sh = postWb.sheets[sid];
+    if (sh) {
+      sheetByNameLower.set(sh.name.toLowerCase(), sh);
+      allSheetNames.push(sh.name);
+    }
+  }
+
+  const stripDoubleQuotedLiterals = (formula: string): string => {
+    let out = '';
+    let inQ = false;
+    for (let i = 0; i < formula.length; i++) {
+      const ch = formula[i];
+      if (ch === '"') {
+        if (inQ && formula[i + 1] === '"') {
+          i++;
+          continue;
+        }
+        inQ = !inQ;
+        out += ' ';
+        continue;
+      }
+      out += inQ ? ' ' : ch;
+    }
+    return out;
+  };
+
+  const missingSheetHits: string[] = [];
+  const circularHits: string[] = [];
+  const divZeroHits: string[] = [];
+  const staticTotalHits: string[] = [];
+
   for (const sid of postWb.sheetOrder) {
     const sh = postWb.sheets[sid];
     if (!sh) continue;
     const stringFallbackRefs = new Set<string>();
-    const formulas: Array<{ ref: string; formula: string }> = [];
+    const formulas: Array<{ r: number; c: number; ref: string; formula: string }> = [];
     for (const [rKey, cols] of Object.entries(sh.cellData)) {
       const r = Number(rKey);
+      if (!Number.isInteger(r) || r < 0) continue;
       for (const [cKey, cell] of Object.entries(cols)) {
+        const c = Number(cKey);
+        if (!Number.isInteger(c) || c < 0) continue;
         if (typeof cell.f !== 'string' || !cell.f.trim()) continue;
-        const ref = formatA1Cell(r, Number(cKey));
+        const ref = formatA1Cell(r, c);
         const f = cell.f.trim();
-        formulas.push({ ref, formula: f });
+        formulas.push({ r, c, ref, formula: f });
         if (/(?:IFERROR|IFNA|IF)\s*\([^)]*,\s*"[^"]*"\s*\)/i.test(f)) {
           stringFallbackRefs.add(ref);
         }
       }
     }
+
+    // 1. Existing `#VALUE!` trap guard
     if (stringFallbackRefs.size > 0) {
       const riskyDownstream: string[] = [];
       for (const { ref, formula } of formulas) {
@@ -2665,6 +3696,151 @@ function executeSheetOpsInternal(
         );
       }
     }
+
+    for (const { r, c, ref, formula } of formulas) {
+      const stripped = stripDoubleQuotedLiterals(formula);
+
+      // 2. Missing cross-sheet target (#REF!)
+      if (stripped.includes('!')) {
+        const sheetRefRe = /(?:'((?:[^']|'')+)'|(?<![A-Za-z0-9_'!])([A-Za-z0-9_\u4e00-\u9fff]+))!/g;
+        let sm: RegExpExecArray | null;
+        while ((sm = sheetRefRe.exec(stripped)) !== null) {
+          const targetSheetName = (sm[1] ? sm[1].replace(/''/g, "'") : sm[2] ?? '').trim();
+          if (targetSheetName && !sheetByNameLower.has(targetSheetName.toLowerCase())) {
+            if (missingSheetHits.length < 5) {
+              missingSheetHits.push(`${sh.name}!${ref} 引用了不存在的工作表「${targetSheetName}」`);
+            }
+          }
+        }
+      }
+
+      // 3. Circular self-reference (range or single-cell on same sheet)
+      let isCircular = false;
+      const rangeTokenRe =
+        /(?:(?:'((?:[^']|'')+)'|([A-Za-z0-9_\u4e00-\u9fff]+))!)?(\$?[A-Za-z]{1,3}\$?\d+\s*:\s*\$?[A-Za-z]{1,3}\$?\d+)/g;
+      let rm: RegExpExecArray | null;
+      while ((rm = rangeTokenRe.exec(stripped)) !== null) {
+        const refSheet = rm[1] ? rm[1].replace(/''/g, "'") : rm[2];
+        if (refSheet && refSheet.toLowerCase() !== sh.name.toLowerCase()) continue;
+        try {
+          const pr = parseA1Range(rm[3]);
+          if (r >= pr.startRow && r <= pr.endRow && c >= pr.startCol && c <= pr.endCol) {
+            isCircular = true;
+            break;
+          }
+        } catch {
+          // ignore unparseable range
+        }
+      }
+      if (!isCircular) {
+        const cellTokenRe =
+          /(?:(?:'((?:[^']|'')+)'|([A-Za-z0-9_\-\u4e00-\u9fff]+))!|(?<![A-Za-z0-9_:.$!]))(\$?[A-Za-z]{1,3}\$?\d+)(?![A-Za-z0-9_(:!])/g;
+        let cm: RegExpExecArray | null;
+        while ((cm = cellTokenRe.exec(stripped)) !== null) {
+          const refSheet = cm[1] ? cm[1].replace(/''/g, "'") : cm[2];
+          if (refSheet && refSheet.toLowerCase() !== sh.name.toLowerCase()) continue;
+          try {
+            const pc = parseA1Cell(cm[3]);
+            if (pc.row === r && pc.col === c) {
+              isCircular = true;
+              break;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (isCircular && circularHits.length < 5) {
+        circularHits.push(`${sh.name}!${ref} (${formula}) 引用了自身`);
+      }
+
+      // 4. Unprotected #DIV/0! (direct division by a zero/empty cell without IFERROR/IF)
+      if (stripped.includes('/') && !/\b(?:IFERROR|IFNA|IF)\s*\(/i.test(stripped)) {
+        const divRefRe =
+          /\/\s*(?:(?:'((?:[^']|'')+)'|([A-Za-z0-9_\u4e00-\u9fff]+))!)?(\$?[A-Za-z]{1,3}\$?\d+)(?![A-Za-z0-9_(:])/g;
+        let dm: RegExpExecArray | null;
+        while ((dm = divRefRe.exec(stripped)) !== null) {
+          const refSheetName = dm[1] ? dm[1].replace(/''/g, "'") : dm[2];
+          const targetSh = refSheetName ? sheetByNameLower.get(refSheetName.toLowerCase()) : sh;
+          if (!targetSh) continue;
+          try {
+            const pc = parseA1Cell(dm[3]);
+            const denomCell = targetSh.cellData[pc.row]?.[pc.col];
+            const denomHasFormula = typeof denomCell?.f === 'string' && denomCell.f.trim().length > 0;
+            const denomVal = extractCellDisplayValue(denomCell);
+            if (!denomHasFormula && (denomVal === 0 || denomVal === null || denomVal === '')) {
+              if (divZeroHits.length < 5) {
+                divZeroHits.push(
+                  `${sh.name}!${ref} (${formula}) 直接除以值为 0 或空的 ${refSheetName ? `${refSheetName}!` : ''}${dm[3]}`,
+                );
+              }
+              break;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    // 5. Hardcoded static totals in "合计"/"总计"/"小计"/"Total" rows when >= 2 numbers sit above
+    const totalRowRe = /^(?:合计|总计|小计|汇总|total|grand\s*total|subtotal)(?:[:：].*)?$/i;
+    for (const [rKey, cols] of Object.entries(sh.cellData)) {
+      const r = Number(rKey);
+      if (!Number.isInteger(r) || r < 2) continue;
+      let labelCol = -1;
+      let rowLabel = '';
+      for (const [cKey, cell] of Object.entries(cols)) {
+        const c = Number(cKey);
+        const v = extractCellDisplayValue(cell);
+        if (typeof v === 'string' && v.trim().length <= 16 && totalRowRe.test(v.trim())) {
+          if (labelCol < 0 || c < labelCol) {
+            labelCol = c;
+            rowLabel = v.trim();
+          }
+        }
+      }
+      if (labelCol < 0) continue;
+      for (const [cKey, cell] of Object.entries(cols)) {
+        const c = Number(cKey);
+        if (c <= labelCol) continue;
+        if (typeof cell.f === 'string' && cell.f.trim()) continue;
+        if (typeof cell.v !== 'number' || !Number.isFinite(cell.v)) continue;
+        let numericAbove = 0;
+        for (let rr = 0; rr < r; rr++) {
+          const above = sh.cellData[rr]?.[c];
+          if (!above) continue;
+          const av = extractCellDisplayValue(above);
+          if (typeof av === 'number' || (typeof above.f === 'string' && above.f.trim())) {
+            numericAbove++;
+          }
+        }
+        if (numericAbove >= 2 && staticTotalHits.length < 5) {
+          staticTotalHits.push(`${sh.name}!${formatA1Cell(r, c)}（${rowLabel}行静态数字 ${cell.v}）`);
+        }
+      }
+    }
+  }
+
+  if (missingSheetHits.length > 0) {
+    warnings.push(
+      `公式 #REF! 跨表引用错误预警：${missingSheetHits.join('；')}（当前可用工作表：${allSheetNames.join('、')}）。请先创建目标工作表或修正工作表名称！`,
+    );
+  }
+  if (circularHits.length > 0) {
+    warnings.push(
+      `公式循环引用预警：${circularHits.join('；')}。请排除自身单元格坐标，避免循环计算错误！`,
+    );
+  }
+  if (divZeroHits.length > 0) {
+    warnings.push(
+      `公式 #DIV/0! 风险预警：${divZeroHits.join('；')}。建议用 =IFERROR(..., 0) 包裹除法表达式！`,
+    );
+  }
+  if (staticTotalHits.length > 0) {
+    warnings.push(
+      `静态汇总值预警：${staticTotalHits.join('；')} 上方已有多个数值行，建议改用活公式 =SUM(...) 以自动联动更新！`,
+    );
   }
 
   if (affectedCellCount >= 30) {
@@ -2718,9 +3894,10 @@ export function applySheetOperations(
 // ============================================================================
 
 function appendInlineMarkdownToXmlText(xmlText: Y.XmlText, line: string): void {
-  // Lightweight safe inline parser for **bold**, *italic*, `code`, [label](href)
+  // Lightweight safe inline parser for ***bold+italic***, **bold**, *italic*, ~~strike~~, `code`, [label](href)
   // Track offset manually so unattached Y.XmlText never triggers Yjs "Add Yjs type to a document before reading data" warnings.
-  const tokenRe = /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/g;
+  const clearAllMarks = { bold: null, italic: null, strike: null, code: null, link: null };
+  const tokenRe = /(\*\*\*[^*]+\*\*\*|\*\*[^*]+\*\*|\*[^*]+\*|~~[^~]+~~|`[^`]+`|\[[^\]]+\]\([^)]+\))/g;
   let lastIdx = 0;
   let cursor = 0;
   let prevHadMarks = false;
@@ -2728,28 +3905,34 @@ function appendInlineMarkdownToXmlText(xmlText: Y.XmlText, line: string): void {
   while ((m = tokenRe.exec(line)) !== null) {
     if (m.index > lastIdx) {
       const plain = line.slice(lastIdx, m.index);
-      xmlText.insert(
-        cursor,
-        plain,
-        prevHadMarks ? { bold: null, italic: null, code: null, link: null } : undefined,
-      );
+      xmlText.insert(cursor, plain, prevHadMarks ? clearAllMarks : undefined);
       cursor += plain.length;
       prevHadMarks = false;
     }
     const tok = m[0];
-    if (tok.startsWith('**') && tok.endsWith('**')) {
+    if (tok.startsWith('***') && tok.endsWith('***') && tok.length > 6) {
+      const body = tok.slice(3, -3);
+      xmlText.insert(cursor, body, { bold: {}, italic: {}, strike: null, code: null, link: null });
+      cursor += body.length;
+      prevHadMarks = true;
+    } else if (tok.startsWith('**') && tok.endsWith('**')) {
       const body = tok.slice(2, -2);
-      xmlText.insert(cursor, body, { bold: {}, italic: null, code: null, link: null });
+      xmlText.insert(cursor, body, { bold: {}, italic: null, strike: null, code: null, link: null });
       cursor += body.length;
       prevHadMarks = true;
     } else if (tok.startsWith('*') && tok.endsWith('*')) {
       const body = tok.slice(1, -1);
-      xmlText.insert(cursor, body, { italic: {}, bold: null, code: null, link: null });
+      xmlText.insert(cursor, body, { italic: {}, bold: null, strike: null, code: null, link: null });
+      cursor += body.length;
+      prevHadMarks = true;
+    } else if (tok.startsWith('~~') && tok.endsWith('~~')) {
+      const body = tok.slice(2, -2);
+      xmlText.insert(cursor, body, { strike: {}, bold: null, italic: null, code: null, link: null });
       cursor += body.length;
       prevHadMarks = true;
     } else if (tok.startsWith('`') && tok.endsWith('`')) {
       const body = tok.slice(1, -1);
-      xmlText.insert(cursor, body, { code: {}, bold: null, italic: null, link: null });
+      xmlText.insert(cursor, body, { code: {}, bold: null, italic: null, strike: null, link: null });
       cursor += body.length;
       prevHadMarks = true;
     } else {
@@ -2759,6 +3942,7 @@ function appendInlineMarkdownToXmlText(xmlText: Y.XmlText, line: string): void {
           link: { href: lm[2].trim(), target: '_blank' },
           bold: null,
           italic: null,
+          strike: null,
           code: null,
         });
         cursor += lm[1].length;
@@ -2769,15 +3953,47 @@ function appendInlineMarkdownToXmlText(xmlText: Y.XmlText, line: string): void {
   }
   if (lastIdx < line.length) {
     const tail = line.slice(lastIdx);
-    xmlText.insert(
-      cursor,
-      tail,
-      prevHadMarks ? { bold: null, italic: null, code: null, link: null } : undefined,
-    );
+    xmlText.insert(cursor, tail, prevHadMarks ? clearAllMarks : undefined);
   }
 }
 
-function buildProseMirrorNodesFromMarkdown(markdown: string): Y.XmlElement[] {
+function splitGfmPipeRow(line: string): string[] {
+  const cleaned = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  const cells: string[] = [];
+  let cur = '';
+  for (let idx = 0; idx < cleaned.length; idx++) {
+    if (cleaned[idx] === '\\' && cleaned[idx + 1] === '|') {
+      cur += '|';
+      idx++;
+    } else if (cleaned[idx] === '|') {
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += cleaned[idx];
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function isGfmTableSeparatorRow(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('-')) return false;
+  return (
+    /^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?$/.test(trimmed) ||
+    /^\|\s*:?-+:?\s*\|$/.test(trimmed)
+  );
+}
+
+function normalizeCalloutTone(raw: unknown): 'info' | 'warning' | 'success' | 'danger' {
+  const s = String(raw ?? 'info').trim().toLowerCase();
+  if (s === 'warning' || s === 'warn' || s === 'caution' || s === 'important') return 'warning';
+  if (s === 'success' || s === 'ok' || s === 'done' || s === 'check') return 'success';
+  if (s === 'danger' || s === 'error' || s === 'alert' || s === 'critical') return 'danger';
+  return 'info';
+}
+
+export function buildProseMirrorNodesFromMarkdown(markdown: string): Y.XmlElement[] {
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   const nodes: Y.XmlElement[] = [];
   let i = 0;
@@ -2787,6 +4003,26 @@ function buildProseMirrorNodesFromMarkdown(markdown: string): Y.XmlElement[] {
     const trimmed = raw.trim();
     if (!trimmed) {
       i++;
+      continue;
+    }
+    // Fenced code block (```lang ... ``` or ~~~lang ... ~~~)
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})\s*([A-Za-z0-9_+#.-]*)\s*$/);
+    if (fenceMatch) {
+      const fenceChar = fenceMatch[1][0];
+      const fenceLen = fenceMatch[1].length;
+      const lang = fenceMatch[2]?.trim();
+      const closeRe = new RegExp(`^${fenceChar}{${fenceLen},}\\s*$`);
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !closeRe.test(lines[i].trim())) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      const cb = new Y.XmlElement('codeBlock');
+      if (lang) cb.setAttribute('language', lang);
+      cb.insert(0, [new Y.XmlText(codeLines.join('\n'))]);
+      nodes.push(cb);
       continue;
     }
     // Heading
@@ -2807,11 +4043,50 @@ function buildProseMirrorNodesFromMarkdown(markdown: string): Y.XmlElement[] {
       i++;
       continue;
     }
+    // GFM pipe table
+    if (trimmed.includes('|') && i + 1 < lines.length && isGfmTableSeparatorRow(lines[i + 1])) {
+      const headers = splitGfmPipeRow(lines[i]);
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+        bodyRows.push(splitGfmPipeRow(lines[i]));
+        i++;
+      }
+      nodes.push(buildProseMirrorTableNode(headers, bodyRows));
+      continue;
+    }
+    // Task list (- [ ] / - [x]) — must precede generic bullet list
+    if (/^[-*+]\s+\[([ xX])\]\s*/.test(trimmed)) {
+      const list = new Y.XmlElement('taskList');
+      const items: Y.XmlElement[] = [];
+      while (i < lines.length) {
+        const tm = lines[i].match(/^\s*[-*+]\s+\[([ xX])\]\s*(.*)$/);
+        if (!tm) break;
+        const checked = tm[1].toLowerCase() === 'x';
+        const text = tm[2].trim();
+        const ti = new Y.XmlElement('taskItem');
+        ti.setAttribute('checked', checked as unknown as string);
+        const p = new Y.XmlElement('paragraph');
+        const xt = new Y.XmlText();
+        appendInlineMarkdownToXmlText(xt, text);
+        p.insert(0, [xt]);
+        ti.insert(0, [p]);
+        items.push(ti);
+        i++;
+      }
+      list.insert(0, items);
+      nodes.push(list);
+      continue;
+    }
     // Bullet list
     if (/^[-*+]\s+/.test(trimmed)) {
       const list = new Y.XmlElement('bulletList');
       const items: Y.XmlElement[] = [];
-      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+      while (
+        i < lines.length &&
+        /^\s*[-*+]\s+/.test(lines[i]) &&
+        !/^\s*[-*+]\s+\[([ xX])\]\s*/.test(lines[i])
+      ) {
         const text = lines[i].replace(/^\s*[-*+]\s+/, '').trim();
         const li = new Y.XmlElement('listItem');
         const p = new Y.XmlElement('paragraph');
@@ -2845,16 +4120,59 @@ function buildProseMirrorNodesFromMarkdown(markdown: string): Y.XmlElement[] {
       nodes.push(list);
       continue;
     }
-    // Blockquote
-    if (trimmed.startsWith('> ')) {
+    // GitHub / Admonition Callout OR multi-line merged Blockquote
+    if (/^>\s?/.test(trimmed)) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i++;
+      }
+      const firstLine = (quoteLines[0] ?? '').trim();
+      const admonitionMatch = firstLine.match(
+        /^\[!(INFO|NOTE|TIP|WARNING|WARN|CAUTION|IMPORTANT|SUCCESS|DANGER|ERROR|ALERT)\]\s*(.*)$/i,
+      );
+      if (admonitionMatch) {
+        const tone = normalizeCalloutTone(admonitionMatch[1]);
+        const titleTail = admonitionMatch[2]?.trim();
+        const callout = new Y.XmlElement('callout');
+        callout.setAttribute('tone', tone);
+        const innerChildren: Y.XmlElement[] = [];
+        if (titleTail) {
+          const titleP = new Y.XmlElement('paragraph');
+          const xt = new Y.XmlText();
+          appendInlineMarkdownToXmlText(xt, `**${titleTail}**`);
+          titleP.insert(0, [xt]);
+          innerChildren.push(titleP);
+        }
+        const restMarkdown = quoteLines.slice(1).join('\n').trim();
+        if (restMarkdown) {
+          innerChildren.push(...buildProseMirrorNodesFromMarkdown(restMarkdown));
+        }
+        if (innerChildren.length === 0) {
+          innerChildren.push(new Y.XmlElement('paragraph'));
+        }
+        callout.insert(0, innerChildren);
+        nodes.push(callout);
+        continue;
+      }
+
+      // Regular multi-line blockquote merged into one `blockquote` element
       const bq = new Y.XmlElement('blockquote');
-      const p = new Y.XmlElement('paragraph');
-      const xt = new Y.XmlText();
-      appendInlineMarkdownToXmlText(xt, trimmed.slice(2).trim());
-      p.insert(0, [xt]);
-      bq.insert(0, [p]);
+      const bqParagraphs: Y.XmlElement[] = [];
+      for (const ql of quoteLines) {
+        const cleaned = ql.trim();
+        if (!cleaned) continue;
+        const p = new Y.XmlElement('paragraph');
+        const xt = new Y.XmlText();
+        appendInlineMarkdownToXmlText(xt, cleaned);
+        p.insert(0, [xt]);
+        bqParagraphs.push(p);
+      }
+      if (bqParagraphs.length === 0) {
+        bqParagraphs.push(new Y.XmlElement('paragraph'));
+      }
+      bq.insert(0, bqParagraphs);
       nodes.push(bq);
-      i++;
       continue;
     }
     // Paragraph
@@ -2896,7 +4214,7 @@ export function applyWordMarkdownEdit(
       return;
     }
     if (opts.mode === 'insert_after_heading' && opts.headingMatch?.trim()) {
-      const needle = opts.headingMatch.trim().toLowerCase();
+      const needle = opts.headingMatch.trim().replace(/^#+\s*/, '').trim().toLowerCase();
       let insertAt = frag.length;
       for (let i = 0; i < frag.length; i++) {
         const child = frag.get(i);
@@ -3067,17 +4385,28 @@ export function applySlideToolEdit(
   };
 }
 
+export type PdfToolAnnotationKind =
+  | 'highlight'
+  | 'note'
+  | 'underline'
+  | 'strikeout'
+  | 'rect'
+  | 'stamp';
+
 export function applyPdfToolAnnotation(
   ydoc: Y.Doc,
   opts: {
-    kind: 'highlight' | 'note';
+    kind: PdfToolAnnotationKind | 'freetext';
     page: number; // 1-based
     x: number; // normalized 0..1
     y: number; // normalized 0..1
     width?: number;
     height?: number;
     text?: string;
+    textQuote?: string | { exact: string; prefix?: string; suffix?: string };
     color?: string;
+    opacity?: number;
+    strokeWidth?: number;
     authorId: string;
     authorName: string;
     origin?: string;
@@ -3087,7 +4416,72 @@ export function applyPdfToolAnnotation(
   const page = Math.max(1, Math.floor(opts.page));
   const x = Math.max(0, Math.min(0.95, opts.x));
   const y = Math.max(0, Math.min(0.95, opts.y));
-  const color = opts.color?.trim() || (opts.kind === 'highlight' ? '#FDE047' : '#FEF08A');
+  const normKind: PdfToolAnnotationKind = opts.kind === 'freetext' ? 'note' : opts.kind;
+
+  const typeMap: Record<PdfToolAnnotationKind, PdfAnnotationType> = {
+    note: 'freetext',
+    highlight: 'highlight',
+    underline: 'underline',
+    strikeout: 'strikeout',
+    rect: 'rect',
+    stamp: 'stamp',
+  };
+  const defaultColorMap: Record<PdfToolAnnotationKind, string> = {
+    note: '#FEF08A',
+    highlight: '#FDE047',
+    underline: '#2563EB',
+    strikeout: '#DC2626',
+    rect: '#EF4444',
+    stamp: '#DC2626',
+  };
+  const defaultOpacityMap: Record<PdfToolAnnotationKind, number> = {
+    note: 0.92,
+    highlight: 0.38,
+    underline: 0.9,
+    strikeout: 0.9,
+    rect: 0.85,
+    stamp: 0.9,
+  };
+  const defaultSizeMap: Record<PdfToolAnnotationKind, { w: number; h: number }> = {
+    note: { w: 0.22, h: 0.08 },
+    highlight: { w: 0.35, h: 0.03 },
+    underline: { w: 0.35, h: 0.025 },
+    strikeout: { w: 0.35, h: 0.025 },
+    rect: { w: 0.3, h: 0.12 },
+    stamp: { w: 0.18, h: 0.06 },
+  };
+  const labelMap: Record<PdfToolAnnotationKind, string> = {
+    note: '审阅便利贴',
+    highlight: '高亮',
+    underline: '下划线',
+    strikeout: '删除线',
+    rect: '矩形框',
+    stamp: '审阅印章',
+  };
+
+  const color = normalizeHexColor(opts.color) ?? opts.color?.trim() ?? defaultColorMap[normKind];
+  const opacity =
+    opts.opacity !== undefined && Number.isFinite(opts.opacity)
+      ? Math.max(0.05, Math.min(1, opts.opacity))
+      : defaultOpacityMap[normKind];
+  const strokeWidth =
+    opts.strokeWidth !== undefined && Number.isFinite(opts.strokeWidth)
+      ? Math.max(0.5, Math.min(12, opts.strokeWidth))
+      : normKind === 'rect' || normKind === 'stamp'
+        ? 2
+        : undefined;
+  const defSize = defaultSizeMap[normKind];
+  const textQuoteObj =
+    typeof opts.textQuote === 'string' && opts.textQuote.trim()
+      ? { exact: opts.textQuote.trim(), prefix: '', suffix: '' }
+      : opts.textQuote && typeof opts.textQuote === 'object' && typeof opts.textQuote.exact === 'string' && opts.textQuote.exact.trim()
+        ? {
+            exact: opts.textQuote.exact.trim(),
+            prefix: opts.textQuote.prefix ?? '',
+            suffix: opts.textQuote.suffix ?? '',
+          }
+        : undefined;
+
   const now = Date.now();
   const id = `ann_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 
@@ -3095,18 +4489,20 @@ export function applyPdfToolAnnotation(
     {
       id,
       pageNumber: page,
-      type: opts.kind === 'highlight' ? 'highlight' : 'freetext',
+      type: typeMap[normKind],
       rects: [
         {
           x,
           y,
-          w: Math.max(0.05, Math.min(1 - x, opts.width ?? (opts.kind === 'highlight' ? 0.35 : 0.22))),
-          h: Math.max(0.015, Math.min(1 - y, opts.height ?? (opts.kind === 'highlight' ? 0.03 : 0.08))),
+          w: Math.max(0.02, Math.min(1 - x, opts.width ?? defSize.w)),
+          h: Math.max(0.012, Math.min(1 - y, opts.height ?? defSize.h)),
         },
       ],
+      ...(textQuoteObj ? { textQuote: textQuoteObj } : {}),
       style: {
         color,
-        opacity: opts.kind === 'highlight' ? 0.38 : 0.92,
+        opacity,
+        ...(strokeWidth !== undefined ? { strokeWidth } : {}),
       },
       content: opts.text?.trim()
         ? `[${opts.authorName}] ${opts.text.trim()}`
@@ -3119,7 +4515,7 @@ export function applyPdfToolAnnotation(
   );
   return {
     annotationId: id,
-    summary: `在第 ${page} 页添加 PDF ${opts.kind === 'highlight' ? '高亮' : '审阅便利贴'}`,
+    summary: `在第 ${page} 页添加 PDF ${labelMap[normKind]}`,
   };
 }
 
@@ -3146,9 +4542,52 @@ export type WordToolOperation =
   | { op: 'insert_after_heading'; headingMatch: string; markdown: string }
   | { op: 'replace_all_markdown'; markdown: string }
   | { op: 'find_replace'; find: string; replace: string; replaceAll?: boolean }
-  | { op: 'insert_table'; headers: string[]; rows: string[][] }
+  | {
+      op: 'insert_table';
+      headers: string[];
+      rows: string[][];
+      afterHeading?: string;
+      headerBgColor?: string;
+      stripeBgColor?: string;
+      colWidths?: number[];
+    }
+  | {
+      op: 'insert_callout';
+      tone?: 'info' | 'warning' | 'success' | 'danger';
+      title?: string;
+      text?: string;
+      markdown?: string;
+      afterHeading?: string;
+    }
+  | {
+      op: 'insert_list';
+      style?: 'bullet' | 'ordered' | 'task';
+      items: Array<string | { text: string; checked?: boolean }>;
+      afterHeading?: string;
+    }
+  | { op: 'insert_page_break'; afterHeading?: string }
+  | { op: 'insert_heading'; level?: number; text: string; afterHeading?: string }
+  | {
+      op: 'insert_paragraph';
+      text?: string;
+      markdown?: string;
+      align?: 'left' | 'center' | 'right' | 'justify';
+      afterHeading?: string;
+    }
+  | { op: 'replace_section'; headingMatch: string; markdown: string; keepHeading?: boolean }
   | { op: 'generate_toc' }
   | { op: 'cleanup_empty_lines' };
+
+export interface SlideCompositePanelSpec {
+  kind?: 'chart' | 'table' | 'cards' | 'bullets';
+  title?: string;
+  chartType?: SlideChartData['chartType'];
+  categories?: string[];
+  series?: Array<{ name: string; values: number[]; color?: string }>;
+  headers?: string[];
+  rows?: string[][];
+  items?: string[];
+}
 
 export type SlideToolOperation =
   | {
@@ -3206,10 +4645,10 @@ export type SlideToolOperation =
         color?: string;
         pointColors?: string[];
       }>;
-      x: number;
-      y: number;
-      w: number;
-      h: number;
+      x?: number;
+      y?: number;
+      w?: number;
+      h?: number;
       showLegend?: boolean;
       legendPos?: 'b' | 't' | 'l' | 'r' | 'tr';
       showDataLabels?: boolean;
@@ -3226,10 +4665,10 @@ export type SlideToolOperation =
       slideIndex?: number; // 1-based; defaults to last slide when omitted
       headers: string[];
       rows: string[][];
-      x: number;
-      y: number;
-      w: number;
-      h: number;
+      x?: number;
+      y?: number;
+      w?: number;
+      h?: number;
       headerBgColor?: string;
       headerTextColor?: string;
       stripeBgColor?: string;
@@ -3245,10 +4684,10 @@ export type SlideToolOperation =
       shapeKind?: SlideShapeKind;
       adjustValues?: Record<string, number>;
       content?: string;
-      x: number;
-      y: number;
-      w: number;
-      h: number;
+      x?: number;
+      y?: number;
+      w?: number;
+      h?: number;
       bgColor?: string;
       bgGradient?: string;
       borderColor?: string;
@@ -3268,10 +4707,10 @@ export type SlideToolOperation =
       op: 'add_line';
       slideIndex?: number; // 1-based; defaults to last slide when omitted
       presetGeom?: string;
-      x: number;
-      y: number;
-      w: number;
-      h: number;
+      x?: number;
+      y?: number;
+      w?: number;
+      h?: number;
       color?: string;
       strokeWidth?: number;
       dash?: 'solid' | 'dashed' | 'dotted';
@@ -3304,27 +4743,91 @@ export type SlideToolOperation =
       elementId: string;
     }
   | { op: 'duplicate_slide'; slideIndex: number }
-  | { op: 'delete_slide'; slideIndex: number };
-
-export type PdfToolOperation =
+  | { op: 'delete_slide'; slideIndex: number }
   | {
-      op: 'add_note';
-      page: number;
-      x: number;
-      y: number;
-      text: string;
-      color?: string;
+      op: 'build_cover_slide';
+      title: string;
+      subtitle?: string;
+      presenter?: string;
+      date?: string;
+      theme?: 'light' | 'dark' | 'executive';
+      notes?: string;
     }
   | {
-      op: 'add_highlight';
-      page: number;
-      x: number;
-      y: number;
-      width?: number;
-      height?: number;
-      text?: string;
-      color?: string;
+      op: 'build_dashboard_slide';
+      title: string;
+      subtitle?: string;
+      theme?: 'light' | 'dark' | 'executive';
+      kpis?: Array<{
+        label: string;
+        value: string;
+        delta?: string;
+        tone?: 'blue' | 'green' | 'amber' | 'purple' | 'red';
+      }>;
+      left?: SlideCompositePanelSpec;
+      right?: SlideCompositePanelSpec;
+      footer?: string;
+      notes?: string;
+    }
+  | {
+      op: 'build_comparison_slide';
+      title: string;
+      subtitle?: string;
+      theme?: 'light' | 'dark' | 'executive';
+      columns: Array<{
+        title: string;
+        badge?: string;
+        points: string[];
+        highlight?: boolean;
+      }>;
+      conclusion?: string;
+      notes?: string;
+    }
+  | {
+      op: 'build_timeline_slide';
+      title: string;
+      subtitle?: string;
+      theme?: 'light' | 'dark' | 'executive';
+      steps: Array<{
+        phase: string;
+        title: string;
+        detail: string;
+        metric?: string;
+      }>;
+      footer?: string;
+      notes?: string;
+    }
+  | {
+      op: 'build_two_column_slide';
+      title: string;
+      subtitle?: string;
+      theme?: 'light' | 'dark' | 'executive';
+      left: SlideCompositePanelSpec;
+      right: SlideCompositePanelSpec;
+      footer?: string;
+      notes?: string;
     };
+
+export interface PdfToolOperationBase {
+  page: number;
+  x: number;
+  y: number;
+  width?: number;
+  height?: number;
+  text?: string;
+  textQuote?: string | { exact: string; prefix?: string; suffix?: string };
+  color?: string;
+  opacity?: number;
+  strokeWidth?: number;
+}
+
+export type PdfToolOperation =
+  | (PdfToolOperationBase & { op: 'add_note'; text: string })
+  | (PdfToolOperationBase & { op: 'add_highlight' })
+  | (PdfToolOperationBase & { op: 'add_underline' })
+  | (PdfToolOperationBase & { op: 'add_strikeout' })
+  | (PdfToolOperationBase & { op: 'add_rect' })
+  | (PdfToolOperationBase & { op: 'add_stamp' });
 
 export interface SuiteBatchResult {
   dryRun: boolean;
@@ -3384,19 +4887,328 @@ export function preflightOfficeOperations(
   });
 }
 
-function buildProseMirrorTableNode(headers: string[], rows: string[][]): Y.XmlElement {
+function stripLeadingMarkdownHashes(raw: string): string {
+  return raw.trim().replace(/^#+\s*/, '').trim();
+}
+
+const WORD_OP_ALIASES: Record<string, WordToolOperation['op']> = {
+  append_markdown: 'append_markdown',
+  append: 'append_markdown',
+  add_markdown: 'append_markdown',
+  prepend_markdown: 'prepend_markdown',
+  prepend: 'prepend_markdown',
+  insert_after_heading: 'insert_after_heading',
+  after_heading: 'insert_after_heading',
+  insert_under_heading: 'insert_after_heading',
+  replace_all_markdown: 'replace_all_markdown',
+  replace_all: 'replace_all_markdown',
+  replace_markdown: 'replace_all_markdown',
+  overwrite_markdown: 'replace_all_markdown',
+  set_markdown: 'replace_all_markdown',
+  find_replace: 'find_replace',
+  find_and_replace: 'find_replace',
+  replace_text: 'find_replace',
+  replace: 'find_replace',
+  replace_all_text: 'find_replace',
+  insert_table: 'insert_table',
+  add_table: 'insert_table',
+  create_table: 'insert_table',
+  insert_callout: 'insert_callout',
+  add_callout: 'insert_callout',
+  callout: 'insert_callout',
+  add_admonition: 'insert_callout',
+  insert_list: 'insert_list',
+  add_list: 'insert_list',
+  create_list: 'insert_list',
+  insert_page_break: 'insert_page_break',
+  page_break: 'insert_page_break',
+  add_page_break: 'insert_page_break',
+  insert_heading: 'insert_heading',
+  add_heading: 'insert_heading',
+  insert_paragraph: 'insert_paragraph',
+  add_paragraph: 'insert_paragraph',
+  add_text: 'insert_paragraph',
+  insert_text: 'insert_paragraph',
+  append_text: 'insert_paragraph',
+  replace_section: 'replace_section',
+  update_section: 'replace_section',
+  rewrite_section: 'replace_section',
+  generate_toc: 'generate_toc',
+  insert_toc: 'generate_toc',
+  add_toc: 'generate_toc',
+  toc: 'generate_toc',
+  cleanup_empty_lines: 'cleanup_empty_lines',
+  clean_empty_lines: 'cleanup_empty_lines',
+  remove_empty_lines: 'cleanup_empty_lines',
+};
+
+/**
+ * Normalizes weak-model Word operation aliases and field aliases into canonical WordToolOperation shapes.
+ */
+export function normalizeWordOperation(raw: unknown): WordToolOperation {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Word 操作项必须是 JSON 对象，且包含 "op" 字段');
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawOpName = String(obj.op ?? obj.action ?? obj.type ?? '').trim();
+  if (!rawOpName) throw new Error('Word 操作缺少必需字段 "op"');
+  const rawLower = rawOpName.toLowerCase();
+
+  const str = (...keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return undefined;
+  };
+  const strAllowEmpty = (...keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === 'string') return v;
+    }
+    return undefined;
+  };
+
+  const headingAliasRaw = str('headingMatch', 'heading', 'section', 'targetHeading', 'afterHeading');
+  const headingClean = headingAliasRaw ? stripLeadingMarkdownHashes(headingAliasRaw) : undefined;
+  const markdownAlias = str('markdown', 'content', 'text', 'body');
+
+  let op: WordToolOperation['op'] | string;
+  if (rawLower === 'write_markdown' || rawLower === 'insert_markdown') {
+    const mode = String(obj.mode ?? '').trim().toLowerCase();
+    if (mode === 'replace_all') op = 'replace_all_markdown';
+    else if (mode === 'prepend') op = 'prepend_markdown';
+    else if (headingClean) op = 'insert_after_heading';
+    else op = 'append_markdown';
+  } else {
+    op = WORD_OP_ALIASES[rawLower] ?? rawOpName;
+  }
+
+  switch (op) {
+    case 'append_markdown':
+    case 'prepend_markdown':
+    case 'replace_all_markdown': {
+      if (!markdownAlias) {
+        throw new Error(`${op} 缺少非空内容字段 "markdown"`);
+      }
+      return { op, markdown: markdownAlias };
+    }
+    case 'insert_after_heading': {
+      if (!headingClean) {
+        throw new Error('insert_after_heading 缺少目标标题 "headingMatch"');
+      }
+      if (!markdownAlias) {
+        throw new Error('insert_after_heading 缺少非空内容 "markdown"');
+      }
+      return { op: 'insert_after_heading', headingMatch: headingClean, markdown: markdownAlias };
+    }
+    case 'replace_section': {
+      if (!headingClean) {
+        throw new Error('replace_section 缺少目标章节标题 "headingMatch"');
+      }
+      if (!markdownAlias) {
+        throw new Error('replace_section 缺少替换内容 "markdown"');
+      }
+      return {
+        op: 'replace_section',
+        headingMatch: headingClean,
+        markdown: markdownAlias,
+        ...(obj.keepHeading !== undefined ? { keepHeading: Boolean(obj.keepHeading) } : {}),
+      };
+    }
+    case 'find_replace': {
+      const find = strAllowEmpty('find', 'search', 'oldText', 'target', 'from');
+      const replace = strAllowEmpty('replace', 'newText', 'replacement', 'with', 'to') ?? '';
+      if (!find) {
+        throw new Error('find_replace 缺少查找文本 "find"');
+      }
+      return {
+        op: 'find_replace',
+        find,
+        replace,
+        ...(rawLower === 'replace_all_text'
+          ? { replaceAll: true }
+          : obj.replaceAll !== undefined
+            ? { replaceAll: Boolean(obj.replaceAll) }
+            : {}),
+      };
+    }
+    case 'insert_table': {
+      const rawHeaders = obj.headers ?? obj.columns;
+      const headers = Array.isArray(rawHeaders) ? rawHeaders.map((h) => String(h ?? '')) : [];
+      const rawRows = obj.rows ?? obj.data;
+      const rows: string[][] = Array.isArray(rawRows)
+        ? rawRows
+            .map((row) => {
+              if (Array.isArray(row)) return row.map((v) => String(v ?? ''));
+              if (row && typeof row === 'object' && headers.length > 0) {
+                const rec = row as Record<string, unknown>;
+                return headers.map((h) => String(rec[h] ?? ''));
+              }
+              return null;
+            })
+            .filter((r): r is string[] => r !== null)
+        : [];
+      if (headers.length === 0 && rows.length === 0) {
+        throw new Error('insert_table 需要非空 headers 或 rows');
+      }
+      const headerBgColor = str('headerBgColor', 'headerBg');
+      const stripeBgColor = str('stripeBgColor', 'stripeBg');
+      const colWidths = Array.isArray(obj.colWidths)
+        ? obj.colWidths.map((n) => Math.max(40, Number(n) || 120))
+        : undefined;
+      return {
+        op: 'insert_table',
+        headers,
+        rows,
+        ...(headingClean ? { afterHeading: headingClean } : {}),
+        ...(headerBgColor ? { headerBgColor } : {}),
+        ...(stripeBgColor ? { stripeBgColor } : {}),
+        ...(colWidths && colWidths.length > 0 ? { colWidths } : {}),
+      };
+    }
+    case 'insert_callout': {
+      const tone = normalizeCalloutTone(obj.tone ?? obj.variant ?? obj.level ?? 'info');
+      const title = str('title');
+      const text = str('text');
+      const markdown = str('markdown', 'content', 'body');
+      if (!title && !text && !markdown) {
+        throw new Error('insert_callout 需要提供 "text"、"markdown" 或 "title"');
+      }
+      return {
+        op: 'insert_callout',
+        tone,
+        ...(title ? { title } : {}),
+        ...(text ? { text } : {}),
+        ...(markdown ? { markdown } : {}),
+        ...(headingClean ? { afterHeading: headingClean } : {}),
+      };
+    }
+    case 'insert_list': {
+      const rawStyle = String(obj.style ?? obj.listType ?? obj.kind ?? 'bullet').trim().toLowerCase();
+      const style: 'bullet' | 'ordered' | 'task' =
+        rawStyle === 'ordered' || rawStyle === 'numbered' || rawStyle === 'ol'
+          ? 'ordered'
+          : rawStyle === 'task' || rawStyle === 'todo' || rawStyle === 'checklist' || rawStyle === 'checkbox'
+            ? 'task'
+            : 'bullet';
+      const rawItems = obj.items ?? obj.list ?? obj.entries;
+      if (!Array.isArray(rawItems) || rawItems.length === 0) {
+        throw new Error('insert_list 需要非空数组 "items"');
+      }
+      const items: Array<string | { text: string; checked?: boolean }> = [];
+      for (const it of rawItems) {
+        if (typeof it === 'string' && it.trim()) {
+          items.push(it.trim());
+        } else if (it && typeof it === 'object' && !Array.isArray(it)) {
+          const rec = it as Record<string, unknown>;
+          const t = String(rec.text ?? rec.label ?? rec.content ?? rec.title ?? '').trim();
+          if (t) {
+            items.push({
+              text: t,
+              ...(rec.checked !== undefined || rec.done !== undefined
+                ? { checked: Boolean(rec.checked ?? rec.done) }
+                : {}),
+            });
+          }
+        }
+      }
+      if (items.length === 0) {
+        throw new Error('insert_list 的 items 至少需要包含一条非空内容');
+      }
+      return {
+        op: 'insert_list',
+        style,
+        items,
+        ...(headingClean ? { afterHeading: headingClean } : {}),
+      };
+    }
+    case 'insert_page_break':
+      return {
+        op: 'insert_page_break',
+        ...(headingClean ? { afterHeading: headingClean } : {}),
+      };
+    case 'insert_heading': {
+      const rawText = str('text', 'title', 'content', 'markdown', 'heading');
+      if (!rawText) throw new Error('insert_heading 缺少标题文本 "text"');
+      const hashMatch = rawText.match(/^(#{1,6})\s+(.+)$/);
+      const explicitLevel =
+        typeof obj.level === 'number' && Number.isFinite(obj.level)
+          ? obj.level
+          : typeof obj.level === 'string' && Number.isFinite(Number(obj.level))
+            ? Number(obj.level)
+            : undefined;
+      const level = Math.max(1, Math.min(6, Math.round(explicitLevel ?? (hashMatch ? hashMatch[1].length : 2))));
+      const text = hashMatch ? hashMatch[2].trim() : stripLeadingMarkdownHashes(rawText);
+      const afterRaw = str('afterHeading', 'headingMatch', 'section', 'targetHeading');
+      const afterHeading = afterRaw ? stripLeadingMarkdownHashes(afterRaw) : undefined;
+      return {
+        op: 'insert_heading',
+        level,
+        text,
+        ...(afterHeading ? { afterHeading } : {}),
+      };
+    }
+    case 'insert_paragraph': {
+      const text = str('text');
+      const markdown = str('markdown', 'content', 'body');
+      if (!text && !markdown) {
+        throw new Error('insert_paragraph 缺少段落内容 "text" 或 "markdown"');
+      }
+      const rawAlign = String(obj.align ?? obj.textAlign ?? '').trim().toLowerCase();
+      const align =
+        rawAlign === 'left' || rawAlign === 'center' || rawAlign === 'right' || rawAlign === 'justify'
+          ? rawAlign
+          : undefined;
+      return {
+        op: 'insert_paragraph',
+        ...(text ? { text } : {}),
+        ...(markdown ? { markdown } : {}),
+        ...(align ? { align } : {}),
+        ...(headingClean ? { afterHeading: headingClean } : {}),
+      };
+    }
+    case 'generate_toc':
+      return { op: 'generate_toc' };
+    case 'cleanup_empty_lines':
+      return { op: 'cleanup_empty_lines' };
+    default:
+      throw new Error(`不支持的 Word 操作 op="${rawOpName}"`);
+  }
+}
+
+function buildProseMirrorTableNode(
+  headers: string[],
+  rows: string[][],
+  opts?: { headerBgColor?: string; stripeBgColor?: string; colWidths?: number[] },
+): Y.XmlElement {
   const table = new Y.XmlElement('table');
-  const allRows: Array<{ cells: string[]; isHeader: boolean }> = [];
-  if (headers.length > 0) allRows.push({ cells: headers, isHeader: true });
+  const allRows: Array<{ cells: string[]; isHeader: boolean; bodyIdx: number }> = [];
+  if (headers.length > 0) allRows.push({ cells: headers, isHeader: true, bodyIdx: -1 });
+  let bodyIdx = 0;
   for (const r of rows) {
-    if (Array.isArray(r)) allRows.push({ cells: r.map((v) => String(v ?? '')), isHeader: false });
+    if (Array.isArray(r)) {
+      allRows.push({ cells: r.map((v) => String(v ?? '')), isHeader: false, bodyIdx });
+      bodyIdx++;
+    }
   }
   const colCount = Math.max(1, ...allRows.map((r) => r.cells.length));
-  const rowNodes = allRows.map(({ cells, isHeader }) => {
+  const headerBg = normalizeHexColor(opts?.headerBgColor);
+  const stripeBg = normalizeHexColor(opts?.stripeBgColor);
+  const rowNodes = allRows.map(({ cells, isHeader, bodyIdx: bIdx }) => {
     const tr = new Y.XmlElement('tableRow');
     const cellNodes: Y.XmlElement[] = [];
     for (let c = 0; c < colCount; c++) {
       const cellEl = new Y.XmlElement(isHeader ? 'tableHeader' : 'tableCell');
+      if (isHeader && headerBg) {
+        cellEl.setAttribute('backgroundColor', headerBg);
+      } else if (!isHeader && stripeBg && bIdx % 2 === 1) {
+        cellEl.setAttribute('backgroundColor', stripeBg);
+      }
+      const cw = opts?.colWidths?.[c];
+      if (typeof cw === 'number' && Number.isFinite(cw) && cw > 0) {
+        cellEl.setAttribute('colwidth', [Math.round(cw)] as unknown as string);
+      }
       const p = new Y.XmlElement('paragraph');
       const xt = new Y.XmlText();
       appendInlineMarkdownToXmlText(xt, String(cells[c] ?? ''));
@@ -3419,21 +5231,141 @@ function walkXmlTextNodes(node: Y.XmlFragment | Y.XmlElement, visitor: (xt: Y.Xm
   }
 }
 
+function walkTextblockElements(node: Y.XmlFragment | Y.XmlElement, visitor: (el: Y.XmlElement) => void): void {
+  for (let i = 0; i < node.length; i++) {
+    const child = node.get(i);
+    if (child instanceof Y.XmlElement) {
+      if (child.nodeName === 'paragraph' || child.nodeName === 'heading') {
+        visitor(child);
+      } else {
+        walkTextblockElements(child, visitor);
+      }
+    }
+  }
+}
+
+function listFragmentHeadings(frag: Y.XmlFragment): Array<{ index: number; level: number; text: string }> {
+  const out: Array<{ index: number; level: number; text: string }> = [];
+  for (let i = 0; i < frag.length; i++) {
+    const node = frag.get(i);
+    if (node instanceof Y.XmlElement && node.nodeName === 'heading') {
+      let collected = '';
+      for (let j = 0; j < node.length; j++) {
+        const ch = node.get(j);
+        if (ch instanceof Y.XmlText) collected += ch.toString();
+      }
+      if (collected.trim()) {
+        out.push({
+          index: i,
+          level: Number(node.getAttribute('level') ?? 1) || 1,
+          text: collected.trim(),
+        });
+      }
+    }
+  }
+  return out;
+}
+
+function findMatchingHeading(
+  frag: Y.XmlFragment,
+  headingMatch: string,
+): { match?: { index: number; level: number; text: string }; available: string[] } {
+  const headings = listFragmentHeadings(frag);
+  const needle = stripLeadingMarkdownHashes(headingMatch).toLowerCase();
+  const exact = headings.find((h) => h.text.toLowerCase() === needle);
+  const partial = exact ?? headings.find((h) => h.text.toLowerCase().includes(needle));
+  return {
+    match: partial,
+    available: headings.map((h) => h.text),
+  };
+}
+
+function replaceAcrossParagraphXmlTexts(
+  frag: Y.XmlFragment,
+  needle: string,
+  replacement: string,
+  replaceAll: boolean,
+): number {
+  let count = 0;
+  walkTextblockElements(frag, (el) => {
+    if (!replaceAll && count > 0) return;
+    let searchFrom = 0;
+    while (true) {
+      if (!replaceAll && count > 0) break;
+      const segments: Array<{ xt: Y.XmlText; start: number; end: number }> = [];
+      let fullText = '';
+      for (let i = 0; i < el.length; i++) {
+        const ch = el.get(i);
+        if (ch instanceof Y.XmlText) {
+          const s = ch.toString();
+          segments.push({ xt: ch, start: fullText.length, end: fullText.length + s.length });
+          fullText += s;
+        }
+      }
+      const matchIdx = fullText.indexOf(needle, searchFrom);
+      if (matchIdx < 0) break;
+      const matchEnd = matchIdx + needle.length;
+      // Delete spanned slices in reverse segment order so offsets stay exact
+      let insertSeg: { xt: Y.XmlText; offset: number } | null = null;
+      for (let sIdx = segments.length - 1; sIdx >= 0; sIdx--) {
+        const seg = segments[sIdx];
+        const overlapStart = Math.max(seg.start, matchIdx);
+        const overlapEnd = Math.min(seg.end, matchEnd);
+        if (overlapEnd > overlapStart) {
+          const localStart = overlapStart - seg.start;
+          const delLen = overlapEnd - overlapStart;
+          seg.xt.delete(localStart, delLen);
+          insertSeg = { xt: seg.xt, offset: localStart };
+        }
+      }
+      if (insertSeg && replacement) {
+        insertSeg.xt.insert(insertSeg.offset, replacement);
+      }
+      count++;
+      if (!replaceAll) break;
+      searchFrom = matchIdx + replacement.length;
+    }
+  });
+  return count;
+}
+
+function insertNodesAtOptionalHeading(
+  frag: Y.XmlFragment,
+  nodes: Y.XmlElement[],
+  afterHeading: string | undefined,
+  warnings: string[],
+): { matchedHeading?: string } {
+  if (!afterHeading?.trim()) {
+    frag.insert(frag.length, nodes);
+    return {};
+  }
+  const { match, available } = findMatchingHeading(frag, afterHeading);
+  if (match) {
+    frag.insert(match.index + 1, nodes);
+    return { matchedHeading: match.text };
+  }
+  frag.insert(frag.length, nodes);
+  const availHint = available.length > 0 ? `当前可用标题：${available.join('、')}` : '当前文档暂无标题';
+  warnings.push(`未找到匹配标题「${afterHeading}」（${availHint}），已自动追加到文档末尾。`);
+  return {};
+}
+
 function executeWordOpsInternal(
   ydoc: Y.Doc,
-  operations: WordToolOperation[],
+  rawOperations: WordToolOperation[],
   origin: string,
 ): Omit<SuiteBatchResult, 'dryRun'> {
-  if (!Array.isArray(operations) || operations.length === 0) {
+  if (!Array.isArray(rawOperations) || rawOperations.length === 0) {
     throw new Error('wordOperations 必须为非空数组');
   }
+  const operations = rawOperations.map((item) => normalizeWordOperation(item));
   const summaryLines: string[] = [];
+  const warnings: string[] = [];
   let isHighRisk = false;
 
   ydoc.transact(() => {
     const frag = ydoc.getXmlFragment(YDOC_ROOTS.PROSEMIRROR);
     for (const op of operations) {
-      if (!op || typeof op !== 'object') throw new Error('无效的 Word 操作对象');
       switch (op.op) {
         case 'append_markdown': {
           const res = applyWordMarkdownEdit(ydoc, { mode: 'append', markdown: String(op.markdown ?? ''), origin });
@@ -3446,14 +5378,49 @@ function executeWordOpsInternal(
           break;
         }
         case 'insert_after_heading': {
-          const res = applyWordMarkdownEdit(ydoc, {
-            mode: 'insert_after_heading',
-            headingMatch: String(op.headingMatch ?? ''),
-            markdown: String(op.markdown ?? ''),
-            origin,
-          });
+          const nodes = buildProseMirrorNodesFromMarkdown(String(op.markdown ?? ''));
+          if (nodes.length === 0) throw new Error('Markdown content produced no document blocks');
+          const { matchedHeading } = insertNodesAtOptionalHeading(frag, nodes, op.headingMatch, warnings);
           summaryLines.push(
-            `在章节「${res.matchedHeading ?? op.headingMatch}」后插入 ${res.blocksInserted} 个内容块`,
+            matchedHeading
+              ? `在章节「${matchedHeading}」后插入 ${nodes.length} 个内容块`
+              : `未匹配标题「${op.headingMatch}」，已在文档末尾追加 ${nodes.length} 个内容块`,
+          );
+          break;
+        }
+        case 'replace_section': {
+          const { match, available } = findMatchingHeading(frag, op.headingMatch);
+          if (!match) {
+            const availHint =
+              available.length > 0 ? `当前可用标题：${available.join('、')}` : '当前文档暂无标题';
+            throw new Error(`未找到匹配章节标题「${op.headingMatch}」（${availHint}）`);
+          }
+          const nodes = buildProseMirrorNodesFromMarkdown(String(op.markdown ?? ''));
+          if (nodes.length === 0) {
+            throw new Error('replace_section 的 markdown 未生成任何有效内容块');
+          }
+          let endIdx = frag.length;
+          for (let i = match.index + 1; i < frag.length; i++) {
+            const node = frag.get(i);
+            if (node instanceof Y.XmlElement && node.nodeName === 'heading') {
+              const lvl = Number(node.getAttribute('level') ?? 1) || 1;
+              if (lvl <= match.level) {
+                endIdx = i;
+                break;
+              }
+            }
+          }
+          const firstIsSameOrHigherHeading =
+            nodes[0]?.nodeName === 'heading' && (Number(nodes[0].getAttribute('level') ?? 1) || 1) <= match.level;
+          const keepHeading =
+            op.keepHeading !== undefined ? op.keepHeading : !firstIsSameOrHigherHeading;
+          const deleteStart = keepHeading ? match.index + 1 : match.index;
+          const deleteCount = Math.max(0, endIdx - deleteStart);
+          if (deleteCount > 0) frag.delete(deleteStart, deleteCount);
+          frag.insert(deleteStart, nodes);
+          if (deleteCount >= 5) isHighRisk = true;
+          summaryLines.push(
+            `重写章节「${match.text}」（删除 ${deleteCount} 块，写入 ${nodes.length} 块）`,
           );
           break;
         }
@@ -3485,6 +5452,10 @@ function executeWordOpsInternal(
               if (!replaceAll) break;
             }
           });
+          // Fallback: match across split inline Y.XmlText segments inside paragraphs/headings
+          if (count === 0) {
+            count = replaceAcrossParagraphXmlTexts(frag, needle, replacement, replaceAll);
+          }
           if (count === 0) {
             throw new Error(`未在当前 Word 文档中找到文本「${needle}」`);
           }
@@ -3497,26 +5468,115 @@ function executeWordOpsInternal(
           if (headers.length === 0 && rows.length === 0) {
             throw new Error('insert_table 需要非空 headers 或 rows');
           }
-          const tbl = buildProseMirrorTableNode(headers, rows);
-          frag.insert(frag.length, [tbl]);
+          const tbl = buildProseMirrorTableNode(headers, rows, {
+            headerBgColor: op.headerBgColor,
+            stripeBgColor: op.stripeBgColor,
+            colWidths: op.colWidths,
+          });
+          insertNodesAtOptionalHeading(frag, [tbl], op.afterHeading, warnings);
           summaryLines.push(`插入 ${rows.length + (headers.length > 0 ? 1 : 0)} 行原生 Word 表格`);
           break;
         }
-        case 'generate_toc': {
-          const headings: Array<{ level: number; text: string }> = [];
-          for (let i = 0; i < frag.length; i++) {
-            const node = frag.get(i);
-            if (node instanceof Y.XmlElement && node.nodeName === 'heading') {
-              let collected = '';
-              for (let j = 0; j < node.length; j++) {
-                const ch = node.get(j);
-                if (ch instanceof Y.XmlText) collected += ch.toString();
-              }
-              if (collected.trim()) {
-                headings.push({ level: Number(node.getAttribute('level') ?? 1) || 1, text: collected.trim() });
-              }
+        case 'insert_callout': {
+          const tone = normalizeCalloutTone(op.tone);
+          const callout = new Y.XmlElement('callout');
+          callout.setAttribute('tone', tone);
+          const children: Y.XmlElement[] = [];
+          if (op.title?.trim()) {
+            const p = new Y.XmlElement('paragraph');
+            const xt = new Y.XmlText();
+            appendInlineMarkdownToXmlText(xt, `**${op.title.trim()}**`);
+            p.insert(0, [xt]);
+            children.push(p);
+          }
+          if (op.markdown?.trim()) {
+            children.push(...buildProseMirrorNodesFromMarkdown(op.markdown));
+          } else if (op.text?.trim()) {
+            for (const line of op.text.replace(/\r\n/g, '\n').split('\n')) {
+              if (!line.trim()) continue;
+              const p = new Y.XmlElement('paragraph');
+              const xt = new Y.XmlText();
+              appendInlineMarkdownToXmlText(xt, line.trim());
+              p.insert(0, [xt]);
+              children.push(p);
             }
           }
+          if (children.length === 0) children.push(new Y.XmlElement('paragraph'));
+          callout.insert(0, children);
+          insertNodesAtOptionalHeading(frag, [callout], op.afterHeading, warnings);
+          summaryLines.push(`插入 ${tone} 高亮提示块（Callout）`);
+          break;
+        }
+        case 'insert_list': {
+          const style = op.style ?? 'bullet';
+          const listNodeName =
+            style === 'ordered' ? 'orderedList' : style === 'task' ? 'taskList' : 'bulletList';
+          const itemNodeName = style === 'task' ? 'taskItem' : 'listItem';
+          const list = new Y.XmlElement(listNodeName);
+          const itemEls = op.items.map((item) => {
+            const text = typeof item === 'string' ? item : item.text;
+            const checked = typeof item === 'string' ? false : Boolean(item.checked);
+            const li = new Y.XmlElement(itemNodeName);
+            if (style === 'task') {
+              li.setAttribute('checked', checked as unknown as string);
+            }
+            const p = new Y.XmlElement('paragraph');
+            const xt = new Y.XmlText();
+            appendInlineMarkdownToXmlText(xt, text);
+            p.insert(0, [xt]);
+            li.insert(0, [p]);
+            return li;
+          });
+          list.insert(0, itemEls);
+          insertNodesAtOptionalHeading(frag, [list], op.afterHeading, warnings);
+          summaryLines.push(
+            `插入 ${itemEls.length} 项${style === 'ordered' ? '有序列表' : style === 'task' ? '任务清单' : '无序列表'}`,
+          );
+          break;
+        }
+        case 'insert_page_break': {
+          const pb = new Y.XmlElement('pageBreak');
+          insertNodesAtOptionalHeading(frag, [pb], op.afterHeading, warnings);
+          summaryLines.push('插入分页符');
+          break;
+        }
+        case 'insert_heading': {
+          const level = Math.max(1, Math.min(6, Math.round(op.level ?? 2)));
+          const el = new Y.XmlElement('heading');
+          el.setAttribute('level', level as unknown as string);
+          const xt = new Y.XmlText();
+          appendInlineMarkdownToXmlText(xt, op.text.trim());
+          el.insert(0, [xt]);
+          insertNodesAtOptionalHeading(frag, [el], op.afterHeading, warnings);
+          summaryLines.push(`插入 H${level} 标题「${op.text.trim()}」`);
+          break;
+        }
+        case 'insert_paragraph': {
+          const blocks: Y.XmlElement[] = [];
+          if (op.markdown?.trim()) {
+            blocks.push(...buildProseMirrorNodesFromMarkdown(op.markdown));
+            if (op.align) {
+              for (const b of blocks) {
+                if (b.nodeName === 'paragraph' || b.nodeName === 'heading') {
+                  b.setAttribute('textAlign', op.align);
+                }
+              }
+            }
+          } else if (op.text?.trim()) {
+            const p = new Y.XmlElement('paragraph');
+            if (op.align) p.setAttribute('textAlign', op.align);
+            const xt = new Y.XmlText();
+            appendInlineMarkdownToXmlText(xt, op.text.trim());
+            p.insert(0, [xt]);
+            blocks.push(p);
+          }
+          if (blocks.length === 0) throw new Error('insert_paragraph 未生成任何有效段落');
+          insertNodesAtOptionalHeading(frag, blocks, op.afterHeading, warnings);
+          summaryLines.push(`插入 ${blocks.length} 个正文段落`);
+          break;
+        }
+        case 'generate_toc': {
+          const headings = listFragmentHeadings(frag);
           if (headings.length === 0) throw new Error('文档中暂无标题，无法生成目录');
           const tocHeading = new Y.XmlElement('heading');
           tocHeading.setAttribute('level', 2 as unknown as string);
@@ -3569,7 +5629,12 @@ function executeWordOpsInternal(
     }
   }, origin);
 
-  return { operationsApplied: operations.length, summaryLines, isHighRisk };
+  return {
+    operationsApplied: operations.length,
+    summaryLines,
+    isHighRisk,
+    ...(warnings.length > 0 ? { warnings } : {}),
+  };
 }
 
 export function applyWordOperations(
@@ -3596,13 +5661,65 @@ const SLIDE_CHART_PALETTE = ['#2563EB', '#059669', '#EA580C', '#7C3AED', '#0891B
 
 function normalizeChartTypeAlias(raw: unknown): SlideChartData['chartType'] {
   const s = String(raw ?? 'col').trim().toLowerCase();
-  if (s === 'column' || s === 'col' || s === 'stacked_column' || s === 'combo') return 'col';
-  if (s === 'bar' || s === 'horizontal_bar') return 'bar';
-  if (s === 'line') return 'line';
-  if (s === 'area') return 'area';
-  if (s === 'pie') return 'pie';
-  if (s === 'doughnut' || s === 'donut') return 'doughnut';
+  if (
+    s === 'column' ||
+    s === 'col' ||
+    s === 'stacked_column' ||
+    s === 'combo' ||
+    s === '柱状图' ||
+    s === '柱形图' ||
+    s === '簇状柱形图' ||
+    s === '堆叠柱状图'
+  ) {
+    return 'col';
+  }
+  if (s === 'bar' || s === 'horizontal_bar' || s === 'hbar' || s === '条形图' || s === '横向柱状图') {
+    return 'bar';
+  }
+  if (s === 'line' || s === '折线图' || s === '趋势图' || s === '曲线图') return 'line';
+  if (s === 'area' || s === '面积图' || s === '堆叠面积图') return 'area';
+  if (s === 'pie' || s === '饼图' || s === '占比图') return 'pie';
+  if (s === 'doughnut' || s === 'donut' || s === 'ring' || s === '环形图' || s === '圆环图') {
+    return 'doughnut';
+  }
   return 'col';
+}
+
+function parseSlideNumericValue(v: unknown): number | undefined {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v !== 'string') return undefined;
+  let cleaned = '';
+  for (let i = 0; i < v.length; i++) {
+    const code = v.charCodeAt(i);
+    if (
+      (code >= 0xff10 && code <= 0xff19) ||
+      code === 0xff0b ||
+      code === 0xff0d ||
+      code === 0xff0e ||
+      code === 0xff0c ||
+      code === 0xff05
+    ) {
+      cleaned += String.fromCharCode(code - 0xfee0);
+    } else {
+      cleaned += v[i];
+    }
+  }
+  cleaned = cleaned
+    .trim()
+    .replace(/^(?:USD|CNY|RMB|HKD|EUR|GBP|JPY)\s*/i, '')
+    .replace(/^[¥￥$€£]\s*/, '')
+    .replace(/,/g, '')
+    .replace(/%$/, '')
+    .trim();
+  if (!cleaned) return undefined;
+  const direct = Number(cleaned);
+  if (Number.isFinite(direct)) return direct;
+  const m = cleaned.match(/^([+-]?\d+(?:\.\d+)?)/);
+  if (m) {
+    const parsed = Number(m[1]);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
 }
 
 function asFiniteOpt(v: unknown): number | undefined {
@@ -3614,20 +5731,136 @@ function asFiniteOpt(v: unknown): number | undefined {
   return undefined;
 }
 
+const SLIDE_OP_ALIASES: Record<string, SlideToolOperation['op']> = {
+  add_slide: 'add_slide',
+  create_slide: 'add_slide',
+  new_slide: 'add_slide',
+  insert_slide: 'add_slide',
+  update_slide: 'update_slide',
+  edit_slide: 'update_slide',
+  update_notes: 'update_slide',
+  set_notes: 'update_slide',
+  add_element: 'add_element',
+  insert_element: 'add_element',
+  add_text: 'add_element',
+  insert_text: 'add_element',
+  add_card: 'add_element',
+  add_kpi: 'add_element',
+  add_title: 'add_element',
+  add_chart: 'add_chart',
+  insert_chart: 'add_chart',
+  create_chart: 'add_chart',
+  add_table: 'add_table',
+  insert_table: 'add_table',
+  create_table: 'add_table',
+  add_shape: 'add_shape',
+  insert_shape: 'add_shape',
+  create_shape: 'add_shape',
+  add_line: 'add_line',
+  insert_line: 'add_line',
+  add_divider: 'add_line',
+  add_arrow: 'add_line',
+  update_element: 'update_element',
+  edit_element: 'update_element',
+  move_element: 'update_element',
+  modify_element: 'update_element',
+  delete_element: 'delete_element',
+  remove_element: 'delete_element',
+  duplicate_slide: 'duplicate_slide',
+  delete_slide: 'delete_slide',
+  build_cover_slide: 'build_cover_slide',
+  cover_slide: 'build_cover_slide',
+  build_dashboard_slide: 'build_dashboard_slide',
+  dashboard_slide: 'build_dashboard_slide',
+  build_comparison_slide: 'build_comparison_slide',
+  comparison_slide: 'build_comparison_slide',
+  build_timeline_slide: 'build_timeline_slide',
+  timeline_slide: 'build_timeline_slide',
+  build_two_column_slide: 'build_two_column_slide',
+  two_column_slide: 'build_two_column_slide',
+};
+
+function normalizeSlideTheme(raw: unknown): 'light' | 'dark' | 'executive' | undefined {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'light' || s === 'dark' || s === 'executive') return s;
+  return undefined;
+}
+
+function normalizeCompositePanelSpec(raw: unknown): SlideCompositePanelSpec | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const p = raw as Record<string, unknown>;
+  const rawSeries = Array.isArray(p.series) ? p.series : [];
+  const series = rawSeries
+    .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+    .map((s, idx) => ({
+      name: String(s.name ?? `系列 ${idx + 1}`),
+      values: (Array.isArray(s.values) ? s.values : Array.isArray(s.data) ? s.data : []).map((v) => {
+        const parsed = parseSlideNumericValue(v);
+        return parsed !== undefined ? parsed : 0;
+      }),
+      ...(typeof s.color === 'string' && normalizeHexColor(s.color) ? { color: normalizeHexColor(s.color) } : {}),
+    }));
+  const rawCats = Array.isArray(p.categories) ? p.categories : Array.isArray(p.labels) ? p.labels : [];
+  const categories = rawCats.map((c) => String(c));
+  const headers = Array.isArray(p.headers)
+    ? p.headers.map((h) => String(h ?? ''))
+    : Array.isArray(p.columns)
+      ? p.columns.map((h) => String(h ?? ''))
+      : [];
+  const rawRows = Array.isArray(p.rows) ? p.rows : Array.isArray(p.data) ? p.data : [];
+  const rows = rawRows
+    .filter((row): row is unknown[] => Array.isArray(row))
+    .map((row) => row.map((cell) => String(cell ?? '')));
+  const rawItems = Array.isArray(p.items)
+    ? p.items
+    : Array.isArray(p.points)
+      ? p.points
+      : Array.isArray(p.bullets)
+        ? p.bullets
+        : [];
+  const items = rawItems.map((it) => String(it ?? '').trim()).filter(Boolean);
+
+  const rawKind = String(p.kind ?? '').trim().toLowerCase();
+  const kind: SlideCompositePanelSpec['kind'] =
+    rawKind === 'chart' || rawKind === 'table' || rawKind === 'cards' || rawKind === 'bullets'
+      ? rawKind
+      : series.length > 0
+        ? 'chart'
+        : headers.length > 0 || rows.length > 0
+          ? 'table'
+          : 'bullets';
+
+  return {
+    kind,
+    ...(typeof p.title === 'string' && p.title.trim() ? { title: p.title.trim() } : {}),
+    ...(p.chartType !== undefined || p.type !== undefined
+      ? { chartType: normalizeChartTypeAlias(p.chartType ?? p.type) }
+      : {}),
+    ...(categories.length > 0 ? { categories } : {}),
+    ...(series.length > 0 ? { series } : {}),
+    ...(headers.length > 0 ? { headers } : {}),
+    ...(rows.length > 0 ? { rows } : {}),
+    ...(items.length > 0 ? { items } : {}),
+  };
+}
+
 /**
  * Tolerantly normalizes LLM-generated SlideToolOperation payloads (handling common aliases
- * like width/height, column->col, donut->doughnut, labels->categories, text->content).
+ * like width/height, column->col, donut->doughnut, Chinese chart types, formatted numeric strings,
+ * labels->categories, text->content, and op aliases).
  */
 export function normalizeSlideOperation(raw: unknown): SlideToolOperation {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('PPT 操作项必须为 JSON 对象');
   }
   const obj = raw as Record<string, unknown>;
-  const op = String(obj.op ?? obj.action ?? '').trim();
+  const rawOpName = String(obj.op ?? obj.action ?? '').trim();
+  const rawLower = rawOpName.toLowerCase();
+  const op = SLIDE_OP_ALIASES[rawLower] ?? rawOpName;
   const w = asFiniteOpt(obj.w ?? obj.width);
   const h = asFiniteOpt(obj.h ?? obj.height);
-  const x = asFiniteOpt(obj.x);
-  const y = asFiniteOpt(obj.y);
+  const x = asFiniteOpt(obj.x ?? obj.left);
+  const y = asFiniteOpt(obj.y ?? obj.top);
   const slideIndex = asFiniteOpt(obj.slideIndex ?? obj.page ?? obj.slide);
 
   switch (op) {
@@ -3641,7 +5874,7 @@ export function normalizeSlideOperation(raw: unknown): SlideToolOperation {
           : {}),
         ...(typeof obj.notes === 'string' ? { notes: obj.notes } : {}),
         ...(typeof (obj.background ?? obj.bgColor) === 'string'
-          ? { background: String(obj.background ?? obj.bgColor) }
+          ? { background: normalizeHexColor(String(obj.background ?? obj.bgColor)) ?? String(obj.background ?? obj.bgColor) }
           : {}),
         ...(typeof obj.backgroundGradient === 'string' ? { backgroundGradient: obj.backgroundGradient } : {}),
         ...(obj.layout === 'blank' || obj.layout === 'title_only' || obj.layout === 'title_body'
@@ -3653,35 +5886,59 @@ export function normalizeSlideOperation(raw: unknown): SlideToolOperation {
         op: 'update_slide',
         slideIndex: slideIndex ?? 1,
         ...(typeof obj.title === 'string' ? { title: obj.title } : {}),
-        ...(typeof obj.notes === 'string' ? { notes: obj.notes } : {}),
+        ...(typeof (obj.notes ?? obj.speakerNotes) === 'string'
+          ? { notes: String(obj.notes ?? obj.speakerNotes) }
+          : {}),
         ...(typeof (obj.background ?? obj.bgColor) === 'string'
-          ? { background: String(obj.background ?? obj.bgColor) }
+          ? { background: normalizeHexColor(String(obj.background ?? obj.bgColor)) ?? String(obj.background ?? obj.bgColor) }
           : {}),
         ...(typeof obj.backgroundGradient === 'string' ? { backgroundGradient: obj.backgroundGradient } : {}),
       };
     case 'add_element': {
-      const rawType = String(obj.elementType ?? obj.type ?? 'text').trim();
+      const inferredFromOp =
+        rawLower === 'add_card' || rawLower === 'add_kpi'
+          ? 'card'
+          : rawLower === 'add_title'
+            ? 'title'
+            : 'text';
+      const rawType = String(obj.elementType ?? obj.type ?? inferredFromOp).trim().toLowerCase();
       const elementType: 'title' | 'text' | 'card' =
-        rawType === 'title' || rawType === 'card' ? rawType : 'text';
+        rawType === 'title' || rawType === 'card' ? rawType : rawType === 'kpi' ? 'card' : 'text';
+      const rawContent =
+        obj.content ??
+        obj.text ??
+        (typeof obj.label === 'string' && obj.value !== undefined
+          ? `${obj.label}\n${String(obj.value)}${typeof obj.delta === 'string' ? `\n${obj.delta}` : ''}`
+          : obj.title);
       return {
         op: 'add_element',
         ...(slideIndex !== undefined ? { slideIndex } : {}),
         elementType,
-        content: String(obj.content ?? obj.text ?? ''),
+        content: String(rawContent ?? ''),
         ...(Array.isArray(obj.paragraphs) ? { paragraphs: obj.paragraphs as SlideParagraph[] } : {}),
         ...(x !== undefined ? { x } : {}),
         ...(y !== undefined ? { y } : {}),
         ...(w !== undefined ? { w } : {}),
         ...(h !== undefined ? { h } : {}),
         ...(typeof (obj.bgColor ?? obj.backgroundColor) === 'string'
-          ? { bgColor: String(obj.bgColor ?? obj.backgroundColor) }
+          ? {
+              bgColor:
+                normalizeHexColor(String(obj.bgColor ?? obj.backgroundColor)) ??
+                String(obj.bgColor ?? obj.backgroundColor),
+            }
           : {}),
         ...(typeof obj.bgGradient === 'string' ? { bgGradient: obj.bgGradient } : {}),
-        ...(typeof obj.borderColor === 'string' ? { borderColor: obj.borderColor } : {}),
+        ...(typeof obj.borderColor === 'string'
+          ? { borderColor: normalizeHexColor(obj.borderColor) ?? obj.borderColor }
+          : {}),
         ...(asFiniteOpt(obj.borderWidth) !== undefined ? { borderWidth: asFiniteOpt(obj.borderWidth) } : {}),
         ...(asFiniteOpt(obj.borderRadius) !== undefined ? { borderRadius: asFiniteOpt(obj.borderRadius) } : {}),
         ...(typeof (obj.textColor ?? obj.color) === 'string'
-          ? { textColor: String(obj.textColor ?? obj.color) }
+          ? {
+              textColor:
+                normalizeHexColor(String(obj.textColor ?? obj.color)) ??
+                String(obj.textColor ?? obj.color),
+            }
           : {}),
         ...(asFiniteOpt(obj.fontSize) !== undefined ? { fontSize: asFiniteOpt(obj.fontSize) } : {}),
         ...(typeof obj.bold === 'boolean' ? { bold: obj.bold } : {}),
@@ -3713,25 +5970,25 @@ export function normalizeSlideOperation(raw: unknown): SlideToolOperation {
         .map((s, idx) => ({
           name: String(s.name ?? `系列 ${idx + 1}`),
           values: (Array.isArray(s.values) ? s.values : Array.isArray(s.data) ? s.data : []).map((v) => {
-            const n = Number(v);
-            return Number.isFinite(n) ? n : 0;
+            const parsed = parseSlideNumericValue(v);
+            return parsed !== undefined ? parsed : 0;
           }),
-          ...(typeof s.color === 'string' ? { color: s.color } : {}),
+          ...(typeof s.color === 'string' ? { color: normalizeHexColor(s.color) ?? s.color } : {}),
           ...(Array.isArray(s.pointColors)
-            ? { pointColors: s.pointColors.map((c) => String(c)) }
+            ? { pointColors: s.pointColors.map((c) => normalizeHexColor(String(c)) ?? String(c)) }
             : {}),
         }));
       return {
         op: 'add_chart',
         ...(slideIndex !== undefined ? { slideIndex } : {}),
-        chartType: normalizeChartTypeAlias(obj.chartType ?? obj.type),
+        chartType: normalizeChartTypeAlias(obj.chartType ?? obj.type ?? obj.kind),
         ...(typeof obj.title === 'string' ? { title: obj.title } : {}),
         categories: rawCats.map((c) => String(c)),
         series,
-        x: x ?? 40,
-        y: y ?? 220,
-        w: w ?? 430,
-        h: h ?? 260,
+        ...(x !== undefined ? { x } : {}),
+        ...(y !== undefined ? { y } : {}),
+        ...(w !== undefined ? { w } : {}),
+        ...(h !== undefined ? { h } : {}),
         ...(typeof obj.showLegend === 'boolean' ? { showLegend: obj.showLegend } : {}),
         ...(obj.legendPos === 'b' || obj.legendPos === 't' || obj.legendPos === 'l' || obj.legendPos === 'r' || obj.legendPos === 'tr'
           ? { legendPos: obj.legendPos }
@@ -3742,14 +5999,18 @@ export function normalizeSlideOperation(raw: unknown): SlideToolOperation {
         ...(asFiniteOpt(obj.valMax) !== undefined ? { valMax: asFiniteOpt(obj.valMax) } : {}),
         ...(typeof obj.catReverseOrder === 'boolean' ? { catReverseOrder: obj.catReverseOrder } : {}),
         ...(typeof (obj.bgColor ?? obj.backgroundColor) === 'string'
-          ? { bgColor: String(obj.bgColor ?? obj.backgroundColor) }
+          ? { bgColor: normalizeHexColor(String(obj.bgColor ?? obj.backgroundColor)) ?? String(obj.bgColor ?? obj.backgroundColor) }
           : {}),
         ...(typeof obj.plotBgColor === 'string' ? { plotBgColor: obj.plotBgColor } : {}),
-        ...(typeof obj.borderColor === 'string' ? { borderColor: obj.borderColor } : {}),
+        ...(typeof obj.borderColor === 'string' ? { borderColor: normalizeHexColor(obj.borderColor) ?? obj.borderColor } : {}),
       };
     }
     case 'add_table': {
-      const headers = Array.isArray(obj.headers) ? obj.headers.map((c) => String(c)) : [];
+      const headers = Array.isArray(obj.headers)
+        ? obj.headers.map((c) => String(c))
+        : Array.isArray(obj.columns)
+          ? obj.columns.map((c) => String(c))
+          : [];
       const rawRows = Array.isArray(obj.rows)
         ? obj.rows
         : Array.isArray(obj.data)
@@ -3763,15 +6024,15 @@ export function normalizeSlideOperation(raw: unknown): SlideToolOperation {
         ...(slideIndex !== undefined ? { slideIndex } : {}),
         headers,
         rows,
-        x: x ?? 40,
-        y: y ?? 220,
-        w: w ?? 880,
-        h: h ?? 240,
-        ...(typeof obj.headerBgColor === 'string' ? { headerBgColor: obj.headerBgColor } : {}),
-        ...(typeof obj.headerTextColor === 'string' ? { headerTextColor: obj.headerTextColor } : {}),
-        ...(typeof obj.stripeBgColor === 'string' ? { stripeBgColor: obj.stripeBgColor } : {}),
-        ...(typeof obj.borderColor === 'string' ? { borderColor: obj.borderColor } : {}),
-        ...(typeof obj.textColor === 'string' ? { textColor: obj.textColor } : {}),
+        ...(x !== undefined ? { x } : {}),
+        ...(y !== undefined ? { y } : {}),
+        ...(w !== undefined ? { w } : {}),
+        ...(h !== undefined ? { h } : {}),
+        ...(typeof obj.headerBgColor === 'string' ? { headerBgColor: normalizeHexColor(obj.headerBgColor) ?? obj.headerBgColor } : {}),
+        ...(typeof obj.headerTextColor === 'string' ? { headerTextColor: normalizeHexColor(obj.headerTextColor) ?? obj.headerTextColor } : {}),
+        ...(typeof obj.stripeBgColor === 'string' ? { stripeBgColor: normalizeHexColor(obj.stripeBgColor) ?? obj.stripeBgColor } : {}),
+        ...(typeof obj.borderColor === 'string' ? { borderColor: normalizeHexColor(obj.borderColor) ?? obj.borderColor } : {}),
+        ...(typeof obj.textColor === 'string' ? { textColor: normalizeHexColor(obj.textColor) ?? obj.textColor } : {}),
         ...(asFiniteOpt(obj.fontSize) !== undefined ? { fontSize: asFiniteOpt(obj.fontSize) } : {}),
         ...(Array.isArray(obj.colWidths)
           ? { colWidths: obj.colWidths.map((n) => Math.max(24, Number(n) || 80)) }
@@ -3792,22 +6053,30 @@ export function normalizeSlideOperation(raw: unknown): SlideToolOperation {
         ...(typeof (obj.content ?? obj.text) === 'string'
           ? { content: String(obj.content ?? obj.text) }
           : {}),
-        x: x ?? 40,
-        y: y ?? 110,
-        w: w ?? 180,
-        h: h ?? 60,
+        ...(x !== undefined ? { x } : {}),
+        ...(y !== undefined ? { y } : {}),
+        ...(w !== undefined ? { w } : {}),
+        ...(h !== undefined ? { h } : {}),
         ...(typeof (obj.bgColor ?? obj.backgroundColor ?? obj.fill) === 'string'
-          ? { bgColor: String(obj.bgColor ?? obj.backgroundColor ?? obj.fill) }
+          ? {
+              bgColor:
+                normalizeHexColor(String(obj.bgColor ?? obj.backgroundColor ?? obj.fill)) ??
+                String(obj.bgColor ?? obj.backgroundColor ?? obj.fill),
+            }
           : {}),
         ...(typeof obj.bgGradient === 'string' ? { bgGradient: obj.bgGradient } : {}),
-        ...(typeof obj.borderColor === 'string' ? { borderColor: obj.borderColor } : {}),
+        ...(typeof obj.borderColor === 'string' ? { borderColor: normalizeHexColor(obj.borderColor) ?? obj.borderColor } : {}),
         ...(asFiniteOpt(obj.borderWidth) !== undefined ? { borderWidth: asFiniteOpt(obj.borderWidth) } : {}),
         ...(obj.borderDash === 'solid' || obj.borderDash === 'dashed' || obj.borderDash === 'dotted'
           ? { borderDash: obj.borderDash }
           : {}),
         ...(asFiniteOpt(obj.borderRadius) !== undefined ? { borderRadius: asFiniteOpt(obj.borderRadius) } : {}),
         ...(typeof (obj.textColor ?? obj.color) === 'string'
-          ? { textColor: String(obj.textColor ?? obj.color) }
+          ? {
+              textColor:
+                normalizeHexColor(String(obj.textColor ?? obj.color)) ??
+                String(obj.textColor ?? obj.color),
+            }
           : {}),
         ...(asFiniteOpt(obj.fontSize) !== undefined ? { fontSize: asFiniteOpt(obj.fontSize) } : {}),
         ...(typeof obj.bold === 'boolean' ? { bold: obj.bold } : {}),
@@ -3833,7 +6102,7 @@ export function normalizeSlideOperation(raw: unknown): SlideToolOperation {
         w: w ?? 880,
         h: h ?? 2,
         ...(typeof (obj.color ?? obj.borderColor) === 'string'
-          ? { color: String(obj.color ?? obj.borderColor) }
+          ? { color: normalizeHexColor(String(obj.color ?? obj.borderColor)) ?? String(obj.color ?? obj.borderColor) }
           : {}),
         ...(asFiniteOpt(obj.strokeWidth ?? obj.borderWidth) !== undefined
           ? { strokeWidth: asFiniteOpt(obj.strokeWidth ?? obj.borderWidth) }
@@ -3842,7 +6111,11 @@ export function normalizeSlideOperation(raw: unknown): SlideToolOperation {
           ? { dash: obj.dash }
           : {}),
         ...(typeof obj.startArrow === 'boolean' ? { startArrow: obj.startArrow } : {}),
-        ...(typeof obj.endArrow === 'boolean' ? { endArrow: obj.endArrow } : {}),
+        ...(typeof obj.endArrow === 'boolean'
+          ? { endArrow: obj.endArrow }
+          : rawLower === 'add_arrow'
+            ? { endArrow: true }
+            : {}),
       };
     case 'update_element':
       return {
@@ -3858,12 +6131,12 @@ export function normalizeSlideOperation(raw: unknown): SlideToolOperation {
         ...(w !== undefined ? { w } : {}),
         ...(h !== undefined ? { h } : {}),
         ...(typeof (obj.bgColor ?? obj.backgroundColor) === 'string'
-          ? { bgColor: String(obj.bgColor ?? obj.backgroundColor) }
+          ? { bgColor: normalizeHexColor(String(obj.bgColor ?? obj.backgroundColor)) ?? String(obj.bgColor ?? obj.backgroundColor) }
           : {}),
         ...(typeof obj.bgGradient === 'string' ? { bgGradient: obj.bgGradient } : {}),
-        ...(typeof obj.borderColor === 'string' ? { borderColor: obj.borderColor } : {}),
+        ...(typeof obj.borderColor === 'string' ? { borderColor: normalizeHexColor(obj.borderColor) ?? obj.borderColor } : {}),
         ...(typeof (obj.textColor ?? obj.color) === 'string'
-          ? { textColor: String(obj.textColor ?? obj.color) }
+          ? { textColor: normalizeHexColor(String(obj.textColor ?? obj.color)) ?? String(obj.textColor ?? obj.color) }
           : {}),
         ...(asFiniteOpt(obj.fontSize) !== undefined ? { fontSize: asFiniteOpt(obj.fontSize) } : {}),
         ...(typeof obj.bold === 'boolean' ? { bold: obj.bold } : {}),
@@ -3885,11 +6158,160 @@ export function normalizeSlideOperation(raw: unknown): SlideToolOperation {
       return { op: 'duplicate_slide', slideIndex: slideIndex ?? 1 };
     case 'delete_slide':
       return { op: 'delete_slide', slideIndex: slideIndex ?? 1 };
+    case 'build_cover_slide': {
+      const title = String(obj.title ?? '').trim();
+      if (!title) throw new Error('build_cover_slide 缺少封面主标题 "title"');
+      const theme = normalizeSlideTheme(obj.theme);
+      return {
+        op: 'build_cover_slide',
+        title,
+        ...(typeof obj.subtitle === 'string' && obj.subtitle.trim() ? { subtitle: obj.subtitle.trim() } : {}),
+        ...(typeof (obj.presenter ?? obj.author) === 'string' && String(obj.presenter ?? obj.author).trim()
+          ? { presenter: String(obj.presenter ?? obj.author).trim() }
+          : {}),
+        ...(typeof obj.date === 'string' && obj.date.trim() ? { date: obj.date.trim() } : {}),
+        ...(theme ? { theme } : {}),
+        ...(typeof obj.notes === 'string' ? { notes: obj.notes } : {}),
+      };
+    }
+    case 'build_dashboard_slide': {
+      const title = String(obj.title ?? '').trim();
+      if (!title) throw new Error('build_dashboard_slide 缺少标题 "title"');
+      const theme = normalizeSlideTheme(obj.theme);
+      const rawKpis = Array.isArray(obj.kpis) ? obj.kpis : [];
+      const kpis = rawKpis
+        .filter((k): k is Record<string, unknown> => Boolean(k && typeof k === 'object'))
+        .map((k) => {
+          const rawTone = String(k.tone ?? '').trim().toLowerCase();
+          const tone: 'blue' | 'green' | 'amber' | 'purple' | 'red' | undefined =
+            rawTone === 'blue' ||
+            rawTone === 'green' ||
+            rawTone === 'amber' ||
+            rawTone === 'purple' ||
+            rawTone === 'red'
+              ? rawTone
+              : undefined;
+          return {
+            label: String(k.label ?? k.title ?? '').trim() || '指标',
+            value: String(k.value ?? '').trim() || '-',
+            ...(typeof k.delta === 'string' && k.delta.trim() ? { delta: k.delta.trim() } : {}),
+            ...(tone ? { tone } : {}),
+          };
+        });
+      const left = normalizeCompositePanelSpec(obj.left);
+      const right = normalizeCompositePanelSpec(obj.right);
+      return {
+        op: 'build_dashboard_slide',
+        title,
+        ...(typeof obj.subtitle === 'string' && obj.subtitle.trim() ? { subtitle: obj.subtitle.trim() } : {}),
+        ...(theme ? { theme } : {}),
+        ...(kpis.length > 0 ? { kpis } : {}),
+        ...(left ? { left } : {}),
+        ...(right ? { right } : {}),
+        ...(typeof obj.footer === 'string' && obj.footer.trim() ? { footer: obj.footer.trim() } : {}),
+        ...(typeof obj.notes === 'string' ? { notes: obj.notes } : {}),
+      };
+    }
+    case 'build_comparison_slide': {
+      const title = String(obj.title ?? '').trim();
+      if (!title) throw new Error('build_comparison_slide 缺少标题 "title"');
+      const rawCols = Array.isArray(obj.columns) ? obj.columns : [];
+      const columns = rawCols
+        .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+        .map((c, idx) => ({
+          title: String(c.title ?? c.name ?? `方案 ${idx + 1}`).trim(),
+          ...(typeof c.badge === 'string' && c.badge.trim() ? { badge: c.badge.trim() } : {}),
+          points: (Array.isArray(c.points) ? c.points : Array.isArray(c.items) ? c.items : [])
+            .map((p) => String(p ?? '').trim())
+            .filter(Boolean),
+          ...(typeof c.highlight === 'boolean' ? { highlight: c.highlight } : {}),
+        }));
+      if (columns.length === 0) throw new Error('build_comparison_slide 需要非空 columns 数组');
+      const theme = normalizeSlideTheme(obj.theme);
+      return {
+        op: 'build_comparison_slide',
+        title,
+        ...(typeof obj.subtitle === 'string' && obj.subtitle.trim() ? { subtitle: obj.subtitle.trim() } : {}),
+        ...(theme ? { theme } : {}),
+        columns,
+        ...(typeof obj.conclusion === 'string' && obj.conclusion.trim() ? { conclusion: obj.conclusion.trim() } : {}),
+        ...(typeof obj.notes === 'string' ? { notes: obj.notes } : {}),
+      };
+    }
+    case 'build_timeline_slide': {
+      const title = String(obj.title ?? '').trim();
+      if (!title) throw new Error('build_timeline_slide 缺少标题 "title"');
+      const rawSteps = Array.isArray(obj.steps) ? obj.steps : [];
+      const steps = rawSteps
+        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+        .map((s, idx) => ({
+          phase: String(s.phase ?? `阶段 ${idx + 1}`).trim(),
+          title: String(s.title ?? s.name ?? `节点 ${idx + 1}`).trim(),
+          detail: String(s.detail ?? s.description ?? s.text ?? '').trim(),
+          ...(typeof s.metric === 'string' && s.metric.trim() ? { metric: s.metric.trim() } : {}),
+        }));
+      if (steps.length === 0) throw new Error('build_timeline_slide 需要非空 steps 数组');
+      const theme = normalizeSlideTheme(obj.theme);
+      return {
+        op: 'build_timeline_slide',
+        title,
+        ...(typeof obj.subtitle === 'string' && obj.subtitle.trim() ? { subtitle: obj.subtitle.trim() } : {}),
+        ...(theme ? { theme } : {}),
+        steps,
+        ...(typeof obj.footer === 'string' && obj.footer.trim() ? { footer: obj.footer.trim() } : {}),
+        ...(typeof obj.notes === 'string' ? { notes: obj.notes } : {}),
+      };
+    }
+    case 'build_two_column_slide': {
+      const title = String(obj.title ?? '').trim();
+      if (!title) throw new Error('build_two_column_slide 缺少标题 "title"');
+      const left = normalizeCompositePanelSpec(obj.left);
+      const right = normalizeCompositePanelSpec(obj.right);
+      if (!left || !right) throw new Error('build_two_column_slide 需要同时提供 left 与 right 面板');
+      const theme = normalizeSlideTheme(obj.theme);
+      return {
+        op: 'build_two_column_slide',
+        title,
+        ...(typeof obj.subtitle === 'string' && obj.subtitle.trim() ? { subtitle: obj.subtitle.trim() } : {}),
+        ...(theme ? { theme } : {}),
+        left,
+        right,
+        ...(typeof obj.footer === 'string' && obj.footer.trim() ? { footer: obj.footer.trim() } : {}),
+        ...(typeof obj.notes === 'string' ? { notes: obj.notes } : {}),
+      };
+    }
     default:
       throw new Error(
-        `不支持的 PPT 操作 op="${op}"，可用操作：add_slide / update_slide / add_element / add_chart / add_table / add_shape / add_line / update_element / delete_element / duplicate_slide / delete_slide`,
+        `不支持的 PPT 操作 op="${rawOpName}"，可用操作：add_slide / update_slide / add_element / add_chart / add_table / add_shape / add_line / update_element / delete_element / duplicate_slide / delete_slide / build_cover_slide / build_dashboard_slide / build_comparison_slide / build_timeline_slide / build_two_column_slide`,
       );
   }
+}
+
+/**
+ * Batch-normalizes Slide operations and detects 0-based `slideIndex` across the batch,
+ * automatically shifting all explicit slide indices by +1 into canonical 1-based indexing.
+ */
+export function normalizeSlideOperationsBatch(rawOps: unknown[]): {
+  operations: SlideToolOperation[];
+  warnings: string[];
+} {
+  if (!Array.isArray(rawOps)) {
+    throw new Error('slideOperations 必须为数组');
+  }
+  const warnings: string[] = [];
+  const operations = rawOps.map((item) => normalizeSlideOperation(item));
+  const hasZeroSlideIndex = operations.some(
+    (op) => 'slideIndex' in op && typeof op.slideIndex === 'number' && op.slideIndex === 0,
+  );
+  if (hasZeroSlideIndex) {
+    warnings.push('检测到 0-based slideIndex（slideIndex=0），已自动将批次中所有页码平移 +1 为 1-based');
+    for (const op of operations) {
+      if ('slideIndex' in op && typeof op.slideIndex === 'number' && op.slideIndex >= 0) {
+        (op as { slideIndex?: number }).slideIndex = op.slideIndex + 1;
+      }
+    }
+  }
+  return { operations, warnings };
 }
 
 function elementBriefLabel(el: SlideElementData): string {
@@ -3900,10 +6322,29 @@ function elementBriefLabel(el: SlideElementData): string {
   return `${el.type}(${el.presetGeom ?? el.shapeKind ?? el.id})`;
 }
 
+function perceivedHexLuminance(color: string | undefined): number | null {
+  const hex = normalizeHexColor(color);
+  if (!hex) return null;
+  const clean = hex.slice(1);
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return 0.299 * r + 0.587 * g + 0.114 * b;
+}
+
+function weightedTextLength(text: string): number {
+  let units = 0;
+  for (const ch of text) {
+    if (ch === '\n' || ch === '\r') continue;
+    units += ch.charCodeAt(0) > 255 ? 1.65 : 1.0;
+  }
+  return units;
+}
+
 /**
  * Deterministic layout quality audit for AI/MCP-authored slides.
- * Detects out-of-bounds overflow and unintended content-element collisions so the agent
- * can self-correct coordinates before presenting a broken slide to the user.
+ * Detects out-of-bounds overflow, unintended content-element collisions, tiny unreadable boxes,
+ * matching dark-on-dark/light-on-light contrast, and extreme text-density overflow.
  */
 export function auditSlideLayout(
   page: SlidePageData,
@@ -3922,6 +6363,55 @@ export function auditSlideLayout(
       issues.push(
         `版面越界：第 ${slideNumber} 页元素${elementBriefLabel(el)}坐标 (x=${Math.round(el.x)}, y=${Math.round(el.y)}, w=${Math.round(el.w)}, h=${Math.round(el.h)}) 超出画布 ${slideW}×${slideH}，请调整坐标使 x+w≤${slideW - 20} 且 y+h≤${slideH - 16}。`,
       );
+    }
+
+    const isDecorativeShape = el.type === 'shape' && !el.content.trim();
+    if (el.type !== 'line' && !isDecorativeShape) {
+      // Tiny unreadable box check
+      if (el.w < 36 || el.h < 16) {
+        issues.push(
+          `元素过小：第 ${slideNumber} 页${elementBriefLabel(el)}尺寸 (w=${Math.round(el.w)}, h=${Math.round(el.h)}) 小于最小可读尺寸 36×16，请放大容器尺寸。`,
+        );
+      }
+
+      // Text contrast & text-density checks for text-bearing boxes
+      if (
+        (el.type === 'title' || el.type === 'text' || el.type === 'card' || el.type === 'shape') &&
+        el.content.trim().length > 0
+      ) {
+        const effectiveBg = el.bgColor || page.background;
+        const bgLum = perceivedHexLuminance(effectiveBg);
+        const fgLum = perceivedHexLuminance(el.textColor);
+        if (bgLum !== null && fgLum !== null && !el.bgGradient) {
+          const bothDark = bgLum < 95 && fgLum < 115;
+          const bothLight = bgLum > 180 && fgLum > 165;
+          const lowDiff = Math.abs(bgLum - fgLum) < 42;
+          if (bothDark || bothLight || lowDiff) {
+            issues.push(
+              `对比度不足：第 ${slideNumber} 页${elementBriefLabel(el)}前景色 ${el.textColor} 与背景色 ${effectiveBg} 过近（深底深字或浅底浅字），请提高文字与背景对比度。`,
+            );
+          }
+        }
+
+        // Extreme text-density overflow (chars / capacity > 2.2)
+        const fs = Math.max(9, el.fontSize ?? 14);
+        const usableW = Math.max(20, el.w - 16);
+        const usableH = Math.max(14, el.h - 10);
+        const charsPerLine = Math.max(1, Math.floor(usableW / (fs * 0.62)));
+        const maxLines = Math.max(1, Math.floor(usableH / (fs * 1.35)));
+        const capacity = Math.max(1, charsPerLine * maxLines);
+        const lines = el.content.trim().split(/\r?\n/);
+        let effectiveUnits = 0;
+        for (const ln of lines) {
+          effectiveUnits += Math.max(charsPerLine * 0.4, weightedTextLength(ln));
+        }
+        const densityRatio = effectiveUnits / capacity;
+        if (densityRatio > 2.2) {
+          warnings.push(
+            `文字密度过高：第 ${slideNumber} 页${elementBriefLabel(el)}内容量约为容器容量的 ${densityRatio.toFixed(1)} 倍（>2.2），可能发生文字裁切，建议精简文案、增大框高或调小字号。`,
+          );
+        }
+      }
     }
   }
 
@@ -3974,7 +6464,22 @@ function resolveSlideTarget(
   return { target, idx: rawIdx };
 }
 
-function buildStyledSlideTable(op: Extract<SlideToolOperation, { op: 'add_table' }>): SlideTableData {
+function buildStyledSlideTable(
+  op: {
+    headers: string[];
+    rows: string[][];
+    w: number;
+    h: number;
+    headerBgColor?: string;
+    headerTextColor?: string;
+    stripeBgColor?: string;
+    rowBgColor?: string;
+    borderColor?: string;
+    textColor?: string;
+    fontSize?: number;
+    colWidths?: number[];
+  },
+): SlideTableData {
   const colCount = Math.max(
     op.headers.length,
     ...op.rows.map((r) => r.length),
@@ -3984,8 +6489,9 @@ function buildStyledSlideTable(op: Extract<SlideToolOperation, { op: 'add_table'
   const headerBg = op.headerBgColor ?? '#1E3A8A';
   const headerText = op.headerTextColor ?? (isDarkHexColor(headerBg) ? '#FFFFFF' : '#0F172A');
   const stripeBg = op.stripeBgColor ?? '#F8FAFC';
+  const rowBg = op.rowBgColor ?? '#FFFFFF';
   const borderColor = op.borderColor ?? '#CBD5E1';
-  const bodyTextColor = op.textColor ?? '#1E293B';
+  const bodyTextColor = op.textColor ?? (isDarkHexColor(rowBg) ? '#F1F5F9' : '#1E293B');
   const fontSize = op.fontSize ?? 11.5;
 
   const totalRows = 1 + op.rows.length;
@@ -4034,7 +6540,7 @@ function buildStyledSlideTable(op: Extract<SlideToolOperation, { op: 'add_table'
             ],
           },
         ],
-        bgColor: rIdx % 2 === 1 ? stripeBg : '#FFFFFF',
+        bgColor: rIdx % 2 === 1 ? stripeBg : rowBg,
         borderColor,
         valign: 'middle',
         padding: [4, 7, 4, 7],
@@ -4049,6 +6555,502 @@ function buildStyledSlideTable(op: Extract<SlideToolOperation, { op: 'add_table'
   };
 }
 
+interface SlideThemePalette {
+  bg: string;
+  bgGradient?: string;
+  isDark: boolean;
+  title: string;
+  subtitle: string;
+  text: string;
+  muted: string;
+  accent: string;
+  accentSoft: string;
+  accentBorder: string;
+  accentText: string;
+  cardBg: string;
+  cardBorder: string;
+  cardHeaderBg: string;
+  cardHeaderText: string;
+  divider: string;
+  tableHeaderBg: string;
+  tableHeaderText: string;
+  tableRowBg: string;
+  tableStripeBg: string;
+  tableBorder: string;
+  tableText: string;
+  chartBg: string;
+  highlightBg: string;
+  highlightBorder: string;
+}
+
+function getSlideThemePalette(theme: 'light' | 'dark' | 'executive' = 'light'): SlideThemePalette {
+  if (theme === 'dark') {
+    return {
+      bg: '#0F172A',
+      bgGradient: 'linear-gradient(135deg, #0F172A 0%, #1E293B 100%)',
+      isDark: true,
+      title: '#F8FAFC',
+      subtitle: '#CBD5E1',
+      text: '#E2E8F0',
+      muted: '#94A3B8',
+      accent: '#3B82F6',
+      accentSoft: '#1E3A5F',
+      accentBorder: '#3B82F6',
+      accentText: '#E0F2FE',
+      cardBg: '#1E293B',
+      cardBorder: '#334155',
+      cardHeaderBg: '#334155',
+      cardHeaderText: '#F8FAFC',
+      divider: '#334155',
+      tableHeaderBg: '#1D4ED8',
+      tableHeaderText: '#FFFFFF',
+      tableRowBg: '#0F172A',
+      tableStripeBg: '#1E293B',
+      tableBorder: '#334155',
+      tableText: '#F1F5F9',
+      chartBg: '#1E293B',
+      highlightBg: '#172554',
+      highlightBorder: '#60A5FA',
+    };
+  }
+  if (theme === 'executive') {
+    return {
+      bg: '#F8FAFC',
+      isDark: false,
+      title: '#0F172A',
+      subtitle: '#475569',
+      text: '#1E293B',
+      muted: '#64748B',
+      accent: '#1E3A8A',
+      accentSoft: '#EEF2FF',
+      accentBorder: '#93C5FD',
+      accentText: '#1E3A8A',
+      cardBg: '#FFFFFF',
+      cardBorder: '#CBD5E1',
+      cardHeaderBg: '#E2E8F0',
+      cardHeaderText: '#0F172A',
+      divider: '#CBD5E1',
+      tableHeaderBg: '#0F172A',
+      tableHeaderText: '#FFFFFF',
+      tableRowBg: '#FFFFFF',
+      tableStripeBg: '#F1F5F9',
+      tableBorder: '#CBD5E1',
+      tableText: '#0F172A',
+      chartBg: '#FFFFFF',
+      highlightBg: '#EFF6FF',
+      highlightBorder: '#1E3A8A',
+    };
+  }
+  return {
+    bg: '#FFFFFF',
+    isDark: false,
+    title: '#0F172A',
+    subtitle: '#475569',
+    text: '#1E293B',
+    muted: '#64748B',
+    accent: '#2563EB',
+    accentSoft: '#EFF6FF',
+    accentBorder: '#BFDBFE',
+    accentText: '#1E3A8A',
+    cardBg: '#F8FAFC',
+    cardBorder: '#CBD5E1',
+    cardHeaderBg: '#E2E8F0',
+    cardHeaderText: '#0F172A',
+    divider: '#E2E8F0',
+    tableHeaderBg: '#1E3A8A',
+    tableHeaderText: '#FFFFFF',
+    tableRowBg: '#FFFFFF',
+    tableStripeBg: '#F8FAFC',
+    tableBorder: '#CBD5E1',
+    tableText: '#1E293B',
+    chartBg: '#FFFFFF',
+    highlightBg: '#EFF6FF',
+    highlightBorder: '#2563EB',
+  };
+}
+
+function getKpiToneColors(
+  tone: 'blue' | 'green' | 'amber' | 'purple' | 'red' | undefined,
+  isDark: boolean,
+): { bg: string; border: string; text: string } {
+  const key = tone ?? 'blue';
+  if (isDark) {
+    const darkMap = {
+      blue: { bg: '#172554', border: '#3B82F6', text: '#E0F2FE' },
+      green: { bg: '#064E3B', border: '#10B981', text: '#D1FAE5' },
+      amber: { bg: '#451A03', border: '#F59E0B', text: '#FEF3C7' },
+      purple: { bg: '#2E1065', border: '#A855F7', text: '#F3E8FF' },
+      red: { bg: '#450A0A', border: '#EF4444', text: '#FEE2E2' },
+    };
+    return darkMap[key];
+  }
+  const lightMap = {
+    blue: { bg: '#EFF6FF', border: '#BFDBFE', text: '#1E3A8A' },
+    green: { bg: '#ECFDF5', border: '#A7F3D0', text: '#065F46' },
+    amber: { bg: '#FFFBEB', border: '#FDE68A', text: '#92400E' },
+    purple: { bg: '#F5F3FF', border: '#DDD6FE', text: '#5B21B6' },
+    red: { bg: '#FEF2F2', border: '#FECACA', text: '#991B1B' },
+  };
+  return lightMap[key];
+}
+
+let compositeElSeq = 0;
+function makeCompositeElId(suffix: string): string {
+  compositeElSeq = (compositeElSeq + 1) % 100_000;
+  return `el_${Date.now().toString(36)}_${compositeElSeq.toString(36)}_${suffix}`;
+}
+
+function buildCompositeHeaderElements(
+  title: string,
+  subtitle: string | undefined,
+  palette: SlideThemePalette,
+): SlideElementData[] {
+  const els: SlideElementData[] = [
+    {
+      id: makeCompositeElId('t'),
+      type: 'title',
+      x: 40,
+      y: 20,
+      w: 880,
+      h: 42,
+      content: title,
+      fontSize: 24,
+      bold: true,
+      textColor: palette.title,
+      autoFit: 'normal',
+    },
+  ];
+  if (subtitle) {
+    els.push({
+      id: makeCompositeElId('s'),
+      type: 'text',
+      x: 40,
+      y: 64,
+      w: 880,
+      h: 22,
+      content: subtitle,
+      fontSize: 12,
+      textColor: palette.subtitle,
+      autoFit: 'normal',
+    });
+  }
+  els.push({
+    id: makeCompositeElId('div'),
+    type: 'line',
+    shapeKind: 'line',
+    x: 40,
+    y: subtitle ? 90 : 68,
+    w: 880,
+    h: 2,
+    content: '',
+    borderColor: palette.divider,
+    borderWidth: 1.5,
+    borderDash: 'solid',
+  });
+  return els;
+}
+
+function buildCompositePanelElements(
+  panel: SlideCompositePanelSpec,
+  rect: { x: number; y: number; w: number; h: number },
+  palette: SlideThemePalette,
+): SlideElementData[] {
+  const kind =
+    panel.kind ??
+    (panel.series && panel.series.length > 0
+      ? 'chart'
+      : (panel.headers?.length || panel.rows?.length)
+        ? 'table'
+        : 'bullets');
+
+  if (kind === 'chart' && panel.series && panel.series.length > 0 && panel.series.some((s) => s.values.length > 0)) {
+    const chartType = panel.chartType ?? 'col';
+    const maxLen = Math.max(...panel.series.map((s) => s.values.length));
+    const categories =
+      panel.categories && panel.categories.length > 0
+        ? panel.categories
+        : Array.from({ length: maxLen }, (_, i) => `项目 ${i + 1}`);
+    const styledSeries: SlideChartSeries[] = panel.series.map((s, sIdx) => ({
+      name: s.name || `系列 ${sIdx + 1}`,
+      values: s.values,
+      color: s.color ?? SLIDE_CHART_PALETTE[sIdx % SLIDE_CHART_PALETTE.length],
+      ...(chartType === 'pie' || chartType === 'doughnut'
+        ? { pointColors: categories.map((_, cIdx) => SLIDE_CHART_PALETTE[cIdx % SLIDE_CHART_PALETTE.length]) }
+        : {}),
+    }));
+    const darkChart = isDarkHexColor(palette.chartBg);
+    const chartData: SlideChartData = {
+      chartType,
+      title: panel.title,
+      categories,
+      series: styledSeries,
+      showLegend: styledSeries.length > 1 || chartType === 'pie' || chartType === 'doughnut',
+      legendPos: chartType === 'pie' || chartType === 'doughnut' ? 'r' : 'b',
+      showDataLabels: true,
+      bgColor: palette.chartBg,
+      borderColor: palette.cardBorder,
+      titleColor: darkChart ? '#F8FAFC' : '#0F172A',
+      catLabelColor: darkChart ? '#CBD5E1' : '#334155',
+      valLabelColor: darkChart ? '#94A3B8' : '#64748B',
+      dataLabelColor: darkChart ? '#F8FAFC' : '#1E293B',
+      axisColor: darkChart ? '#475569' : '#CBD5E1',
+      gridColor: darkChart ? '#334155' : '#E2E8F0',
+    };
+    return [
+      {
+        id: makeCompositeElId('ch'),
+        type: 'chart',
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: rect.h,
+        content: panel.title || styledSeries.map((s) => s.name).join(' / '),
+        chart: chartData,
+        bgColor: palette.chartBg,
+        borderColor: palette.cardBorder,
+      },
+    ];
+  }
+
+  if (kind === 'table' && ((panel.headers && panel.headers.length > 0) || (panel.rows && panel.rows.length > 0))) {
+    const out: SlideElementData[] = [];
+    let tableY = rect.y;
+    let tableH = rect.h;
+    if (panel.title) {
+      out.push({
+        id: makeCompositeElId('th'),
+        type: 'text',
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: 24,
+        content: panel.title,
+        fontSize: 13,
+        bold: true,
+        textColor: palette.title,
+        autoFit: 'normal',
+      });
+      tableY += 28;
+      tableH = Math.max(64, rect.h - 28);
+    }
+    const table = buildStyledSlideTable({
+      headers: panel.headers ?? [],
+      rows: panel.rows ?? [],
+      w: rect.w,
+      h: tableH,
+      headerBgColor: palette.tableHeaderBg,
+      headerTextColor: palette.tableHeaderText,
+      rowBgColor: palette.tableRowBg,
+      stripeBgColor: palette.tableStripeBg,
+      borderColor: palette.tableBorder,
+      textColor: palette.tableText,
+      fontSize: 11,
+    });
+    out.push({
+      id: makeCompositeElId('tb'),
+      type: 'table',
+      x: rect.x,
+      y: tableY,
+      w: rect.w,
+      h: tableH,
+      content: table.rows.map((r) => r.map((c) => c.text).join(' | ')).join('\n'),
+      table,
+    });
+    return out;
+  }
+
+  if (kind === 'cards' && panel.items && panel.items.length > 0) {
+    const out: SlideElementData[] = [];
+    let topY = rect.y;
+    let availH = rect.h;
+    if (panel.title) {
+      out.push({
+        id: makeCompositeElId('ct'),
+        type: 'text',
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: 24,
+        content: panel.title,
+        fontSize: 13,
+        bold: true,
+        textColor: palette.title,
+        autoFit: 'normal',
+      });
+      topY += 28;
+      availH = Math.max(60, rect.h - 28);
+    }
+    const items = panel.items.slice(0, 4);
+    const gap = 10;
+    const itemH = Math.max(36, Math.floor((availH - gap * (items.length - 1)) / items.length));
+    items.forEach((item, i) => {
+      out.push({
+        id: makeCompositeElId(`sc${i}`),
+        type: 'card',
+        x: rect.x,
+        y: topY + i * (itemH + gap),
+        w: rect.w,
+        h: itemH,
+        content: item,
+        bgColor: palette.cardBg,
+        borderColor: palette.cardBorder,
+        borderWidth: 1,
+        borderRadius: 8,
+        textColor: palette.text,
+        fontSize: 12.5,
+        align: 'left',
+        valign: 'middle',
+        padding: [6, 12, 6, 12],
+        autoFit: 'normal',
+      });
+    });
+    return out;
+  }
+
+  // Default: bullets card
+  const lines: string[] = [];
+  if (panel.title) lines.push(panel.title);
+  if (panel.items && panel.items.length > 0) {
+    for (const it of panel.items) {
+      lines.push(it.startsWith('•') || it.startsWith('-') ? it : `• ${it}`);
+    }
+  }
+  const content = lines.join('\n') || panel.title || '核心要点';
+  return [
+    {
+      id: makeCompositeElId('bl'),
+      type: 'card',
+      x: rect.x,
+      y: rect.y,
+      w: rect.w,
+      h: rect.h,
+      content,
+      bgColor: palette.cardBg,
+      borderColor: palette.cardBorder,
+      borderWidth: 1,
+      borderRadius: 10,
+      textColor: palette.text,
+      fontSize: 13,
+      align: 'left',
+      valign: 'top',
+      padding: [12, 14, 12, 14],
+      autoFit: 'normal',
+    },
+  ];
+}
+
+function rectsOverlapPx(
+  a: { x: number; y: number; w: number; h: number },
+  b: { x: number; y: number; w: number; h: number },
+  pad = 4,
+): boolean {
+  const interW = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+  const interH = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  return interW > -pad && interH > -pad;
+}
+
+function allocateAutoSlideSlot(
+  page: SlidePageData,
+  kind: 'title' | 'text' | 'card' | 'chart' | 'table' | 'shape',
+  reqW?: number,
+  reqH?: number,
+  ignoreBodyId?: string,
+): { x: number; y: number; w: number; h: number } {
+  const existing = page.elements.filter((e) => {
+    if (e.fromMaster || e.type === 'line') return false;
+    if (ignoreBodyId && e.id === ignoreBodyId) return false;
+    if (e.type === 'shape' && !e.content.trim()) return false;
+    return true;
+  });
+
+  if (kind === 'title') {
+    return { x: 40, y: 24, w: reqW ?? 880, h: reqH ?? 46 };
+  }
+
+  let candidates: Array<{ x: number; y: number; w: number; h: number }>;
+  if (kind === 'card' || kind === 'shape') {
+    candidates = [
+      { x: 40, y: 104, w: 208, h: 84 },
+      { x: 264, y: 104, w: 208, h: 84 },
+      { x: 488, y: 104, w: 208, h: 84 },
+      { x: 712, y: 104, w: 208, h: 84 },
+      { x: 40, y: 204, w: 432, h: 140 },
+      { x: 488, y: 204, w: 432, h: 140 },
+      { x: 40, y: 360, w: 432, h: 140 },
+      { x: 488, y: 360, w: 432, h: 140 },
+    ];
+  } else if (kind === 'chart' || kind === 'table') {
+    candidates = [
+      { x: 40, y: 204, w: 432, h: 280 },
+      { x: 488, y: 204, w: 432, h: 280 },
+      { x: 40, y: 104, w: 432, h: 192 },
+      { x: 488, y: 104, w: 432, h: 192 },
+      { x: 40, y: 312, w: 432, h: 192 },
+      { x: 488, y: 312, w: 432, h: 192 },
+    ];
+  } else {
+    candidates = [
+      { x: 40, y: 104, w: 880, h: 92 },
+      { x: 40, y: 208, w: 880, h: 92 },
+      { x: 40, y: 312, w: 880, h: 92 },
+      { x: 40, y: 416, w: 880, h: 88 },
+      { x: 40, y: 204, w: 432, h: 136 },
+      { x: 488, y: 204, w: 432, h: 136 },
+    ];
+  }
+
+  for (const slot of candidates) {
+    const w = reqW !== undefined ? Math.min(reqW, slot.w) : slot.w;
+    const h = reqH !== undefined ? Math.min(reqH, slot.h) : slot.h;
+    const box = { x: slot.x, y: slot.y, w, h };
+    if (!existing.some((el) => rectsOverlapPx(box, el, 2))) {
+      return box;
+    }
+  }
+  const fallback = candidates[candidates.length - 1];
+  return {
+    x: fallback.x,
+    y: fallback.y,
+    w: reqW ?? fallback.w,
+    h: reqH ?? fallback.h,
+  };
+}
+
+function clampSmallSlideOvershoot(
+  rect: { x: number; y: number; w: number; h: number },
+  slideW: number,
+  slideH: number,
+  label: string,
+  warnings: string[],
+): { x: number; y: number; w: number; h: number } {
+  // Never silently hide elements starting completely outside the slide canvas
+  if (rect.x >= slideW || rect.y >= slideH || rect.x + rect.w <= 0 || rect.y + rect.h <= 0) {
+    return rect;
+  }
+  const overLeft = rect.x < 0 ? -rect.x : 0;
+  const overTop = rect.y < 0 ? -rect.y : 0;
+  const overRight = rect.x + rect.w > slideW ? rect.x + rect.w - slideW : 0;
+  const overBottom = rect.y + rect.h > slideH ? rect.y + rect.h - slideH : 0;
+  const maxOver = Math.max(overLeft, overTop, overRight, overBottom);
+  if (maxOver === 0 || maxOver > 48) {
+    return rect;
+  }
+  const marginX = 24;
+  const marginY = 16;
+  const maxW = slideW - marginX * 2;
+  const maxH = slideH - marginY * 2;
+  const w = Math.min(rect.w, maxW);
+  const h = Math.min(rect.h, maxH);
+  let x = Math.max(marginX, rect.x);
+  let y = Math.max(marginY, rect.y);
+  if (x + w > slideW - marginX) x = Math.max(marginX, slideW - marginX - w);
+  if (y + h > slideH - marginY) y = Math.max(marginY, slideH - marginY - h);
+  warnings.push(
+    `画布自愈：元素${label}轻微越界（${Math.round(maxOver)}px ≤ 48px），已自动钳制至安全画布区 [${marginX}..${slideW - marginX}] × [${marginY}..${slideH - marginY}]。`,
+  );
+  return { x, y, w, h };
+}
+
 function executeSlideOpsInternal(
   ydoc: Y.Doc,
   rawOperations: SlideToolOperation[],
@@ -4057,10 +7059,24 @@ function executeSlideOpsInternal(
   if (!Array.isArray(rawOperations) || rawOperations.length === 0) {
     throw new Error('slideOperations 必须为非空数组');
   }
-  const operations = rawOperations.map((item) => normalizeSlideOperation(item));
+  const { operations, warnings: batchWarnings } = normalizeSlideOperationsBatch(rawOperations);
   const model = new SlidesYjsModel(ydoc);
   const summaryLines: string[] = [];
+  const warnings: string[] = [...batchWarnings];
   const touchedSlideIds = new Set<string>();
+  const freshSlideBodyMeta = new Map<
+    string,
+    { bodyElId: string; hasSubtitle: boolean; isMultiLineBullets: boolean }
+  >();
+  const slideWidgetStats = new Map<
+    string,
+    { charts: number; tables: number; cards: number; shapes: number }
+  >();
+  const bumpWidget = (slideId: string, key: 'charts' | 'tables' | 'cards' | 'shapes') => {
+    const cur = slideWidgetStats.get(slideId) ?? { charts: 0, tables: 0, cards: 0, shapes: 0 };
+    cur[key]++;
+    slideWidgetStats.set(slideId, cur);
+  };
   let isHighRisk = false;
 
   ydoc.transact(() => {
@@ -4079,6 +7095,18 @@ function executeSlideOpsInternal(
             origin,
           });
           touchedSlideIds.add(res.slideId);
+          if (op.bodyText?.trim()) {
+            const createdPage = model.listSlides().find((s) => s.id === res.slideId);
+            const bodyEl = createdPage?.elements.find((e) => e.id.endsWith('_b'));
+            if (bodyEl) {
+              const lines = op.bodyText.trim().split(/\r?\n/).filter((l) => l.trim().length > 0);
+              freshSlideBodyMeta.set(res.slideId, {
+                bodyElId: bodyEl.id,
+                hasSubtitle: Boolean(op.subtitle?.trim()),
+                isMultiLineBullets: lines.length >= 2,
+              });
+            }
+          }
           summaryLines.push(res.summary);
           break;
         }
@@ -4100,14 +7128,34 @@ function executeSlideOpsInternal(
           const elType = op.elementType === 'title' || op.elementType === 'card' ? op.elementType : 'text';
           const bgColor = elType === 'card' ? (op.bgColor ?? '#EFF6FF') : op.bgColor;
           const darkCard = isDarkHexColor(bgColor ?? target.background);
+          const slideW = target.slideWidth ?? 960;
+          const slideH = target.slideHeight ?? 540;
+          const ignoreBodyId = freshSlideBodyMeta.get(target.id)?.bodyElId;
+          let box: { x: number; y: number; w: number; h: number };
+          if (op.x === undefined && op.y === undefined) {
+            box = allocateAutoSlideSlot(target, elType, op.w, op.h, ignoreBodyId);
+          } else {
+            box = clampSmallSlideOvershoot(
+              {
+                x: op.x ?? 40,
+                y: op.y ?? (elType === 'title' ? 24 : 260),
+                w: op.w ?? (elType === 'card' ? 208 : 880),
+                h: op.h ?? (elType === 'title' ? 48 : elType === 'card' ? 96 : 140),
+              },
+              slideW,
+              slideH,
+              `「${content.slice(0, 14)}」`,
+              warnings,
+            );
+          }
           model.addElement(
             target.id,
             {
               type: elType,
-              x: op.x ?? 40,
-              y: op.y ?? (elType === 'title' ? 24 : 260),
-              w: op.w ?? 880,
-              h: op.h ?? (elType === 'title' ? 48 : 140),
+              x: box.x,
+              y: box.y,
+              w: box.w,
+              h: box.h,
               content,
               ...(op.paragraphs ? { paragraphs: op.paragraphs } : {}),
               fontSize: op.fontSize ?? (elType === 'title' ? 26 : 15),
@@ -4137,6 +7185,7 @@ function executeSlideOpsInternal(
             },
             origin,
           );
+          if (elType === 'card') bumpWidget(target.id, 'cards');
           touchedSlideIds.add(target.id);
           summaryLines.push(`向第 ${idx + 1} 页添加${elType === 'card' ? '高亮卡片' : elType === 'title' ? '标题' : '文本'}元素`);
           break;
@@ -4148,6 +7197,26 @@ function executeSlideOpsInternal(
           }
           if (op.series.every((s) => !s.values || s.values.length === 0)) {
             throw new Error('add_chart 的 series[].values 不能为空');
+          }
+          const slideW = target.slideWidth ?? 960;
+          const slideH = target.slideHeight ?? 540;
+          const ignoreBodyId = freshSlideBodyMeta.get(target.id)?.bodyElId;
+          let box: { x: number; y: number; w: number; h: number };
+          if (op.x === undefined && op.y === undefined) {
+            box = allocateAutoSlideSlot(target, 'chart', op.w, op.h, ignoreBodyId);
+          } else {
+            box = clampSmallSlideOvershoot(
+              {
+                x: op.x ?? 40,
+                y: op.y ?? 204,
+                w: Math.max(140, op.w ?? 432),
+                h: Math.max(100, op.h ?? 280),
+              },
+              slideW,
+              slideH,
+              `图表「${op.title || op.chartType}」`,
+              warnings,
+            );
           }
           const maxLen = Math.max(...op.series.map((s) => s.values.length));
           const categories =
@@ -4193,10 +7262,10 @@ function executeSlideOpsInternal(
             target.id,
             {
               type: 'chart',
-              x: op.x,
-              y: op.y,
-              w: Math.max(140, op.w),
-              h: Math.max(100, op.h),
+              x: box.x,
+              y: box.y,
+              w: Math.max(140, box.w),
+              h: Math.max(100, box.h),
               content: op.title || styledSeries.map((s) => s.name).join(' / '),
               chart: chartData,
               bgColor: chartBg,
@@ -4204,6 +7273,7 @@ function executeSlideOpsInternal(
             },
             origin,
           );
+          bumpWidget(target.id, 'charts');
           touchedSlideIds.add(target.id);
           summaryLines.push(`向第 ${idx + 1} 页插入原生图表「${op.title || op.chartType}」(${op.chartType})`);
           break;
@@ -4213,20 +7283,41 @@ function executeSlideOpsInternal(
           if (op.headers.length === 0 && op.rows.length === 0) {
             throw new Error('add_table 必须提供 headers 或 rows');
           }
-          const table = buildStyledSlideTable(op);
+          const slideW = target.slideWidth ?? 960;
+          const slideH = target.slideHeight ?? 540;
+          const ignoreBodyId = freshSlideBodyMeta.get(target.id)?.bodyElId;
+          let box: { x: number; y: number; w: number; h: number };
+          if (op.x === undefined && op.y === undefined) {
+            box = allocateAutoSlideSlot(target, 'table', op.w, op.h, ignoreBodyId);
+          } else {
+            box = clampSmallSlideOvershoot(
+              {
+                x: op.x ?? 40,
+                y: op.y ?? 204,
+                w: Math.max(160, op.w ?? 880),
+                h: Math.max(64, op.h ?? 240),
+              },
+              slideW,
+              slideH,
+              '表格',
+              warnings,
+            );
+          }
+          const table = buildStyledSlideTable({ ...op, w: box.w, h: box.h });
           model.addElement(
             target.id,
             {
               type: 'table',
-              x: op.x,
-              y: op.y,
-              w: Math.max(160, op.w),
-              h: Math.max(64, op.h),
+              x: box.x,
+              y: box.y,
+              w: Math.max(160, box.w),
+              h: Math.max(64, box.h),
               content: table.rows.map((r) => r.map((c) => c.text).join(' | ')).join('\n'),
               table,
             },
             origin,
           );
+          bumpWidget(target.id, 'tables');
           touchedSlideIds.add(target.id);
           summaryLines.push(`向第 ${idx + 1} 页插入原生表格（${table.rows.length} 行 × ${table.colWidths.length} 列）`);
           break;
@@ -4236,14 +7327,34 @@ function executeSlideOpsInternal(
           const presetGeom = op.presetGeom && isKnownPresetGeometry(op.presetGeom) ? op.presetGeom : undefined;
           const bgColor = op.bgColor ?? '#2563EB';
           const text = (op.content ?? '').trim();
+          const slideW = target.slideWidth ?? 960;
+          const slideH = target.slideHeight ?? 540;
+          const ignoreBodyId = freshSlideBodyMeta.get(target.id)?.bodyElId;
+          let box: { x: number; y: number; w: number; h: number };
+          if (op.x === undefined && op.y === undefined) {
+            box = allocateAutoSlideSlot(target, 'shape', op.w ?? 180, op.h ?? 64, ignoreBodyId);
+          } else {
+            box = clampSmallSlideOvershoot(
+              {
+                x: op.x ?? 40,
+                y: op.y ?? 110,
+                w: Math.max(4, op.w ?? 180),
+                h: Math.max(4, op.h ?? 60),
+              },
+              slideW,
+              slideH,
+              `图形(${presetGeom ?? op.shapeKind ?? 'rect'})`,
+              warnings,
+            );
+          }
           model.addElement(
             target.id,
             {
               type: text ? 'card' : 'shape',
-              x: op.x,
-              y: op.y,
-              w: Math.max(4, op.w),
-              h: Math.max(4, op.h),
+              x: box.x,
+              y: box.y,
+              w: Math.max(4, box.w),
+              h: Math.max(4, box.h),
               content: text,
               shapeKind: op.shapeKind ?? (presetGeom === 'ellipse' ? 'ellipse' : presetGeom === 'roundRect' ? 'roundRect' : 'rect'),
               ...(presetGeom ? { presetGeom } : {}),
@@ -4256,7 +7367,7 @@ function executeSlideOpsInternal(
               ...(op.borderRadius !== undefined
                 ? { borderRadius: op.borderRadius }
                 : presetGeom === 'roundRect'
-                  ? { borderRadius: Math.round(Math.min(op.w, op.h) * 0.16) }
+                  ? { borderRadius: Math.round(Math.min(box.w, box.h) * 0.16) }
                   : {}),
               textColor: op.textColor ?? (isDarkHexColor(bgColor) ? '#FFFFFF' : '#0F172A'),
               fontSize: op.fontSize ?? 13,
@@ -4270,6 +7381,7 @@ function executeSlideOpsInternal(
             },
             origin,
           );
+          if (text) bumpWidget(target.id, 'shapes');
           touchedSlideIds.add(target.id);
           summaryLines.push(`向第 ${idx + 1} 页添加矢量图形（${presetGeom ?? op.shapeKind ?? 'rect'}）`);
           break;
@@ -4283,10 +7395,10 @@ function executeSlideOpsInternal(
               type: 'line',
               shapeKind: 'line',
               ...(presetGeom ? { presetGeom } : {}),
-              x: op.x,
-              y: op.y,
-              w: Math.max(1, op.w),
-              h: Math.max(1, op.h),
+              x: op.x ?? 40,
+              y: op.y ?? 90,
+              w: Math.max(1, op.w ?? 880),
+              h: Math.max(1, op.h ?? 2),
               content: '',
               borderColor: op.color ?? '#94A3B8',
               borderWidth: op.strokeWidth ?? 1.5,
@@ -4351,13 +7463,517 @@ function executeSlideOpsInternal(
           summaryLines.push(`删除第 ${idx + 1} 页幻灯片「${target.title}」`);
           break;
         }
+        case 'build_cover_slide': {
+          const themeKey = op.theme ?? 'executive';
+          const isExecCover = themeKey === 'executive';
+          const palette = getSlideThemePalette(isExecCover ? 'dark' : themeKey);
+          const accentBarColor = isExecCover ? '#D97706' : palette.accent;
+          const elements: SlideElementData[] = [
+            {
+              id: makeCompositeElId('bar'),
+              type: 'shape',
+              shapeKind: 'rect',
+              x: 64,
+              y: 128,
+              w: 96,
+              h: 6,
+              content: '',
+              bgColor: accentBarColor,
+            },
+            {
+              id: makeCompositeElId('title'),
+              type: 'title',
+              x: 64,
+              y: 152,
+              w: 832,
+              h: 108,
+              content: op.title,
+              fontSize: 38,
+              bold: true,
+              textColor: palette.title,
+              align: 'left',
+              valign: 'bottom',
+              autoFit: 'normal',
+            },
+          ];
+          if (op.subtitle) {
+            elements.push({
+              id: makeCompositeElId('sub'),
+              type: 'text',
+              x: 64,
+              y: 274,
+              w: 800,
+              h: 56,
+              content: op.subtitle,
+              fontSize: 18,
+              textColor: palette.subtitle,
+              align: 'left',
+              valign: 'top',
+              autoFit: 'normal',
+            });
+          }
+          elements.push({
+            id: makeCompositeElId('rule'),
+            type: 'line',
+            shapeKind: 'line',
+            x: 64,
+            y: 368,
+            w: 832,
+            h: 2,
+            content: '',
+            borderColor: palette.divider,
+            borderWidth: 1.5,
+          });
+          const metaLine = [op.presenter, op.date].filter(Boolean).join('  ·  ');
+          if (metaLine) {
+            elements.push({
+              id: makeCompositeElId('meta'),
+              type: 'text',
+              x: 64,
+              y: 392,
+              w: 832,
+              h: 36,
+              content: metaLine,
+              fontSize: 14,
+              textColor: palette.muted,
+              align: 'left',
+              valign: 'middle',
+              autoFit: 'normal',
+            });
+          }
+          const created = model.addSlide(
+            {
+              title: op.title,
+              background: palette.bg,
+              ...(palette.bgGradient ? { backgroundGradient: palette.bgGradient } : {}),
+              slideWidth: 960,
+              slideHeight: 540,
+              notes: op.notes ?? '',
+              elements,
+            },
+            undefined,
+            origin,
+          );
+          touchedSlideIds.add(created.id);
+          summaryLines.push(`一键生成封面页「${op.title}」（${themeKey} 主题）`);
+          break;
+        }
+        case 'build_dashboard_slide': {
+          const palette = getSlideThemePalette(op.theme ?? 'light');
+          const elements: SlideElementData[] = buildCompositeHeaderElements(op.title, op.subtitle, palette);
+          const kpis = (op.kpis ?? []).slice(0, 5);
+          const hasKpis = kpis.length > 0;
+          if (hasKpis) {
+            const gap = 16;
+            const kpiW = Math.floor((880 - gap * (kpis.length - 1)) / kpis.length);
+            kpis.forEach((kpi, kIdx) => {
+              const colors = getKpiToneColors(kpi.tone, palette.isDark);
+              const content = [kpi.label, kpi.value, kpi.delta].filter(Boolean).join('\n');
+              elements.push({
+                id: makeCompositeElId(`kpi${kIdx}`),
+                type: 'card',
+                x: 40 + kIdx * (kpiW + gap),
+                y: 100,
+                w: kpiW,
+                h: 82,
+                content,
+                bgColor: colors.bg,
+                borderColor: colors.border,
+                borderWidth: 1.5,
+                borderRadius: 10,
+                textColor: colors.text,
+                fontSize: 13,
+                bold: true,
+                align: 'left',
+                valign: 'middle',
+                padding: [8, 12, 8, 12],
+                autoFit: 'normal',
+              });
+            });
+          }
+          const bodyTop = hasKpis ? 196 : 102;
+          const bodyBottom = op.footer ? 490 : 516;
+          const bodyH = bodyBottom - bodyTop;
+          if (op.left && op.right) {
+            elements.push(
+              ...buildCompositePanelElements(op.left, { x: 40, y: bodyTop, w: 432, h: bodyH }, palette),
+              ...buildCompositePanelElements(op.right, { x: 488, y: bodyTop, w: 432, h: bodyH }, palette),
+            );
+          } else if (op.left) {
+            elements.push(
+              ...buildCompositePanelElements(op.left, { x: 40, y: bodyTop, w: 880, h: bodyH }, palette),
+            );
+          } else if (op.right) {
+            elements.push(
+              ...buildCompositePanelElements(op.right, { x: 40, y: bodyTop, w: 880, h: bodyH }, palette),
+            );
+          }
+          if (op.footer) {
+            elements.push({
+              id: makeCompositeElId('ft'),
+              type: 'text',
+              x: 40,
+              y: 498,
+              w: 880,
+              h: 22,
+              content: op.footer,
+              fontSize: 11,
+              textColor: palette.muted,
+              align: 'left',
+              valign: 'middle',
+              autoFit: 'normal',
+            });
+          }
+          const created = model.addSlide(
+            {
+              title: op.title,
+              background: palette.bg,
+              ...(palette.bgGradient ? { backgroundGradient: palette.bgGradient } : {}),
+              slideWidth: 960,
+              slideHeight: 540,
+              notes: op.notes ?? '',
+              elements,
+            },
+            undefined,
+            origin,
+          );
+          touchedSlideIds.add(created.id);
+          summaryLines.push(`一键生成数据看板页「${op.title}」（${kpis.length} 张 KPI 卡）`);
+          break;
+        }
+        case 'build_comparison_slide': {
+          const palette = getSlideThemePalette(op.theme ?? 'light');
+          const elements: SlideElementData[] = buildCompositeHeaderElements(op.title, op.subtitle, palette);
+          const cols = op.columns.slice(0, 4);
+          const gap = 16;
+          const colW = Math.floor((880 - gap * (cols.length - 1)) / cols.length);
+          const colTop = 104;
+          const colBottom = op.conclusion ? 446 : 514;
+          const colH = colBottom - colTop;
+          cols.forEach((col, idx) => {
+            const cx = 40 + idx * (colW + gap);
+            const isHi = Boolean(col.highlight);
+            const hdrBg = isHi ? palette.accent : palette.cardHeaderBg;
+            const hdrText = isHi ? '#FFFFFF' : palette.cardHeaderText;
+            elements.push({
+              id: makeCompositeElId(`ch${idx}`),
+              type: 'card',
+              x: cx,
+              y: colTop,
+              w: colW,
+              h: 46,
+              content: col.badge ? `${col.title}  [${col.badge}]` : col.title,
+              bgColor: hdrBg,
+              borderColor: isHi ? palette.accent : palette.cardBorder,
+              borderWidth: 1,
+              borderRadius: 8,
+              textColor: hdrText,
+              fontSize: 14,
+              bold: true,
+              align: 'center',
+              valign: 'middle',
+              autoFit: 'normal',
+            });
+            elements.push({
+              id: makeCompositeElId(`cb${idx}`),
+              type: 'card',
+              x: cx,
+              y: colTop + 54,
+              w: colW,
+              h: colH - 54,
+              content:
+                col.points.map((pt) => (pt.startsWith('•') ? pt : `• ${pt}`)).join('\n') || '• 暂无要点',
+              bgColor: isHi ? palette.highlightBg : palette.cardBg,
+              borderColor: isHi ? palette.highlightBorder : palette.cardBorder,
+              borderWidth: isHi ? 2 : 1,
+              borderRadius: 8,
+              textColor: palette.text,
+              fontSize: 13,
+              align: 'left',
+              valign: 'top',
+              padding: [12, 14, 12, 14],
+              autoFit: 'normal',
+            });
+          });
+          if (op.conclusion) {
+            elements.push({
+              id: makeCompositeElId('conc'),
+              type: 'card',
+              x: 40,
+              y: 458,
+              w: 880,
+              h: 58,
+              content: op.conclusion,
+              bgColor: palette.accentSoft,
+              borderColor: palette.accentBorder,
+              borderWidth: 1.5,
+              borderRadius: 8,
+              textColor: palette.accentText,
+              fontSize: 13,
+              bold: true,
+              align: 'left',
+              valign: 'middle',
+              padding: [8, 14, 8, 14],
+              autoFit: 'normal',
+            });
+          }
+          const created = model.addSlide(
+            {
+              title: op.title,
+              background: palette.bg,
+              ...(palette.bgGradient ? { backgroundGradient: palette.bgGradient } : {}),
+              slideWidth: 960,
+              slideHeight: 540,
+              notes: op.notes ?? '',
+              elements,
+            },
+            undefined,
+            origin,
+          );
+          touchedSlideIds.add(created.id);
+          summaryLines.push(`一键生成多列对比页「${op.title}」（${cols.length} 列）`);
+          break;
+        }
+        case 'build_timeline_slide': {
+          const palette = getSlideThemePalette(op.theme ?? 'light');
+          const elements: SlideElementData[] = buildCompositeHeaderElements(op.title, op.subtitle, palette);
+          const steps = op.steps.slice(0, 6);
+          const gap = 28;
+          const stepW = Math.floor((880 - gap * (steps.length - 1)) / steps.length);
+          const hasAnyMetric = steps.some((s) => Boolean(s.metric));
+          const detailH = hasAnyMetric ? 228 : op.footer ? 296 : 316;
+          steps.forEach((step, idx) => {
+            const sx = 40 + idx * (stepW + gap);
+            const stepColor = SLIDE_CHART_PALETTE[idx % SLIDE_CHART_PALETTE.length];
+            elements.push({
+              id: makeCompositeElId(`chev${idx}`),
+              type: 'card',
+              shapeKind: 'chevron',
+              presetGeom: 'chevron',
+              x: sx,
+              y: 112,
+              w: stepW,
+              h: 52,
+              content: step.phase,
+              bgColor: stepColor,
+              textColor: '#FFFFFF',
+              fontSize: 13,
+              bold: true,
+              align: 'center',
+              valign: 'middle',
+              autoFit: 'normal',
+            });
+            if (idx < steps.length - 1) {
+              elements.push({
+                id: makeCompositeElId(`arr${idx}`),
+                type: 'line',
+                shapeKind: 'line',
+                x: sx + stepW + 4,
+                y: 137,
+                w: gap - 8,
+                h: 2,
+                content: '',
+                borderColor: stepColor,
+                borderWidth: 2,
+                lineEndArrow: true,
+              });
+            }
+            elements.push({
+              id: makeCompositeElId(`det${idx}`),
+              type: 'card',
+              shapeKind: 'roundRect',
+              presetGeom: 'roundRect',
+              x: sx,
+              y: 180,
+              w: stepW,
+              h: detailH,
+              content: step.detail ? `${step.title}\n\n${step.detail}` : step.title,
+              bgColor: palette.cardBg,
+              borderColor: stepColor,
+              borderWidth: 1.5,
+              borderRadius: 10,
+              textColor: palette.text,
+              fontSize: 12.5,
+              align: 'left',
+              valign: 'top',
+              padding: [12, 12, 12, 12],
+              autoFit: 'normal',
+            });
+            if (step.metric) {
+              elements.push({
+                id: makeCompositeElId(`met${idx}`),
+                type: 'card',
+                shapeKind: 'roundRect',
+                presetGeom: 'roundRect',
+                x: sx,
+                y: 420,
+                w: stepW,
+                h: 52,
+                content: step.metric,
+                bgColor: palette.accentSoft,
+                borderColor: palette.accentBorder,
+                borderWidth: 1,
+                borderRadius: 8,
+                textColor: palette.accentText,
+                fontSize: 12.5,
+                bold: true,
+                align: 'center',
+                valign: 'middle',
+                autoFit: 'normal',
+              });
+            }
+          });
+          if (op.footer) {
+            elements.push({
+              id: makeCompositeElId('ft'),
+              type: 'text',
+              x: 40,
+              y: 492,
+              w: 880,
+              h: 26,
+              content: op.footer,
+              fontSize: 11,
+              textColor: palette.muted,
+              align: 'left',
+              valign: 'middle',
+              autoFit: 'normal',
+            });
+          }
+          const created = model.addSlide(
+            {
+              title: op.title,
+              background: palette.bg,
+              ...(palette.bgGradient ? { backgroundGradient: palette.bgGradient } : {}),
+              slideWidth: 960,
+              slideHeight: 540,
+              notes: op.notes ?? '',
+              elements,
+            },
+            undefined,
+            origin,
+          );
+          touchedSlideIds.add(created.id);
+          summaryLines.push(`一键生成流程时间轴页「${op.title}」（${steps.length} 个阶段）`);
+          break;
+        }
+        case 'build_two_column_slide': {
+          const palette = getSlideThemePalette(op.theme ?? 'light');
+          const elements: SlideElementData[] = buildCompositeHeaderElements(op.title, op.subtitle, palette);
+          const bodyTop = 104;
+          const bodyH = op.footer ? 380 : 408;
+          elements.push(
+            ...buildCompositePanelElements(op.left, { x: 40, y: bodyTop, w: 432, h: bodyH }, palette),
+            ...buildCompositePanelElements(op.right, { x: 488, y: bodyTop, w: 432, h: bodyH }, palette),
+          );
+          if (op.footer) {
+            elements.push({
+              id: makeCompositeElId('ft'),
+              type: 'text',
+              x: 40,
+              y: 496,
+              w: 880,
+              h: 24,
+              content: op.footer,
+              fontSize: 11,
+              textColor: palette.muted,
+              align: 'left',
+              valign: 'middle',
+              autoFit: 'normal',
+            });
+          }
+          const created = model.addSlide(
+            {
+              title: op.title,
+              background: palette.bg,
+              ...(palette.bgGradient ? { backgroundGradient: palette.bgGradient } : {}),
+              slideWidth: 960,
+              slideHeight: 540,
+              notes: op.notes ?? '',
+              elements,
+            },
+            undefined,
+            origin,
+          );
+          touchedSlideIds.add(created.id);
+          summaryLines.push(`一键生成左右双栏页「${op.title}」`);
+          break;
+        }
         default:
           throw new Error(`不支持的 PPT 操作 op="${String((op as Record<string, unknown>).op)}"`);
       }
     }
+
+    // Safe-Canvas Auto-Healing: promote or remove colliding add_slide bodyText placeholder
+    // when later ops in the same batch populate the slide with custom widgets (charts/tables/cards).
+    const pagesAfterOps = model.listSlides();
+    pagesAfterOps.forEach((page, pageIdx) => {
+      const meta = freshSlideBodyMeta.get(page.id);
+      if (!meta) return;
+      const bodyEl = page.elements.find((e) => e.id === meta.bodyElId);
+      if (!bodyEl) return;
+      const stats = slideWidgetStats.get(page.id) ?? { charts: 0, tables: 0, cards: 0, shapes: 0 };
+      const customWidgets = page.elements.filter(
+        (e) =>
+          e.id !== bodyEl.id &&
+          !e.fromMaster &&
+          (e.type === 'chart' || e.type === 'table' || e.type === 'card' || (e.type === 'shape' && e.content.trim())),
+      );
+      const collides = customWidgets.some((w) => {
+        const interW = Math.min(bodyEl.x + bodyEl.w, w.x + w.w) - Math.max(bodyEl.x, w.x);
+        const interH = Math.min(bodyEl.y + bodyEl.h, w.y + w.h) - Math.max(bodyEl.y, w.y);
+        if (interW <= 8 || interH <= 8) return false;
+        const ratio = (interW * interH) / Math.max(1, Math.min(bodyEl.w * bodyEl.h, w.w * w.h));
+        return ratio >= 0.15;
+      });
+      if (!collides) return;
+      const isMultiWidget = stats.charts > 0 || stats.tables > 0 || stats.cards + stats.shapes >= 2;
+      const isCompactSingleLine = !meta.isMultiLineBullets && bodyEl.content.trim().length <= 100;
+      if (!isMultiWidget && !isCompactSingleLine) return;
+
+      const subSlotBusy =
+        meta.hasSubtitle ||
+        page.elements.some(
+          (e) =>
+            e.id !== bodyEl.id &&
+            !e.id.endsWith('_t') &&
+            !e.fromMaster &&
+            e.type !== 'line' &&
+            e.y < 100 &&
+            e.y + e.h > 68,
+        );
+      if (!subSlotBusy) {
+        const compactText = bodyEl.content
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^[•\-*]\s*/, '').trim())
+          .filter(Boolean)
+          .join(' · ')
+          .slice(0, 100);
+        model.updateElement(
+          page.id,
+          bodyEl.id,
+          {
+            x: 40,
+            y: 70,
+            w: 880,
+            h: 24,
+            fontSize: 13,
+            content: compactText || bodyEl.content.trim(),
+            textColor: isDarkHexColor(page.background) ? '#CBD5E1' : '#64748B',
+          },
+          origin,
+        );
+        warnings.push(
+          `画布自愈：第 ${pageIdx + 1} 页 add_slide 的 bodyText 与自定义组件重叠，已自动收拢为紧凑副标题（y=70, h=24）。`,
+        );
+      } else {
+        model.deleteElement(page.id, bodyEl.id, origin);
+        warnings.push(
+          `画布自愈：第 ${pageIdx + 1} 页 add_slide 的 bodyText 与自定义组件重叠，已自动移除冲突占位框。`,
+        );
+      }
+    });
   }, origin);
 
-  const warnings: string[] = [];
   const layoutIssues: string[] = [];
   const finalPages = model.listSlides();
   finalPages.forEach((page, i) => {
@@ -4390,27 +8006,316 @@ export function applySlideOperations(
   return { dryRun: false, ...executeSlideOpsInternal(ydoc, operations, origin) };
 }
 
+// ============================================================================
+// PDF Operation Normalization, Smart Coordinate Scaling & Batch Execution
+// ============================================================================
+
+const PDF_OP_ALIASES: Record<string, PdfToolOperation['op']> = {
+  add_note: 'add_note',
+  note: 'add_note',
+  sticky_note: 'add_note',
+  add_sticky_note: 'add_note',
+  freetext: 'add_note',
+  comment: 'add_note',
+  add_comment: 'add_note',
+  add_highlight: 'add_highlight',
+  highlight: 'add_highlight',
+  add_underline: 'add_underline',
+  underline: 'add_underline',
+  add_strikeout: 'add_strikeout',
+  strikeout: 'add_strikeout',
+  strikethrough: 'add_strikeout',
+  add_strikethrough: 'add_strikeout',
+  add_rect: 'add_rect',
+  rect: 'add_rect',
+  rectangle: 'add_rect',
+  box: 'add_rect',
+  add_rectangle: 'add_rect',
+  add_box: 'add_rect',
+  add_stamp: 'add_stamp',
+  stamp: 'add_stamp',
+};
+
+function parsePdfCoordRaw(v: unknown): { value?: number; fromPercentString: boolean } {
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    return { value: v, fromPercentString: false };
+  }
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (!s) return { fromPercentString: false };
+    if (s.endsWith('%')) {
+      const n = Number(s.slice(0, -1).trim());
+      if (Number.isFinite(n)) return { value: n / 100, fromPercentString: true };
+    }
+    const n = Number(s);
+    if (Number.isFinite(n)) return { value: n, fromPercentString: false };
+  }
+  return { fromPercentString: false };
+}
+
+function roundPdfCoord(n: number): number {
+  return Math.round(n * 10_000) / 10_000;
+}
+
+function normalizePdfOpInternal(
+  raw: unknown,
+  opts?: { allowZeroPage?: boolean },
+): { op: PdfToolOperation; rawPage?: number; warnings: string[] } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('PDF 操作项必须是 JSON 对象');
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawOpName = String(obj.op ?? obj.action ?? obj.type ?? obj.kind ?? '').trim();
+  if (!rawOpName) throw new Error('PDF 操作缺少必需字段 "op"');
+  const op = PDF_OP_ALIASES[rawOpName.toLowerCase()];
+  if (!op) {
+    throw new Error(
+      `不支持的 PDF 操作 op="${rawOpName}"，可用操作：add_note / add_highlight / add_underline / add_strikeout / add_rect / add_stamp`,
+    );
+  }
+
+  const warnings: string[] = [];
+  const rawPageNum = asFiniteOpt(obj.page ?? obj.pageNumber ?? obj.pageIndex ?? obj.pageNum ?? obj.p);
+  const page =
+    rawPageNum !== undefined
+      ? opts?.allowZeroPage
+        ? Math.floor(rawPageNum)
+        : Math.max(1, Math.floor(rawPageNum))
+      : 1;
+
+  const nestedRect =
+    obj.rect && typeof obj.rect === 'object' && !Array.isArray(obj.rect)
+      ? (obj.rect as Record<string, unknown>)
+      : undefined;
+
+  const rx = parsePdfCoordRaw(obj.x ?? obj.left ?? nestedRect?.x ?? nestedRect?.left);
+  const ry = parsePdfCoordRaw(obj.y ?? obj.top ?? nestedRect?.y ?? nestedRect?.top);
+  const rw = parsePdfCoordRaw(obj.width ?? obj.w ?? nestedRect?.width ?? nestedRect?.w);
+  const rh = parsePdfCoordRaw(obj.height ?? obj.h ?? nestedRect?.height ?? nestedRect?.h);
+
+  const unscaledVals = [rx, ry, rw, rh]
+    .filter((c) => c.value !== undefined && !c.fromPercentString)
+    .map((c) => c.value as number);
+  const maxVal = unscaledVals.length > 0 ? Math.max(...unscaledVals) : 0;
+
+  let xScale = 1;
+  let yScale = 1;
+  if (maxVal > 100) {
+    xScale = 595;
+    yScale = 842;
+    warnings.push(
+      `PDF 坐标疑似为像素/点值（最大值 ${Math.round(maxVal)}），已按 A4 (595×842pt) 自动归一化到 0..1`,
+    );
+  } else if (maxVal > 1) {
+    xScale = 100;
+    yScale = 100;
+    warnings.push(
+      `PDF 坐标疑似为 0..100 百分比数值（最大值 ${maxVal}），已自动除以 100 归一化到 0..1`,
+    );
+  }
+
+  const resolveCoord = (parsed: { value?: number; fromPercentString: boolean }, scale: number): number | undefined => {
+    if (parsed.value === undefined) return undefined;
+    return parsed.fromPercentString ? parsed.value : parsed.value / scale;
+  };
+
+  let x = resolveCoord(rx, xScale);
+  let y = resolveCoord(ry, yScale);
+  let width = resolveCoord(rw, xScale);
+  let height = resolveCoord(rh, yScale);
+
+  if (x === undefined || !Number.isFinite(x)) x = 0.08;
+  if (y === undefined || !Number.isFinite(y)) y = 0.12;
+  x = roundPdfCoord(Math.max(0, Math.min(0.95, x)));
+  y = roundPdfCoord(Math.max(0, Math.min(0.95, y)));
+  if (width !== undefined && Number.isFinite(width)) {
+    width = roundPdfCoord(Math.max(0.02, Math.min(1 - x, width)));
+  } else {
+    width = undefined;
+  }
+  if (height !== undefined && Number.isFinite(height)) {
+    height = roundPdfCoord(Math.max(0.012, Math.min(1 - y, height)));
+  } else {
+    height = undefined;
+  }
+
+  const rawText = obj.text ?? obj.content ?? obj.comment ?? obj.note ?? obj.label;
+  const text = typeof rawText === 'string' && rawText.trim() ? rawText.trim() : undefined;
+  const rawQuote = obj.textQuote ?? obj.quote ?? obj.selectedText;
+  let textQuote: PdfToolOperationBase['textQuote'];
+  if (typeof rawQuote === 'string' && rawQuote.trim()) {
+    textQuote = rawQuote.trim();
+  } else if (rawQuote && typeof rawQuote === 'object' && !Array.isArray(rawQuote)) {
+    const q = rawQuote as Record<string, unknown>;
+    if (typeof q.exact === 'string' && q.exact.trim()) {
+      textQuote = {
+        exact: q.exact.trim(),
+        ...(typeof q.prefix === 'string' ? { prefix: q.prefix } : {}),
+        ...(typeof q.suffix === 'string' ? { suffix: q.suffix } : {}),
+      };
+    }
+  }
+
+  const rawColor = typeof obj.color === 'string' && obj.color.trim() ? obj.color.trim() : undefined;
+  const color = rawColor ? (normalizeHexColor(rawColor) ?? rawColor) : undefined;
+  const parsedOpacity = parsePdfCoordRaw(obj.opacity);
+  const opacity =
+    parsedOpacity.value !== undefined
+      ? Math.max(0.05, Math.min(1, parsedOpacity.value > 1 ? parsedOpacity.value / 100 : parsedOpacity.value))
+      : undefined;
+  const strokeWidth = asFiniteOpt(obj.strokeWidth ?? obj.lineWidth);
+
+  if (op === 'add_note') {
+    const noteText =
+      text ??
+      (typeof textQuote === 'string' ? textQuote : textQuote?.exact) ??
+      '';
+    if (!noteText) {
+      throw new Error('add_note 缺少批注文本 "text"');
+    }
+    return {
+      rawPage: rawPageNum !== undefined ? Math.floor(rawPageNum) : undefined,
+      warnings,
+      op: {
+        op: 'add_note',
+        page,
+        x,
+        y,
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+        text: noteText,
+        ...(textQuote ? { textQuote } : {}),
+        ...(color ? { color } : {}),
+        ...(opacity !== undefined ? { opacity } : {}),
+        ...(strokeWidth !== undefined ? { strokeWidth } : {}),
+      },
+    };
+  }
+
+  return {
+    rawPage: rawPageNum !== undefined ? Math.floor(rawPageNum) : undefined,
+    warnings,
+    op: {
+      op,
+      page,
+      x,
+      y,
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
+      ...(text ? { text } : {}),
+      ...(textQuote ? { textQuote } : {}),
+      ...(color ? { color } : {}),
+      ...(opacity !== undefined ? { opacity } : {}),
+      ...(strokeWidth !== undefined ? { strokeWidth } : {}),
+    },
+  };
+}
+
+/**
+ * Normalizes a single PDF annotation operation (handling op aliases, field aliases,
+ * and automatic 0..1 / percent / A4-point coordinate normalization).
+ */
+export function normalizePdfOperation(raw: unknown): PdfToolOperation {
+  return normalizePdfOpInternal(raw, { allowZeroPage: false }).op;
+}
+
+/**
+ * Batch-normalizes PDF annotation operations with:
+ * - 0-based page detection (shifts entire batch +1 when any op uses page=0)
+ * - Smart coordinate scale detection (0..1, %, 0..100, A4 pt 595x842)
+ * - Automatic vertical stagger (+0.085) when multiple annotations collide on the same (page, x, y)
+ */
+export function normalizePdfOperationsBatch(rawOps: unknown[]): {
+  operations: PdfToolOperation[];
+  warnings: string[];
+} {
+  if (!Array.isArray(rawOps)) {
+    throw new Error('pdfOperations 必须为数组');
+  }
+  const warningSet = new Set<string>();
+  const parsed = rawOps.map((item) => normalizePdfOpInternal(item, { allowZeroPage: true }));
+  const hasZeroPage = parsed.some((p) => p.rawPage === 0);
+  if (hasZeroPage) {
+    warningSet.add('检测到 0-based PDF 页码（page=0），已自动将批次中所有页码平移 +1 为 1-based');
+  }
+
+  const occupiedByPage = new Map<number, Array<{ x: number; y: number }>>();
+  const operations: PdfToolOperation[] = [];
+  let staggeredCount = 0;
+
+  for (const item of parsed) {
+    for (const w of item.warnings) warningSet.add(w);
+    const nextOp: PdfToolOperation = { ...item.op };
+    if (hasZeroPage && item.rawPage !== undefined && item.rawPage >= 0) {
+      nextOp.page = item.rawPage + 1;
+    } else {
+      nextOp.page = Math.max(1, nextOp.page);
+    }
+
+    const placed = occupiedByPage.get(nextOp.page) ?? [];
+    let guard = 0;
+    while (
+      placed.some((pt) => Math.abs(pt.x - nextOp.x) < 0.015 && Math.abs(pt.y - nextOp.y) < 0.015) &&
+      guard < 20
+    ) {
+      let nextY = roundPdfCoord(nextOp.y + 0.085);
+      if (nextY > 0.88) {
+        nextY = 0.12;
+        nextOp.x = roundPdfCoord(Math.min(0.75, nextOp.x + 0.24));
+      }
+      nextOp.y = Math.min(0.92, nextY);
+      staggeredCount++;
+      guard++;
+    }
+    placed.push({ x: nextOp.x, y: nextOp.y });
+    occupiedByPage.set(nextOp.page, placed);
+    operations.push(nextOp);
+  }
+
+  if (staggeredCount > 0) {
+    warningSet.add('检测到多条 PDF 批注重叠在同一坐标，已自动沿纵轴错峰排布（+0.085）以避免遮挡');
+  }
+
+  return {
+    operations,
+    warnings: Array.from(warningSet),
+  };
+}
+
 export function applyPdfOperations(
   ydoc: Y.Doc,
-  operations: PdfToolOperation[],
+  rawOperations: PdfToolOperation[],
   opts: { authorId: string; authorName: string; dryRun?: boolean; origin?: string },
 ): SuiteBatchResult {
-  if (!Array.isArray(operations) || operations.length === 0) {
+  if (!Array.isArray(rawOperations) || rawOperations.length === 0) {
     throw new Error('pdfOperations 必须为非空数组');
   }
+  const { operations, warnings } = normalizePdfOperationsBatch(rawOperations);
+  const opToKind: Record<PdfToolOperation['op'], PdfToolAnnotationKind> = {
+    add_note: 'note',
+    add_highlight: 'highlight',
+    add_underline: 'underline',
+    add_strikeout: 'strikeout',
+    add_rect: 'rect',
+    add_stamp: 'stamp',
+  };
+
   const run = (targetDoc: Y.Doc) => {
     const summaryLines: string[] = [];
     targetDoc.transact(() => {
       for (const op of operations) {
         const res = applyPdfToolAnnotation(targetDoc, {
-          kind: op.op === 'add_highlight' ? 'highlight' : 'note',
-          page: Number(op.page ?? 1) || 1,
-          x: Number(op.x ?? 0.1),
-          y: Number(op.y ?? 0.15),
-          width: op.op === 'add_highlight' ? op.width : undefined,
-          height: op.op === 'add_highlight' ? op.height : undefined,
+          kind: opToKind[op.op],
+          page: op.page,
+          x: op.x,
+          y: op.y,
+          width: op.width,
+          height: op.height,
           text: op.text,
+          textQuote: op.textQuote,
           color: op.color,
+          opacity: op.opacity,
+          strokeWidth: op.strokeWidth,
           authorId: opts.authorId,
           authorName: opts.authorName,
           origin: opts.origin ?? 'ai-agent',
@@ -4418,7 +8323,12 @@ export function applyPdfOperations(
         summaryLines.push(res.summary);
       }
     }, opts.origin ?? 'ai-agent');
-    return { operationsApplied: operations.length, summaryLines, isHighRisk: false };
+    return {
+      operationsApplied: operations.length,
+      summaryLines,
+      isHighRisk: false,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
   };
 
   if (opts.dryRun) {
