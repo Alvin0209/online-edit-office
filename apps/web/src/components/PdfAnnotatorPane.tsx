@@ -53,6 +53,7 @@ import {
   RotateCw,
   Scan,
   Search,
+  Sparkles,
   StickyNote,
   Strikethrough,
   Trash2,
@@ -64,6 +65,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { api } from '../api';
+import { pdfSelectionAnchor, type PdfSelectionAnchor } from '../aiSelection';
 import type { PrintDocumentSource } from '../print/printEngine';
 import { IS_DEMO_MODE, loadDemoAssetBytes } from '../demo/localDemoBackend';
 import { fileToBase64 } from '../fileUploadUtils';
@@ -94,6 +96,7 @@ interface PdfAnnotatorPaneProps {
   onPdfReplaced: () => void;
   onRegisterPrintProvider?: (fn: (() => PrintDocumentSource | null) | null) => void;
   onOpenPrintPreview?: (source: PrintDocumentSource) => void;
+  onOpenAiSelection?: (text: string, anchor: PdfSelectionAnchor) => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
@@ -1064,7 +1067,53 @@ interface PdfPageViewProps {
   onUpsertAnnotation: (ann: PdfAnnotationData) => void;
   onDeleteAnnotation: (id: string) => void;
   onJumpToPage: (pageNumber: number) => void;
+  onOpenAiSelection?: PdfAnnotatorPaneProps['onOpenAiSelection'];
   registerPageEl: (pageNumber: number, el: HTMLDivElement | null) => void;
+}
+
+// Mouse and keyboard actions must read a single current PDF text layer. A
+// browser selection spanning pages, notes, or the surrounding UI is ineligible.
+function readPdfTextSelection(frame: HTMLElement | null, rotation: number) {
+  const selection = window.getSelection();
+  if (!frame || !selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
+  const range = selection.getRangeAt(0);
+  if (!frame.querySelector('.pdf-text-layer')?.contains(range.commonAncestorContainer)) return null;
+  const text = selection.toString();
+  if (!text.trim()) return null;
+  const bounds = frame.getBoundingClientRect();
+  if (!(bounds.width > 0 && bounds.height > 0)) return null;
+  const raw = Array.from(range.getClientRects()).filter((rect) => rect.width > 2 && rect.height > 2);
+  if (!raw.length) return null;
+  const ratio = (value: number, size: number, min = 0) =>
+    Math.max(min, Math.min(1, Number((value / size).toFixed(5))));
+  const rects = raw.map((rect) => rotatedRectToCanonical({
+    x: ratio(rect.left - bounds.left, bounds.width),
+    y: ratio(rect.top - bounds.top, bounds.height),
+    w: ratio(rect.width, bounds.width, 0.005),
+    h: ratio(rect.height, bounds.height, 0.005),
+  }, rotation));
+  const first = raw[0];
+  const margin = Math.min(180, bounds.width / 2);
+  return {
+    x: Math.max(margin, Math.min(bounds.width - margin, first.left - bounds.left + first.width / 2)),
+    y: Math.max(8, first.top - bounds.top - 42),
+    text,
+    rects,
+  };
+}
+
+function openPdfAiSelection(
+  frame: HTMLElement | null,
+  rotation: number,
+  onOpenAiSelection: NonNullable<PdfAnnotatorPaneProps['onOpenAiSelection']>,
+): boolean {
+  const current = readPdfTextSelection(frame, rotation);
+  if (!current) return false;
+  const anchor = pdfSelectionAnchor(Number(frame?.dataset.pdfPage), current.rects[0]);
+  if (!anchor) return false;
+  onOpenAiSelection(current.text, anchor);
+  window.getSelection()?.removeAllRanges();
+  return true;
 }
 
 const PdfPageView = memo(function PdfPageView({
@@ -1095,6 +1144,7 @@ const PdfPageView = memo(function PdfPageView({
   onUpsertAnnotation,
   onDeleteAnnotation,
   onJumpToPage,
+  onOpenAiSelection,
   registerPageEl,
 }: PdfPageViewProps) {
   const frameRef = useRef<HTMLDivElement | null>(null);
@@ -1111,12 +1161,7 @@ const PdfPageView = memo(function PdfPageView({
   const [pendingNote, setPendingNote] = useState<{ x: number; y: number; text: string } | null>(
     null,
   );
-  const [textSelMenu, setTextSelMenu] = useState<{
-    x: number;
-    y: number;
-    text: string;
-    rects: Array<{ x: number; y: number; w: number; h: number }>;
-  } | null>(null);
+  const [textSelMenu, setTextSelMenu] = useState<ReturnType<typeof readPdfTextSelection>>(null);
   const [textLayerReadyRev, setTextLayerReadyRev] = useState(0);
 
   const textLayerInstanceRef = useRef<{
@@ -1502,57 +1547,21 @@ const PdfPageView = memo(function PdfPageView({
     [pdfProxy, onJumpToPage],
   );
 
-  const handleTextLayerMouseUp = () => {
-    if (tool !== 'select') return;
-    const sel = window.getSelection();
-    const frame = frameRef.current;
-    if (!sel || sel.isCollapsed || !frame || sel.rangeCount === 0) {
-      setTextSelMenu(null);
-      return;
-    }
-    const text = sel.toString().trim();
-    if (!text) {
-      setTextSelMenu(null);
-      return;
-    }
-    const range = sel.getRangeAt(0);
-    if (!frame.contains(range.commonAncestorContainer)) {
-      setTextSelMenu(null);
-      return;
-    }
-    const frameRect = frame.getBoundingClientRect();
-    const rawRects = Array.from(range.getClientRects()).filter(
-      (r) => r.width > 2 && r.height > 2,
-    );
-    if (rawRects.length === 0) {
-      setTextSelMenu(null);
-      return;
-    }
-    const normRects = rawRects.map((r) =>
-      rotatedRectToCanonical(
-        {
-          x: Math.max(
-            0,
-            Math.min(1, Number(((r.left - frameRect.left) / frameRect.width).toFixed(5))),
-          ),
-          y: Math.max(
-            0,
-            Math.min(1, Number(((r.top - frameRect.top) / frameRect.height).toFixed(5))),
-          ),
-          w: Math.max(0.005, Math.min(1, Number((r.width / frameRect.width).toFixed(5)))),
-          h: Math.max(0.005, Math.min(1, Number((r.height / frameRect.height).toFixed(5)))),
-        },
-        rotation,
-      ),
-    );
-    const first = rawRects[0];
-    setTextSelMenu({
-      x: Math.max(150, Math.min(width - 150, first.left - frameRect.left + first.width / 2)),
-      y: Math.max(8, first.top - frameRect.top - 42),
-      text,
-      rects: normRects,
-    });
-  };
+  useEffect(() => {
+    setTextSelMenu(null);
+  }, [inWindow, pdfProxy, rotation, tool, visualScale]);
+
+  useEffect(() => {
+    if (!textSelMenu) return;
+    const onSelectionChange = () => {
+      const selection = window.getSelection();
+      if (!selection || selection.isCollapsed || selection.rangeCount !== 1 ||
+          !textLayerRef.current?.contains(selection.getRangeAt(0).commonAncestorContainer) ||
+          selection.toString() !== textSelMenu.text) setTextSelMenu(null);
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => document.removeEventListener('selectionchange', onSelectionChange);
+  }, [textSelMenu]);
 
   const commitTextSelectionMarkup = (
     kind: 'highlight' | 'underline' | 'strikeout',
@@ -1751,7 +1760,9 @@ const PdfPageView = memo(function PdfPageView({
                 '--total-scale-factor': String(visualScale),
               } as React.CSSProperties
             }
-            onMouseUp={handleTextLayerMouseUp}
+            onMouseUp={() => {
+              if (tool === 'select') setTextSelMenu(readPdfTextSelection(frameRef.current, rotation));
+            }}
             onMouseDown={() => {
               if (textSelMenu) setTextSelMenu(null);
             }}
@@ -1784,7 +1795,10 @@ const PdfPageView = memo(function PdfPageView({
           {textSelMenu && (
             <div
               className="pdf-sel-floating-bar"
-              style={{ left: `${textSelMenu.x}px`, top: `${textSelMenu.y}px` }}
+              style={{
+                left: textSelMenu.x, top: textSelMenu.y, width: 'max-content', maxWidth: '100%',
+                flexWrap: 'wrap', justifyContent: 'center',
+              }}
               onMouseDown={(e) => e.preventDefault()}
             >
               {canAnnotate && (
@@ -1818,6 +1832,22 @@ const PdfPageView = memo(function PdfPageView({
                     <Strikethrough size={13} />
                   </button>
                   <span className="bubble-sep" />
+                  {onOpenAiSelection && tool === 'select' && (
+                    <button
+                      type="button"
+                      className="pdf-sel-action-btn"
+                      title="让 AI 处理 PDF 选中文字 (Ctrl+Alt+A)"
+                      aria-label="让 AI 处理 PDF 选中文字"
+                      aria-haspopup="dialog"
+                      aria-keyshortcuts="Control+Alt+A Meta+Alt+A"
+                      onClick={() => {
+                        openPdfAiSelection(frameRef.current, rotation, onOpenAiSelection);
+                        setTextSelMenu(null);
+                      }}
+                    >
+                      <Sparkles size={13} /> AI
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="pdf-sel-action-btn"
@@ -2166,9 +2196,11 @@ function PdfAnnotatorPaneImpl({
   onPdfReplaced,
   onRegisterPrintProvider,
   onOpenPrintPreview,
+  onOpenAiSelection,
   onNotify,
 }: PdfAnnotatorPaneProps) {
   const pdfModel = useMemo(() => new PdfYjsModel(ydoc), [ydoc]);
+  const openAiSelection = !IS_DEMO_MODE && canAnnotate ? onOpenAiSelection : undefined;
 
   // Document-scoped GPU bitmap cache & concurrency-limited render queues
   const bitmapCacheRef = useRef<PdfBitmapCache>(new PdfBitmapCache());
@@ -2951,6 +2983,7 @@ function PdfAnnotatorPaneImpl({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Space' && !e.repeat && !isTyping(e.target)) {
+        if (e.target instanceof Element && e.target.closest('button, a, [role="button"]')) return;
         if (document.querySelector('.modal-backdrop')) return;
         e.preventDefault();
         setIsSpacePanning(true);
@@ -3518,6 +3551,7 @@ function PdfAnnotatorPaneImpl({
       }
 
       if (isTyping(e.target)) return;
+      if (!mod && e.shiftKey && e.target instanceof Node && stageRef.current?.contains(e.target)) return;
 
       if (mod) {
         const key = e.key.toLowerCase();
@@ -4202,6 +4236,18 @@ function PdfAnnotatorPaneImpl({
           ref={stageRef}
           className={`pdf-scroll-stage pdf-continuous-stage${invertReading ? ' pdf-invert-reading' : ''}${isSpacePanning ? ' is-space-pan' : ''}${isDraggingPan ? ' is-panning' : ''}`}
           tabIndex={0}
+          aria-keyshortcuts={openAiSelection && tool === 'select' ? 'Control+Alt+A Meta+Alt+A' : undefined}
+          onKeyDown={(e) => {
+            if (
+              !openAiSelection || tool !== 'select' || e.nativeEvent.isComposing || e.repeat || isTyping(e.target) ||
+              !(e.ctrlKey || e.metaKey) || !e.altKey || e.shiftKey || (e.code !== 'KeyA' && e.key.toLowerCase() !== 'a')
+            ) return;
+            const frame = window.getSelection()?.anchorNode?.parentElement?.closest<HTMLElement>('[data-pdf-page]');
+            if (frame && e.currentTarget.contains(frame) && openPdfAiSelection(frame, rotation, openAiSelection)) {
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          }}
           onPointerDown={handleStagePointerDown}
           onPointerMove={handleStagePointerMove}
           onPointerUp={handleStagePointerUp}
@@ -4244,6 +4290,7 @@ function PdfAnnotatorPaneImpl({
                 onUpsertAnnotation={handleUpsertAnnotation}
                 onDeleteAnnotation={handleDeleteAnnotation}
                 onJumpToPage={jumpToPage}
+                onOpenAiSelection={openAiSelection}
                 registerPageEl={registerPageEl}
               />
             ))

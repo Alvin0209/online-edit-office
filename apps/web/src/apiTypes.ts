@@ -171,6 +171,12 @@ export interface SheetAgentRequest {
   history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   activeSheetName?: string;
   selectedRangeA1?: string;
+  /** Explicitly selected document/slide text. Sent once and treated as untrusted data. */
+  selectionText?: string;
+  /** 1-based slide number and selected element id for PPT context. */
+  selectedSlide?: { slideIndex: number; elementId: string };
+  selectedPdf?: { page: number; x: number; y: number };
+  selectionReadOnly?: boolean;
   privacyMode?: 'full' | 'schema_only';
   stream?: boolean;
   provider?: Partial<AiProviderConfig>;
@@ -191,6 +197,7 @@ export interface SheetAgentResponse {
   usage?: AiUsageMetrics;
   truncated?: boolean;
   fallbackUsed?: boolean;
+  selectionReplacement?: string;
   operations: SheetToolOperation[];
   wordOperations?: WordToolOperation[];
   slideOperations?: SlideToolOperation[];
@@ -507,8 +514,8 @@ export interface WorkspaceStreamEvent {
     | 'doc.restored'
     | 'org.changed'
     | 'org.acl.changed';
-  actorId: string;
-  actorName: string;
+  actorId?: string;
+  actorName?: string;
   ts: number;
   docIds?: string[];
   docId?: string;

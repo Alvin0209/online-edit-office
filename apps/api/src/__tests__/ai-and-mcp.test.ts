@@ -423,6 +423,23 @@ describe('Multi-Model AI Spreadsheet Agent & Streamable HTTP MCP', () => {
         (t) => t.function?.name === 'stage_plan',
       );
       expect(stageToolDef?.function?.parameters?.properties?.workspaceActions).toBeUndefined();
+
+      // 3. Legacy clients may omit docType. A PDF Y.Doc still grants the
+      // commenter annotation-only access after authoritative metadata load.
+      const pdfWithoutType = await app.inject({
+        method: 'POST',
+        url: '/api/ai/agent',
+        headers: { 'x-user-id': USERS.CAROL.id },
+        payload: {
+          docId: DOC_IDS.PDF_SW,
+          instruction: '把这个 PDF 重命名',
+          provider,
+          yjsStateV2Base64: makeSeededPdfBase64(),
+        },
+      });
+      expect(pdfWithoutType.statusCode).toBe(200);
+      expect(pdfWithoutType.json().docType).toBe('pdf');
+      expect(pdfWithoutType.json().workspaceActions).toEqual([]);
     } finally {
       mockLlmMode = 'sheet_self_fix';
       if (prevLocal === undefined) delete process.env.AI_LOCAL_ONLY;

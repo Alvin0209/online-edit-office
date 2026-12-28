@@ -33,6 +33,8 @@ import {
   pool,
   recordMcpAuditLog,
 } from './db.js';
+import { config } from './config.js';
+import { parseCorsOrigins, resolveCorsOriginHeader } from './security.js';
 import { buildAgentSystemPrompt, buildExternalMcpSystemPrompt } from './ai-skills.js';
 
 export type McpScope =
@@ -579,6 +581,7 @@ async function defaultGetDocOrgInfo(docId: string): Promise<{
 // ============================================================================
 
 export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): void {
+  const allowedCorsOrigins = parseCorsOrigins(config.corsOrigin);
   const resolveUserWorkspaceProfile =
     deps.resolveUserWorkspaceProfile ?? defaultResolveUserWorkspaceProfile;
   const lookupApiToken = deps.lookupApiToken ?? defaultLookupApiToken;
@@ -2931,12 +2934,14 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
     }
     if (wantsSse) {
       reply.hijack();
-      reply.raw.writeHead(200, {
+      const corsOrigin = resolveCorsOriginHeader(req.headers.origin, allowedCorsOrigins);
+      const headers: Record<string, string> = {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
         'Mcp-Session-Id': sessionId,
-        'Access-Control-Allow-Origin': req.headers.origin || '*',
-      });
+      };
+      if (corsOrigin) headers['Access-Control-Allow-Origin'] = corsOrigin;
+      reply.raw.writeHead(200, headers);
       reply.raw.write(`event: message\ndata: ${JSON.stringify(result)}\n\n`);
       reply.raw.end();
       return;
@@ -2949,12 +2954,14 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
     if (accept.includes('text/event-stream')) {
       await resolveMcpPrincipal(req);
       reply.hijack();
-      reply.raw.writeHead(200, {
+      const corsOrigin = resolveCorsOriginHeader(req.headers.origin, allowedCorsOrigins);
+      const headers: Record<string, string> = {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
         Connection: 'keep-alive',
-        'Access-Control-Allow-Origin': req.headers.origin || '*',
-      });
+      };
+      if (corsOrigin) headers['Access-Control-Allow-Origin'] = corsOrigin;
+      reply.raw.writeHead(200, headers);
       reply.raw.write(`: online-office-mcp stream ready\n\n`);
       const timer = setInterval(() => {
         try {

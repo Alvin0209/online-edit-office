@@ -5,6 +5,7 @@ import * as Y from 'yjs';
 import { initializeUnifiedYDoc } from '@online-office/shared-schema';
 import {
   AI_PROVIDER_PRESETS,
+  decodeYjsStateV2Base64,
   registerAiRoutes,
   resolveModelCapabilities,
   type SheetAgentResponse,
@@ -197,6 +198,38 @@ describe('Multi-Provider BYOK LLM Engine', () => {
         },
       });
       expect(fbBlocked.statusCode).toBe(403);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('rejects malformed or oversized client Yjs snapshots before allocating model work', async () => {
+    const app = buildApp('sheet');
+    try {
+      const common = {
+        docId: DOC_ID,
+        docType: 'sheet' as const,
+        instruction: '分析当前表格',
+        provider: { protocol: 'openai' as const, baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:7b' },
+      };
+
+      const malformed = await app.inject({
+        method: 'POST',
+        url: '/api/ai/agent',
+        payload: { ...common, yjsStateV2Base64: 'not base64!!!' },
+      });
+      expect(malformed.statusCode).toBe(400);
+      expect(malformed.json().message).toContain('Base64');
+
+      expect(() => decodeYjsStateV2Base64('A'.repeat(45_000_000))).toThrowError(/过大/);
+
+      const corrupt = await app.inject({
+        method: 'POST',
+        url: '/api/ai/agent',
+        payload: { ...common, yjsStateV2Base64: Buffer.from([1, 2, 3]).toString('base64') },
+      });
+      expect(corrupt.statusCode).toBe(400);
+      expect(corrupt.json().message).toContain('Yjs');
     } finally {
       await app.close();
     }
@@ -696,13 +729,16 @@ describe('Multi-Provider BYOK LLM Engine', () => {
   // 10. True Client-Abort Cancellation Propagates to Upstream Fetch
   // --------------------------------------------------------------------------
   it('aborts upstream LLM fetch immediately when the SSE client disconnects', async () => {
+    // Only the upstream transport is mocked. Exercise the actual Fastify socket.
+    const clientFetch = globalThis.fetch;
     let upstreamAborted = false;
     let resolveUpstreamStarted!: () => void;
     const upstreamStarted = new Promise<void>((r) => { resolveUpstreamStarted = r; });
     let resolveUpstreamAborted!: () => void;
     const upstreamAbortedPromise = new Promise<void>((r) => { resolveUpstreamAborted = r; });
 
-    vi.stubGlobal('fetch', (_url: string, init: RequestInit) => {
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+      expect(url).toBe('http://127.0.0.1:11434/v1/chat/completions');
       resolveUpstreamStarted();
       return new Promise<Response>((_resolve, reject) => {
         init.signal?.addEventListener('abort', () => {
@@ -720,7 +756,7 @@ describe('Multi-Provider BYOK LLM Engine', () => {
 
     try {
       const clientAbort = new AbortController();
-      const reqPromise = fetch(`http://127.0.0.1:${port}/api/ai/agent`, {
+      const reqPromise = clientFetch(`http://127.0.0.1:${port}/api/ai/agent`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1111,6 +1147,40 @@ describe('Multi-Provider BYOK LLM Engine', () => {
     } finally {
       await app.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('never sends a broken stream as an actionable preview to the editor', async () => {
+    const app = buildApp('doc');
+    const partial = JSON.stringify({
+      summary: '更新小结',
+      wordOperations: [{ op: 'append_markdown', markdown: '未完成的第一段' }],
+    }).slice(0, -3);
+    const frame = JSON.stringify({
+      choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'stage_plan', arguments: partial } }] } }],
+    });
+    try {
+      for (const tail of ['', 'event: error\ndata: invalid\n\n', 'data: [DONE]\n\n']) {
+        vi.stubGlobal('fetch', async () => makeSseResponse(['data: ' + frame + '\n\n', tail]));
+        const response = await app.inject({
+          method: 'POST',
+          url: '/api/ai/agent',
+          payload: {
+            docId: DOC_ID,
+            docType: 'doc',
+            instruction: '追加小结',
+            enabledMcpTools: [],
+            stream: true,
+            provider: { protocol: 'openai', baseUrl: 'http://127.0.0.1:11434/v1', model: 'mock-model' },
+          },
+        });
+        expect(response.statusCode).toBe(200);
+        expect(response.body).toMatch(/event: error|"outcome":"incomplete"/);
+        expect(response.body).not.toContain('"outcome":"preview"');
+        expect(response.body).not.toContain('未完成的第一段');
+      }
+    } finally {
+      await app.close();
     }
   });
 });

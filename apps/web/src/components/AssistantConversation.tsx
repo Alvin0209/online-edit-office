@@ -27,6 +27,8 @@ export interface AssistantTurn {
   truncated?: boolean;
   fallbackUsed?: boolean;
   excluded?: boolean;
+  /** The turn used an explicit selection and must not survive a remount. */
+  sensitiveSelection?: boolean;
   provider: string;
 }
 
@@ -46,7 +48,9 @@ const labels: Record<AssistantTurn['status'], string> = {
 const sessions = new WeakMap<Doc, { key: string; turns: AssistantTurn[] }>();
 
 export function rememberConversation(doc: Doc, key: string, turns: AssistantTurn[]) {
-  sessions.set(doc, { key, turns });
+  // Selected source text may be echoed by a model. Keep that turn visible in
+  // the current React tree, but never retain its answer in the document session.
+  sessions.set(doc, { key, turns: turns.filter((turn) => !turn.sensitiveSelection) });
 }
 
 export function restoreConversation(doc: Doc, key: string): AssistantTurn[] {
@@ -67,6 +71,7 @@ export function modelHistory(turns: AssistantTurn[], provider: string) {
     .filter(
       (turn) =>
         !turn.excluded &&
+        !turn.sensitiveSelection &&
         turn.provider === provider &&
         ['answered', 'applied', 'discarded', 'incomplete'].includes(turn.status),
     )

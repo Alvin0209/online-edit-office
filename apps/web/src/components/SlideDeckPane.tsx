@@ -84,6 +84,7 @@ interface SlideDeckPaneProps {
   onRegisterPrintProvider?: (fn: (() => PrintDocumentSource | null) | null) => void;
   onOpenPrintPreview?: (source: PrintDocumentSource) => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
+  onOpenAiSelection?: (text: string, context: { slideIndex: number; elementId: string }) => void;
 }
 
 interface DeckTheme {
@@ -770,6 +771,7 @@ function SlideDeckPaneImpl({
   onRegisterPrintProvider,
   onOpenPrintPreview,
   onNotify,
+  onOpenAiSelection,
 }: SlideDeckPaneProps) {
   const model = useMemo(() => new SlidesYjsModel(ydoc), [ydoc]);
   const [slides, setSlides] = useState<SlidePageData[]>([]);
@@ -1196,6 +1198,10 @@ function SlideDeckPaneImpl({
     [activeSlide, selectedElIds],
   );
   const selectedEl = selectedElements.length === 1 ? selectedElements[0] : null;
+  const selectedDraftKey = activeSlide && selectedEl ? `${activeSlide.id}:${selectedEl.id}` : '';
+  const selectedText = selectedEl && !['image', 'chart', 'line', 'table'].includes(selectedEl.type)
+    ? richDrafts[selectedDraftKey]?.content ?? textDrafts[selectedDraftKey] ?? selectedEl.content
+    : '';
 
   // Virtualized thumbnail rail geometry
   const thumbHeight = Math.max(64, Math.round(THUMB_PREVIEW_WIDTH * (slideH / slideW)));
@@ -3245,6 +3251,24 @@ function SlideDeckPaneImpl({
           <>
             <div className="toolbar-divider" />
             <div className="toolbar-group">
+              {onOpenAiSelection && activeIndex >= 0 && selectedText.trim() && (
+                <button
+                  type="button"
+                  className="tool-btn"
+                  title="让 AI 处理选中元素文本"
+                  aria-label="让 AI 处理选中元素文本"
+                  aria-haspopup="dialog"
+                  onClick={() => {
+                    flushAllPendingText();
+                    onOpenAiSelection(selectedText, {
+                      slideIndex: activeIndex + 1,
+                      elementId: selectedEl.id,
+                    });
+                  }}
+                >
+                  <Sparkles size={14} /> AI
+                </button>
+              )}
               <button
                 className="tool-btn"
                 title="上移一层"

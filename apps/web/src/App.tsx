@@ -667,7 +667,10 @@ export function App() {
     };
 
     const unsubscribe = subscribeWorkspaceEvents((ev) => {
-      const isRemote = ev.actorId !== currentUserRef.current;
+      // The live API intentionally sends only a generic refresh hint. Demo mode
+      // may still include actor metadata, so retain its richer local UX when it
+      // is available without depending on it for synchronization.
+      const isRemote = Boolean(ev.actorId && ev.actorId !== currentUserRef.current);
       if (ev.type === 'doc.moved') {
         const movedIds = ev.docIds ?? (ev.docId ? [ev.docId] : []);
         const activeId = selectedDocRef.current;
@@ -711,6 +714,9 @@ export function App() {
       ) {
         scheduleRefresh();
       }
+      // Live API events contain no document metadata for cross-user isolation.
+      // Refresh the current user's own view for every hint instead.
+      if (!isRemote || !ev.actorId) scheduleRefresh();
     });
 
     return () => {

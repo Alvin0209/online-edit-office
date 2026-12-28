@@ -64,6 +64,7 @@ async function request<T>(
   path: string,
   userId: string,
   init?: RequestInit,
+  timeoutMs?: number,
 ): Promise<T> {
   const headers: Record<string, string> = {
     'X-User-Id': userId,
@@ -72,24 +73,61 @@ async function request<T>(
   if (init?.body !== undefined && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers,
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    let detail = text;
-    let parsedPayload: MoveConflictPayload | undefined;
-    try {
-      const parsed = JSON.parse(text) as MoveConflictPayload;
-      parsedPayload = parsed;
-      if (parsed?.message) detail = parsed.message;
-    } catch {
-      // keep raw text
+  // Model discovery and connection probes can otherwise leave the assistant
+  // stuck forever when a configured gateway is unreachable. Keep the caller's
+  // abort signal authoritative while adding an opt-in deadline for short AI
+  // control-plane requests.
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  let timeoutController: AbortController | undefined;
+  let removeAbortListener: (() => void) | undefined;
+  let timedOut = false;
+  let requestSignal = init?.signal;
+  if (timeoutMs && timeoutMs > 0 && typeof AbortController !== 'undefined') {
+    timeoutController = new AbortController();
+    const callerSignal = init?.signal;
+    if (callerSignal?.aborted) {
+      timeoutController.abort();
+    } else if (callerSignal) {
+      const forwardAbort = () => timeoutController?.abort();
+      callerSignal.addEventListener('abort', forwardAbort, { once: true });
+      removeAbortListener = () => callerSignal.removeEventListener('abort', forwardAbort);
     }
-    throw new ApiError(detail || `请求失败（状态码 ${res.status}）`, res.status, parsedPayload);
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      timeoutController?.abort();
+    }, timeoutMs);
+    requestSignal = timeoutController.signal;
   }
-  return (await res.json()) as T;
+
+  try {
+    const res = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      headers,
+      signal: requestSignal,
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      let detail = text;
+      let parsedPayload: MoveConflictPayload | undefined;
+      try {
+        const parsed = JSON.parse(text) as MoveConflictPayload;
+        parsedPayload = parsed;
+        if (parsed?.message) detail = parsed.message;
+      } catch {
+        // keep raw text
+      }
+      throw new ApiError(detail || `请求失败（状态码 ${res.status}）`, res.status, parsedPayload);
+    }
+    return (await res.json()) as T;
+  } catch (err) {
+    if (timedOut && !init?.signal?.aborted) {
+      throw new ApiError('AI 服务请求超时，请检查模型地址、代理或网络连接', 408);
+    }
+    throw err;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    removeAbortListener?.();
+  }
 }
 
 const liveApi = {
@@ -452,13 +490,13 @@ const liveApi = {
     request<AiTestConnectionResponse>('/api/ai/test-connection', userId, {
       method: 'POST',
       body: JSON.stringify({ provider }),
-    }),
+    }, 30_000),
 
   listAiModels: (userId: string, provider?: Partial<AiProviderConfig>) =>
     request<AiListModelsResponse>('/api/ai/models', userId, {
       method: 'POST',
       body: JSON.stringify({ provider }),
-    }),
+    }, 30_000),
 
   runSheetAgentStream: async (
     userId: string,

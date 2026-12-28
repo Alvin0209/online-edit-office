@@ -95,6 +95,18 @@
 .assistant-file, .assistant-location { min-width: 0; }
 .assistant-file strong { font-size: 14px; }
 .assistant-range { color: var(--muted); font-size: 12px; max-width: 48%; margin-left: auto; }
+.assistant-selection {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-left: 8px;
+  border-radius: 7px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-size: 12px;
+}
+.assistant-selection .icon-btn { color: inherit; }
 .suite-chip, .expert-icon {
   --icon-color: #3866d7;
   color: var(--icon-color);

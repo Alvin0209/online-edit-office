@@ -4,6 +4,28 @@ All notable changes to **Online Edit Office** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-28
+
+### AI integration hardening and full-suite selection editing
+
+- Added bounded, fail-closed AI transport handling across OpenAI Chat/Responses,
+  Azure, Anthropic, Gemini, and local-compatible endpoints. Redirects, malformed
+  frames, EOF, timeouts, cancellation, and truncated tool plans no longer apply
+  document changes.
+- Added authoritative document ID/type/epoch checks for client Yjs snapshots,
+  privacy-safe schema projections for all four document types, audit summaries
+  without model output, strict CORS and authenticated user handling, and
+  production dependency overrides with zero reported audit vulnerabilities.
+- Added exact Word text selection replacement with native editor transactions
+  and undo, PPT element selection rewriting, and PDF single-page selection
+  annotations. Selection context is one-shot, bounded, untrusted, and excluded
+  from conversation history.
+- Fixed rich-text Word find/replace across marked runs while preserving
+  surrounding formatting and atomic undo.
+- Added regression coverage for AI context boundaries, provider transport
+  failures, malformed requests, stale snapshots, truncation, rich-text editing,
+  and selection storage isolation.
+
 ## [0.7.0] - 2026-12-24
 
 ### Hardened & Upgraded — Zero-Escalation MCP Authorization, 24-Tool External AI Capabilities & Master Prompt Pack

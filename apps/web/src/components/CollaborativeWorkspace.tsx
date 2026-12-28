@@ -51,6 +51,12 @@ import {
   api,
 } from '../api';
 import type { ToastTone } from './ToastStack';
+import {
+  MAX_AI_SELECTION_TEXT,
+  normalizeAiSelection,
+  type PdfSelectionAnchor,
+  type WordSelectionTarget,
+} from '../aiSelection';
 import type { PrintDocumentSource } from '../print/printEngine';
 import {
   DOC_TYPE_LABELS,
@@ -179,6 +185,12 @@ function CollaborativeWorkspaceImpl({
     sheetId: string;
     sheetName: string;
     rangeA1: string;
+  } | null>(null);
+  const [activeAiSelection, setActiveAiSelection] = useState<{
+    text: string;
+    slide?: { slideIndex: number; elementId: string };
+    word?: WordSelectionTarget;
+    pdf?: PdfSelectionAnchor;
   } | null>(null);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [printSource, setPrintSource] = useState<PrintDocumentSource | null>(null);
@@ -329,6 +341,33 @@ function CollaborativeWorkspaceImpl({
       window.removeEventListener('office:anchor-comment', onAnchorEvent);
     };
   }, [ydoc]);
+
+  const handleAiSelection = useCallback(
+    (rawText: string, target?: { slideIndex: number; elementId: string } | WordSelectionTarget | PdfSelectionAnchor) => {
+      const text = normalizeAiSelection(rawText);
+      if (!text) {
+        setActiveAiSelection(null);
+        const message = rawText.length > MAX_AI_SELECTION_TEXT
+          ? `选中文本超过 ${MAX_AI_SELECTION_TEXT.toLocaleString()} 个字符，请缩小选区后重试。`
+          : '选区没有可用文字，请重新选择。';
+        if (onNotify) onNotify(message, 'warning');
+        else showToast(message);
+        return;
+      }
+      setActiveAiSelection({
+        text,
+        slide: target && 'slideIndex' in target ? target : undefined,
+        word: target && 'isCurrent' in target ? target : undefined,
+        pdf: target && 'page' in target ? target : undefined,
+      });
+      setActiveDrawer('smart');
+    },
+    [onNotify, showToast],
+  );
+
+  useEffect(() => {
+    if (activeDrawer !== 'smart' || !isActiveView) setActiveAiSelection(null);
+  }, [activeDrawer, isActiveView]);
 
   // Observe importWarnings & sourceFileName from Y.Doc meta so users see honest OOXML compatibility notices
   useEffect(() => {
@@ -1307,6 +1346,7 @@ function CollaborativeWorkspaceImpl({
               onRegisterPrintProvider={handleRegisterPrintProvider}
               onOpenPrintPreview={handleOpenPrintPreview}
               onNotify={onNotify}
+              onOpenAiSelection={IS_DEMO_MODE ? undefined : handleAiSelection}
             />
           )}
 
@@ -1346,6 +1386,7 @@ function CollaborativeWorkspaceImpl({
               onRegisterPrintProvider={handleRegisterPrintProvider}
               onOpenPrintPreview={handleOpenPrintPreview}
               onNotify={onNotify}
+              onOpenAiSelection={IS_DEMO_MODE ? undefined : handleAiSelection}
             />
           )}
 
@@ -1362,6 +1403,7 @@ function CollaborativeWorkspaceImpl({
               userName={user.name}
               userColor={user.avatarColor}
               onPdfReplaced={handlePdfReplaced}
+              onOpenAiSelection={!IS_DEMO_MODE && canComment ? handleAiSelection : undefined}
               onRegisterPrintProvider={handleRegisterPrintProvider}
               onOpenPrintPreview={handleOpenPrintPreview}
               onNotify={onNotify}
@@ -1379,7 +1421,10 @@ function CollaborativeWorkspaceImpl({
               aria-label="AI 助手"
               aria-haspopup="dialog"
               title="打开 AI 助手"
-              onClick={() => setActiveDrawer('smart')}
+              onClick={() => {
+                setActiveAiSelection(null);
+                setActiveDrawer('smart');
+              }}
             >
               <span className="ai-launcher-icon" aria-hidden="true">
                 <Sparkles size={17} strokeWidth={2.1} />
@@ -1402,11 +1447,17 @@ function CollaborativeWorkspaceImpl({
               userId={user.id}
               userName={user.name}
               activeSheetSelection={activeSheetSelection}
+              selectedText={activeAiSelection?.text ?? null}
+              selectedSlide={activeAiSelection?.slide}
+              selectedPdf={activeAiSelection?.pdf}
+              wordSelection={activeAiSelection?.word}
+              onConsumeSelection={() => setActiveAiSelection(null)}
               onDocumentTitleChanged={(nextTitle) => setTitleDraft(nextTitle)}
               onWorkspaceMutated={onDocMetaChanged}
               onOpenNewDoc={onDocDuplicated}
               onOpenMcpModal={() => setShowMcpModal(true)}
               onClose={() => {
+                setActiveAiSelection(null);
                 setActiveDrawer(null);
                 requestAnimationFrame(() => aiLauncherRef.current?.focus({ preventScroll: true }));
               }}

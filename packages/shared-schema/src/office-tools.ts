@@ -4186,6 +4186,24 @@ export function buildProseMirrorNodesFromMarkdown(markdown: string): Y.XmlElemen
   return nodes;
 }
 
+interface WordTextDelta {
+  insert: unknown;
+  attributes?: Record<string, unknown>;
+}
+
+/** XmlText.toString() serializes marks and their attributes as XML, not visible text. */
+export function readWordXmlText(node: Y.XmlText): string {
+  const delta: WordTextDelta[] = node.toDelta();
+  return delta.map(({ insert }) => typeof insert === 'string' ? insert : '\uFFFC').join('');
+}
+
+function readWordBlockText(block: Y.XmlElement): string {
+  return block.toArray().map((child) => {
+    if (child instanceof Y.XmlText) return readWordXmlText(child);
+    return child instanceof Y.XmlElement && child.nodeName === 'hardBreak' ? '\n' : '\uFFFC';
+  }).join('');
+}
+
 export function applyWordMarkdownEdit(
   ydoc: Y.Doc,
   opts: {
@@ -4219,11 +4237,7 @@ export function applyWordMarkdownEdit(
       for (let i = 0; i < frag.length; i++) {
         const child = frag.get(i);
         if (child instanceof Y.XmlElement && child.nodeName === 'heading') {
-          let headingText = '';
-          for (let j = 0; j < child.length; j++) {
-            const sub = child.get(j);
-            if (sub instanceof Y.XmlText) headingText += sub.toString();
-          }
+          const headingText = readWordBlockText(child);
           if (headingText.toLowerCase().includes(needle)) {
             matchedHeading = headingText.trim();
             insertAt = i + 1;
@@ -4872,7 +4886,7 @@ export function preflightOfficeOperations(
       applySheetOperations(clone, batch.sheetOps, { origin });
     }
     if (batch.wordOps.length > 0) {
-      applyWordOperations(clone, batch.wordOps, { origin });
+      executeWordOpsInternal(clone, batch.wordOps, origin);
     }
     if (batch.slideOps.length > 0) {
       applySlideOperations(clone, batch.slideOps, { origin });
@@ -5018,19 +5032,26 @@ export function normalizeWordOperation(raw: unknown): WordToolOperation {
     }
     case 'find_replace': {
       const find = strAllowEmpty('find', 'search', 'oldText', 'target', 'from');
-      const replace = strAllowEmpty('replace', 'newText', 'replacement', 'with', 'to') ?? '';
+      const replace = strAllowEmpty('replace', 'newText', 'replacement', 'with', 'to');
       if (!find) {
         throw new Error('find_replace 缺少查找文本 "find"');
+      }
+      if (replace === undefined) {
+        throw new Error('find_replace 必须提供替换文本 "replace"，删除时请显式传入空字符串');
+      }
+      if (/[\uD800-\uDFFF]/u.test(find) || /[\uD800-\uDFFF]/u.test(replace)) {
+        throw new Error('find_replace 文本中存在不完整的 Unicode 字符');
+      }
+      const replaceAll = rawLower === 'replace_all_text' ? true : obj.replaceAll;
+      if (replaceAll !== undefined && typeof replaceAll !== 'boolean' &&
+          replaceAll !== 'true' && replaceAll !== 'false') {
+        throw new Error('find_replace 的 replaceAll 必须为布尔值');
       }
       return {
         op: 'find_replace',
         find,
         replace,
-        ...(rawLower === 'replace_all_text'
-          ? { replaceAll: true }
-          : obj.replaceAll !== undefined
-            ? { replaceAll: Boolean(obj.replaceAll) }
-            : {}),
+        ...(replaceAll !== undefined ? { replaceAll: replaceAll === true || replaceAll === 'true' } : {}),
       };
     }
     case 'insert_table': {
@@ -5223,37 +5244,12 @@ function buildProseMirrorTableNode(
   return table;
 }
 
-function walkXmlTextNodes(node: Y.XmlFragment | Y.XmlElement, visitor: (xt: Y.XmlText) => void): void {
-  for (let i = 0; i < node.length; i++) {
-    const child = node.get(i);
-    if (child instanceof Y.XmlText) visitor(child);
-    else if (child instanceof Y.XmlElement) walkXmlTextNodes(child, visitor);
-  }
-}
-
-function walkTextblockElements(node: Y.XmlFragment | Y.XmlElement, visitor: (el: Y.XmlElement) => void): void {
-  for (let i = 0; i < node.length; i++) {
-    const child = node.get(i);
-    if (child instanceof Y.XmlElement) {
-      if (child.nodeName === 'paragraph' || child.nodeName === 'heading') {
-        visitor(child);
-      } else {
-        walkTextblockElements(child, visitor);
-      }
-    }
-  }
-}
-
 function listFragmentHeadings(frag: Y.XmlFragment): Array<{ index: number; level: number; text: string }> {
   const out: Array<{ index: number; level: number; text: string }> = [];
   for (let i = 0; i < frag.length; i++) {
     const node = frag.get(i);
     if (node instanceof Y.XmlElement && node.nodeName === 'heading') {
-      let collected = '';
-      for (let j = 0; j < node.length; j++) {
-        const ch = node.get(j);
-        if (ch instanceof Y.XmlText) collected += ch.toString();
-      }
+      const collected = readWordBlockText(node);
       if (collected.trim()) {
         out.push({
           index: i,
@@ -5280,52 +5276,89 @@ function findMatchingHeading(
   };
 }
 
-function replaceAcrossParagraphXmlTexts(
-  frag: Y.XmlFragment,
-  needle: string,
-  replacement: string,
-  replaceAll: boolean,
-): number {
-  let count = 0;
-  walkTextblockElements(frag, (el) => {
-    if (!replaceAll && count > 0) return;
-    let searchFrom = 0;
-    while (true) {
-      if (!replaceAll && count > 0) break;
-      const segments: Array<{ xt: Y.XmlText; start: number; end: number }> = [];
-      let fullText = '';
-      for (let i = 0; i < el.length; i++) {
-        const ch = el.get(i);
-        if (ch instanceof Y.XmlText) {
-          const s = ch.toString();
-          segments.push({ xt: ch, start: fullText.length, end: fullText.length + s.length });
-          fullText += s;
-        }
-      }
-      const matchIdx = fullText.indexOf(needle, searchFrom);
-      if (matchIdx < 0) break;
-      const matchEnd = matchIdx + needle.length;
-      // Delete spanned slices in reverse segment order so offsets stay exact
-      let insertSeg: { xt: Y.XmlText; offset: number } | null = null;
-      for (let sIdx = segments.length - 1; sIdx >= 0; sIdx--) {
-        const seg = segments[sIdx];
-        const overlapStart = Math.max(seg.start, matchIdx);
-        const overlapEnd = Math.min(seg.end, matchEnd);
-        if (overlapEnd > overlapStart) {
-          const localStart = overlapStart - seg.start;
-          const delLen = overlapEnd - overlapStart;
-          seg.xt.delete(localStart, delLen);
-          insertSeg = { xt: seg.xt, offset: localStart };
-        }
-      }
-      if (insertSeg && replacement) {
-        insertSeg.xt.insert(insertSeg.offset, replacement);
-      }
-      count++;
-      if (!replaceAll) break;
-      searchFrom = matchIdx + replacement.length;
+interface WordRun {
+  node: Y.XmlText;
+  offset: number;
+  start: number;
+  end: number;
+  attributes?: Record<string, unknown>;
+}
+
+// Offsets inside Y.Text and string.indexOf both count UTF-16 code units.
+// Only adjacent text in one container is searchable as a unit. Inline images,
+// hard breaks and embedded objects must not silently disappear between runs.
+function* wordTextGroups(container: Y.XmlFragment): Generator<{ text: string; runs: WordRun[] }> {
+  let text = '';
+  let runs: WordRun[] = [];
+  for (const node of container.toArray()) {
+    if (!(node instanceof Y.XmlText)) {
+      if (runs.length) yield { text, runs };
+      text = '';
+      runs = [];
+      if (node instanceof Y.XmlElement) yield* wordTextGroups(node);
+      continue;
     }
-  });
+    let offset = 0;
+    const delta: WordTextDelta[] = node.toDelta();
+    for (const { insert, attributes } of delta) {
+      if (typeof insert !== 'string') {
+        if (runs.length) yield { text, runs };
+        text = '';
+        runs = [];
+        offset++; // A Y.Text embed occupies exactly one index.
+      } else if (insert.length) {
+        runs.push({ node, offset, start: text.length, end: text.length + insert.length, attributes });
+        text += insert;
+        offset += insert.length;
+      }
+    }
+  }
+  if (runs.length) yield { text, runs };
+}
+
+type WordTextEdit =
+  | { retain: number }
+  | { delete: number }
+  | { insert: string; attributes: Record<string, unknown> };
+
+function replaceWordText(frag: Y.XmlFragment, needle: string, replacement: string, replaceAll: boolean): number {
+  // Search original text in document order before writing. Each node gets a
+  // single delta, so changing lengths or matching the replacement cannot shift
+  // later hits. The replacement inherits the first matched character's marks.
+  const edits = new Map<Y.XmlText, { cursor: number; delta: WordTextEdit[] }>();
+  let count = 0;
+  for (const { text, runs } of wordTextGroups(frag)) {
+    let runIndex = 0;
+    let start = text.indexOf(needle);
+    while (start !== -1) {
+      const end = start + needle.length;
+      count++;
+      if (needle !== replacement) {
+        while (runs[runIndex].end <= start) runIndex++;
+        for (let i = runIndex; i < runs.length && runs[i].start < end; i++) {
+          const run = runs[i];
+          const from = Math.max(run.start, start);
+          const offset = run.offset + from - run.start;
+          const length = Math.min(run.end, end) - from;
+          let edit = edits.get(run.node);
+          if (!edit) {
+            edit = { cursor: 0, delta: [] };
+            edits.set(run.node, edit);
+          }
+          if (offset > edit.cursor) edit.delta.push({ retain: offset - edit.cursor });
+          if (from === start && replacement) {
+            edit.delta.push({ insert: replacement, attributes: { ...run.attributes } });
+          }
+          edit.delta.push({ delete: length });
+          edit.cursor = offset + length;
+        }
+      }
+      if (!replaceAll) break;
+      start = text.indexOf(needle, end);
+    }
+    if (!replaceAll && count) break;
+  }
+  for (const [node, { delta }] of edits) node.applyDelta(delta);
   return count;
 }
 
@@ -5431,31 +5464,8 @@ function executeWordOpsInternal(
           break;
         }
         case 'find_replace': {
-          const needle = String(op.find ?? '');
-          const replacement = String(op.replace ?? '');
-          if (!needle) throw new Error('find_replace 缺少查找文本 "find"');
-          let count = 0;
-          const replaceAll = op.replaceAll !== false;
-          walkXmlTextNodes(frag, (xt) => {
-            if (!replaceAll && count > 0) return;
-            const current = xt.toString();
-            let searchFrom = 0;
-            let offsetDelta = 0;
-            while (true) {
-              const idx = current.indexOf(needle, searchFrom);
-              if (idx < 0) break;
-              xt.delete(idx + offsetDelta, needle.length);
-              if (replacement) xt.insert(idx + offsetDelta, replacement);
-              offsetDelta += replacement.length - needle.length;
-              searchFrom = idx + needle.length;
-              count++;
-              if (!replaceAll) break;
-            }
-          });
-          // Fallback: match across split inline Y.XmlText segments inside paragraphs/headings
-          if (count === 0) {
-            count = replaceAcrossParagraphXmlTexts(frag, needle, replacement, replaceAll);
-          }
+          const { find: needle, replace: replacement } = op;
+          const count = replaceWordText(frag, needle, replacement, op.replaceAll !== false);
           if (count === 0) {
             throw new Error(`未在当前 Word 文档中找到文本「${needle}」`);
           }
@@ -5602,12 +5612,8 @@ function executeWordOpsInternal(
           for (let i = 0; i < frag.length; i++) {
             const node = frag.get(i);
             if (node instanceof Y.XmlElement && node.nodeName === 'paragraph') {
-              let txt = '';
-              for (let j = 0; j < node.length; j++) {
-                const ch = node.get(j);
-                if (ch instanceof Y.XmlText) txt += ch.toString();
-              }
-              if (!txt.trim()) {
+              // An inline image or break is content even when no text is present.
+              if (node.toArray().every((ch) => ch instanceof Y.XmlText && !readWordXmlText(ch).trim())) {
                 consecutive++;
                 if (consecutive > 1) removable.push(i);
               } else {
@@ -5644,12 +5650,15 @@ export function applyWordOperations(
 ): SuiteBatchResult {
   const dryRun = Boolean(opts?.dryRun);
   const origin = opts?.origin ?? 'ai-agent';
-  if (dryRun) {
+  // A Yjs transaction groups updates for undo but does not roll back on an
+  // exception. Validate dependent operations together before the first write.
+  if (dryRun || (Array.isArray(operations) && operations.length > 1)) {
     const clone = new Y.Doc();
     try {
       const st = Y.encodeStateAsUpdateV2(ydoc);
       if (st.byteLength > 0) Y.applyUpdateV2(clone, st);
-      return { dryRun: true, ...executeWordOpsInternal(clone, operations, origin) };
+      const preview = executeWordOpsInternal(clone, operations, origin);
+      if (dryRun) return { dryRun: true, ...preview };
     } finally {
       clone.destroy();
     }

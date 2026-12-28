@@ -67,6 +67,7 @@ import {
 import { DOC_TYPE_SHORT_LABELS, ROLE_LABELS } from '../i18n';
 import { IS_DEMO_MODE } from '../demo/localDemoBackend';
 import { EXPERTS, MCP_READ_TOOLS, readAssistantChoices } from './aiLibrary';
+import type { WordSelectionTarget } from '../aiSelection';
 import { ExpertLibrary, ExpertSelection } from './ExpertLibrary';
 import { ExpertAvatar } from './ExpertAvatar';
 import {
@@ -77,6 +78,17 @@ import {
   restoreConversation,
 } from './AssistantConversation';
 import './AiAssistant.css';
+import { normalizeAiSelection } from '../aiSelection';
+import {
+  LEGACY_BYOK_STORAGE_KEY,
+  PROFILES_STORAGE_KEY,
+  persistProfiles,
+  publicEndpoint,
+  readSessionCredentials,
+  restoreCredentials,
+  type SavedAiProfile,
+  type SavedProfilesState,
+} from '../aiProfileStorage';
 
 interface SmartTransformDrawerProps {
   ydoc: Y.Doc;
@@ -89,6 +101,11 @@ interface SmartTransformDrawerProps {
   userId: string;
   userName?: string;
   activeSheetSelection?: { sheetId: string; sheetName: string; rangeA1: string } | null;
+  selectedText?: string | null;
+  selectedSlide?: { slideIndex: number; elementId: string };
+  selectedPdf?: { page: number; x: number; y: number };
+  wordSelection?: WordSelectionTarget;
+  onConsumeSelection?: () => void;
   onDocumentTitleChanged?: (newTitle: string) => void;
   onWorkspaceMutated?: () => void;
   onOpenNewDoc?: (newDocId: string) => void;
@@ -108,10 +125,6 @@ interface PendingProposal {
   appliedReply?: string;
   apply: (backup: boolean) => Promise<string> | string;
 }
-
-const LEGACY_BYOK_STORAGE_KEY = 'online_office_ai_byok_config_v1';
-const PROFILES_STORAGE_KEY = 'online_office_ai_profiles_v2';
-const SESSION_KEYS_STORAGE_KEY = 'online_office_ai_session_keys_v2';
 
 const PROTOCOL_LABELS: Record<AiProviderProtocol, string> = {
   openai: 'OpenAI Chat',
@@ -338,29 +351,6 @@ const ROLE_ACCESS: Record<DocRole, string> = {
 
 type AssistantView = 'chat' | 'experts' | 'tools' | 'settings' | 'history';
 
-interface SavedAiProfile {
-  id: string;
-  name: string;
-  presetId: string;
-  protocol: AiProviderProtocol;
-  baseUrl: string;
-  model: string;
-  apiKey: string;
-  apiVersion?: string;
-  reasoningEffort?: AiReasoningEffort | '';
-  enablePromptCache?: boolean;
-  maxTokens?: string;
-  customHeadersText?: string;
-}
-
-interface SavedProfilesState {
-  version: 2;
-  activeProfileId: string; // '__server__' or profile.id
-  fallbackProfileId: string; // '' or profile.id
-  sessionOnlyKeys: boolean;
-  profiles: SavedAiProfile[];
-}
-
 function uint8ToBase64(bytes: Uint8Array): string {
   let binary = '';
   const chunk = 0x8000;
@@ -496,15 +486,7 @@ function isProfileReady(
 }
 
 function loadSavedProfiles(): SavedProfilesState {
-  const sessionKeyMap: Record<string, string> = (() => {
-    try {
-      const raw = sessionStorage.getItem(SESSION_KEYS_STORAGE_KEY);
-      if (raw) return JSON.parse(raw) as Record<string, string>;
-    } catch {
-      // ignore
-    }
-    return {};
-  })();
+  const sessionCredentials = readSessionCredentials();
 
   // 1. Load v2 multi-profile state
   try {
@@ -518,14 +500,14 @@ function loadSavedProfiles(): SavedProfilesState {
           name: p.name || p.model || '自定义模型',
           presetId: p.presetId || 'custom',
           protocol: (p.protocol || 'openai') as AiProviderProtocol,
-          baseUrl: p.baseUrl || '',
           model: p.model || '',
-          apiKey: sessionOnlyKeys ? (sessionKeyMap[p.id] ?? '') : (p.apiKey || ''),
           apiVersion: p.apiVersion || '',
           reasoningEffort: (p.reasoningEffort || '') as AiReasoningEffort | '',
           enablePromptCache: p.enablePromptCache !== false,
           maxTokens: p.maxTokens ? String(p.maxTokens) : '',
-          customHeadersText: p.customHeadersText || '',
+          ...(sessionOnlyKeys
+            ? restoreCredentials(p, sessionCredentials[p.id])
+            : { baseUrl: p.baseUrl || '', apiKey: p.apiKey || '', customHeadersText: p.customHeadersText || '' }),
         }));
         const activeValid =
           parsed.activeProfileId === '__server__' ||
@@ -595,28 +577,6 @@ function loadSavedProfiles(): SavedProfilesState {
   };
 }
 
-function persistProfiles(state: SavedProfilesState): void {
-  try {
-    if (state.sessionOnlyKeys) {
-      const keysOnly: Record<string, string> = {};
-      for (const p of state.profiles) {
-        if (p.apiKey) keysOnly[p.id] = p.apiKey;
-      }
-      sessionStorage.setItem(SESSION_KEYS_STORAGE_KEY, JSON.stringify(keysOnly));
-      const stripped: SavedProfilesState = {
-        ...state,
-        profiles: state.profiles.map((p) => ({ ...p, apiKey: '' })),
-      };
-      localStorage.setItem(PROFILES_STORAGE_KEY, JSON.stringify(stripped));
-    } else {
-      sessionStorage.removeItem(SESSION_KEYS_STORAGE_KEY);
-      localStorage.setItem(PROFILES_STORAGE_KEY, JSON.stringify(state));
-    }
-  } catch {
-    // ignore storage errors
-  }
-}
-
 /** Shared, non-modal assistant. All writes use the existing workspace and Yjs operations. */
 export function SmartTransformDrawer({
   ydoc,
@@ -629,6 +589,11 @@ export function SmartTransformDrawer({
   userId,
   userName = '协作者',
   activeSheetSelection,
+  selectedText,
+  selectedSlide,
+  selectedPdf,
+  wordSelection,
+  onConsumeSelection,
   onDocumentTitleChanged,
   onWorkspaceMutated,
   onOpenNewDoc,
@@ -680,7 +645,7 @@ export function SmartTransformDrawer({
     : undefined;
 
   const providerKey = activeProfile
-    ? JSON.stringify([activeProfile.protocol, activeProfile.baseUrl.trim(), activeProfile.model.trim()])
+    ? JSON.stringify([activeProfile.id, activeProfile.protocol, publicEndpoint(activeProfile.baseUrl), activeProfile.model.trim()])
     : `server:${aiStatus?.model}`;
   const history = modelHistory(turns, providerKey);
   const [proposing, setProposing] = useState(false);
@@ -798,9 +763,14 @@ export function SmartTransformDrawer({
 
   const updateActiveProfile = (patch: Partial<SavedAiProfile>) => {
     if (!activeProfile) return;
+    // A changed endpoint must not inherit credentials from the previous one.
+    const reset = patch.baseUrl !== undefined && publicEndpoint(patch.baseUrl) !== publicEndpoint(activeProfile.baseUrl);
+    if (reset) setShowApiKey(false);
     setProfileState((prev) => ({
       ...prev,
-      profiles: prev.profiles.map((p) => (p.id === activeProfile.id ? { ...p, ...patch } : p)),
+      profiles: prev.profiles.map((p) => p.id === activeProfile.id
+        ? { ...p, ...patch, ...(reset ? { apiKey: '', customHeadersText: '' } : {}) }
+        : p),
     }));
   };
 
@@ -827,7 +797,7 @@ export function SmartTransformDrawer({
       model: found.defaultModel,
       apiVersion: found.defaultApiVersion ?? '',
       // SECURITY: Never leak previous provider's API key onto a different preset!
-      ...(found.id !== activeProfile.presetId ? { apiKey: '' } : {}),
+      ...(found.id !== activeProfile.presetId ? { apiKey: '', customHeadersText: '' } : {}),
       ...(shouldReplaceName ? { name: found.label.split(' (')[0] } : {}),
     });
     setShowApiKey(false);
@@ -1127,6 +1097,7 @@ export function SmartTransformDrawer({
       return;
     }
     const controller = new AbortController();
+    const requestSelectionText = privacyMode === 'full' ? selectedTextContext : '';
     followLatest.current = true;
     setSwitcherOpen(false);
     setView('chat');
@@ -1153,11 +1124,15 @@ export function SmartTransformDrawer({
         steps: [],
         modelName: activeProfile?.model || aiStatus?.model || undefined,
         provider: providerKey,
+        sensitiveSelection: Boolean(requestSelectionText),
       },
     ]);
 
     try {
       window.dispatchEvent(new Event('office:flush-pending'));
+      // Consume this explicit selection before sending. The local variable is
+      // used by this request only, while the parent clears its state.
+      onConsumeSelection?.();
 
       let stateV2 = Y.encodeStateAsUpdateV2(ydoc);
       if (docType === 'sheet') {
@@ -1207,6 +1182,10 @@ export function SmartTransformDrawer({
           history,
           activeSheetName: liveSheetName,
           selectedRangeA1: selection || undefined,
+          selectionText: requestSelectionText || undefined,
+          selectedSlide: requestSelectionText && docType === 'slide' ? selectedSlide : undefined,
+          selectedPdf: requestSelectionText && docType === 'pdf' ? selectedPdf : undefined,
+          selectionReadOnly: Boolean(requestSelectionText && docType === 'doc' && !wordSelection),
           privacyMode,
           provider: getEffectiveProviderOverride(),
           fallbackProviders: getFallbackProviderOverrides(),
@@ -1264,12 +1243,17 @@ export function SmartTransformDrawer({
       const slideOps = res.slideOperations ?? [];
       const pdfOps = res.pdfOperations ?? [];
       const workspaceActions = res.workspaceActions ?? [];
+      const selectionReplacement = typeof res.selectionReplacement === 'string' ? res.selectionReplacement : '';
+      const selectionOnly = Boolean(selectionReplacement && requestSelectionText && (
+        wordSelection || selectedSlide || selectedPdf
+      ));
       const hasAnyChanges =
         sheetOps.length > 0 ||
         wordOps.length > 0 ||
         slideOps.length > 0 ||
         pdfOps.length > 0 ||
-        workspaceActions.length > 0;
+        workspaceActions.length > 0 ||
+        selectionOnly;
 
       if (hasAnyChanges) {
         const diff = res.diffPreview;
@@ -1281,16 +1265,51 @@ export function SmartTransformDrawer({
           ? `已${location}添加${charts.length > 1 ? ` ${charts.length} 张图表，分别为` : '图表'}${chartNames}。`
           : '已应用预览中的变更。';
         const planData = {
-          workspaceActions,
+          workspaceActions: selectionOnly ? [] : workspaceActions,
           sheetOps,
-          wordOps,
-          slideOps,
-          pdfOps,
+          wordOps: selectionOnly ? [] : wordOps,
+          slideOps: selectionOnly ? [] : slideOps,
+          pdfOps: selectionOnly ? [] : pdfOps,
           isHighRisk: Boolean(res.isHighRisk || diff?.isHighRisk),
           summary: res.summary,
-        };
+         };
+         const applySelection = async () => {
+           if (!selectionOnly) return '';
+           if (wordSelection) {
+             if (!wordSelection.isCurrent() || !wordSelection.replace(selectionReplacement)) {
+               throw new Error('Word 选区已发生变化，请重新选择后再生成建议。');
+             }
+             return '已替换 Word 选区文字';
+           }
+           if (selectedSlide) {
+             const slides = new SlidesYjsModel(ydoc).listSlides();
+             const page = slides[selectedSlide.slideIndex - 1];
+             const element = page?.elements.find((item) => item.id === selectedSlide.elementId);
+             if (!page || !element) throw new Error('PPT 选区已发生变化，请重新选择后再生成建议。');
+             new SlidesYjsModel(ydoc).updateElement(page.id, element.id, {
+               content: selectionReplacement,
+             }, 'local-smart-transform');
+             return '已替换 PPT 选中文本';
+           }
+           if (selectedPdf) {
+             applyPdfOperations(ydoc, [{
+               op: 'add_note',
+               page: selectedPdf.page,
+               x: selectedPdf.x,
+               y: selectedPdf.y,
+               text: selectionReplacement,
+             }], {
+               authorId: userId,
+               authorName: 'AI',
+               dryRun: false,
+               origin: 'local-smart-transform',
+             });
+             return '已在 PDF 选区旁添加便签';
+           }
+           throw new Error('选区已失效，请重新选择后再试。');
+         };
 
-        if (autoApply && !planData.isHighRisk) {
+         if (autoApply && !planData.isHighRisk && !selectionOnly) {
           setApplying(true);
           const msg = await executeStagedPlan(planData);
           updateLastTurn({ status: 'applied', reply: appliedReply });
@@ -1312,7 +1331,7 @@ export function SmartTransformDrawer({
             affectedRanges: diff?.affectedRanges,
             isHighRisk: planData.isHighRisk,
             capturedEpoch: docEpoch,
-            apply: (backup) => executeStagedPlan(planData, backup),
+             apply: async (backup) => selectionOnly ? applySelection() : executeStagedPlan(planData, backup),
           });
         }
       }
@@ -1620,6 +1639,10 @@ export function SmartTransformDrawer({
     docType === 'sheet' && activeSheetSelection && liveSheetName
       ? `${liveSheetName}!${activeSheetSelection.rangeA1}`
       : '';
+  const selectedTextContext =
+    (docType === 'doc' || docType === 'slide') && typeof selectedText === 'string'
+      ? normalizeAiSelection(selectedText) ?? ''
+      : '';
   const switchView = (next: AssistantView) => {
     if (!selectedExperts.length) setSelectedExperts([suiteId]);
     setSwitcherOpen(false);
@@ -1628,6 +1651,7 @@ export function SmartTransformDrawer({
     if (next === 'chat') requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
   };
   const clearConversation = () => {
+    onConsumeSelection?.();
     setTurns([]);
     setErrorMsg(null);
     setInstruction('');
@@ -1806,6 +1830,24 @@ export function SmartTransformDrawer({
             </span>
           )}
         </div>
+        {selectedTextContext && (
+          <div className="assistant-selection">
+            <span role="status">
+              {privacyMode === 'full'
+                ? `${selectedSlide ? `第 ${selectedSlide.slideIndex} 页 · ` : ''}已选 ${selectedTextContext.length.toLocaleString()} 字 · 仅本次发送`
+                : '结构模式下不发送选区内容'}
+            </span>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="移除选中文本"
+              title="移除选中文本"
+              onClick={onConsumeSelection}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
         <div className="assistant-meta">
           <div className="assistant-location" title={`所在文件夹 · ${folderPath}`}>
             <FolderOpen size={14} />
@@ -2123,6 +2165,7 @@ export function SmartTransformDrawer({
                             <input
                               type={showApiKey ? 'text' : 'password'}
                               className="text-input"
+                              aria-label="API Key"
                               autoComplete="off"
                               value={activeProfile.apiKey}
                               placeholder={
@@ -2151,6 +2194,7 @@ export function SmartTransformDrawer({
                               type="text"
                               className="text-input"
                               list={`ai-models-${activeProfile.id}`}
+                              aria-label="模型名称"
                               value={activeProfile.model}
                               placeholder={activePreset?.defaultModel || 'deepseek-chat'}
                               onChange={(e) => updateActiveProfile({ model: e.target.value })}
@@ -2220,7 +2264,7 @@ export function SmartTransformDrawer({
                           </select>
                         </label>
 
-                        <label className="ai-security-toggle" title="开启后 API Key 仅暂存在当前标签页 sessionStorage，关闭浏览器即自动销毁">
+                        <label className="ai-security-toggle" title="API Key、自定义请求头及 URL 查询参数仅保存到当前标签页的会话存储">
                           <input
                             type="checkbox"
                             checked={profileState.sessionOnlyKeys}
@@ -2231,7 +2275,7 @@ export function SmartTransformDrawer({
                               }))
                             }
                           />
-                          <span>仅当前会话保存 API Key（关闭标签页自动清除，不写入本地磁盘）</span>
+                          <span>仅当前会话保存 API Key、自定义请求头和 URL 查询参数</span>
                         </label>
 
                         <details className="ai-advanced-box">

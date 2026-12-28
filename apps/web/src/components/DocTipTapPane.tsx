@@ -6,6 +6,7 @@ import CollaborationCursor from '@tiptap/extension-collaboration-cursor';
 import Placeholder from '@tiptap/extension-placeholder';
 import { type DocPageSetup, type DocRole, YDOC_ROOTS } from '@online-office/shared-schema';
 import type * as Y from 'yjs';
+import { yUndoPluginKey } from 'y-prosemirror';
 import {
   AlignCenter,
   AlignJustify,
@@ -44,6 +45,7 @@ import {
   Ruler,
   Search,
   SeparatorHorizontal,
+  Sparkles,
   Strikethrough,
   Subscript,
   Superscript,
@@ -57,6 +59,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { api } from '../api';
+import { captureWordSelection, type WordSelectionTarget } from '../aiSelection';
 import { exportTipTapJsonToDocxBlob } from '../exporters/docxExporter';
 import { fileToBase64, stripExtension } from '../fileUploadUtils';
 import type { PrintDocumentSource } from '../print/printEngine';
@@ -97,6 +100,7 @@ interface DocTipTapPaneProps {
   onRegisterPrintProvider?: (fn: (() => PrintDocumentSource | null) | null) => void;
   onOpenPrintPreview?: (source: PrintDocumentSource) => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
+  onOpenAiSelection?: (text: string, target?: WordSelectionTarget) => void;
 }
 
 const TEXT_COLORS = ['#0F172A', '#DC2626', '#EA580C', '#D97706', '#059669', '#2563EB', '#7C3AED', '#64748B'];
@@ -1165,11 +1169,13 @@ const WordBubbleMenu = memo(function WordBubbleMenu({
   canEdit,
   bubbleState,
   onDismiss,
+  onOpenAiSelection,
 }: {
   editor: Editor;
   canEdit: boolean;
   bubbleState: { left: number; top: number; text: string };
   onDismiss: () => void;
+  onOpenAiSelection?: () => void;
 }) {
   const marks = useEditorState({
     editor,
@@ -1254,6 +1260,19 @@ const WordBubbleMenu = memo(function WordBubbleMenu({
           </button>
           <span className="bubble-sep" />
         </>
+      )}
+      {canEdit && onOpenAiSelection && (
+        <button
+          type="button"
+          className="bubble-comment-btn"
+          title="让 AI 处理选中文字 (Ctrl+Alt+A)"
+          aria-haspopup="dialog"
+          aria-label="让 AI 处理选中文字"
+          aria-keyshortcuts="Control+Alt+A Meta+Alt+A"
+          onClick={onOpenAiSelection}
+        >
+          <Sparkles size={13} /> AI
+        </button>
       )}
       <button
         type="button"
@@ -1437,6 +1456,7 @@ function DocTipTapPaneImpl({
   onRegisterPrintProvider,
   onOpenPrintPreview,
   onNotify,
+  onOpenAiSelection,
 }: DocTipTapPaneProps) {
   const [findOpen, setFindOpen] = useState(false);
   const [replaceOpen, setReplaceOpen] = useState(false);
@@ -2004,6 +2024,13 @@ function DocTipTapPaneImpl({
     onNotify?.(`已批量替换 ${list.length} 处匹配项`, 'success');
   }, [editor, canEdit, replaceText, findCaseSensitive, syncSearchDecorations, onNotify]);
 
+  const openAiSelection = useCallback(() => {
+    if (!editor || editor.isDestroyed || !canEdit || !onOpenAiSelection || editor.state.selection.empty) return;
+    const { text, target } = captureWordSelection(editor, yUndoPluginKey.getState(editor.state)?.undoManager);
+    onOpenAiSelection(text, target);
+    setBubbleState(null);
+  }, [editor, canEdit, onOpenAiSelection]);
+
   // Native Word keyboard shortcuts (Ctrl+F, Ctrl+H, Ctrl+K, headings, lists, Ctrl+Enter)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -2045,6 +2072,15 @@ function DocTipTapPaneImpl({
 
       if (!editor || !canEdit || !editor.isFocused) return;
 
+      if (
+        onOpenAiSelection && !e.isComposing && !e.repeat && e.altKey && !e.shiftKey &&
+        (key === 'a' || e.code === 'KeyA') && !editor.state.selection.empty
+      ) {
+        e.preventDefault();
+        openAiSelection();
+        return;
+      }
+
       if (key === 'k' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         setOpenPopover('link');
@@ -2081,7 +2117,7 @@ function DocTipTapPaneImpl({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [editor, canEdit, findOpen]);
+  }, [editor, canEdit, findOpen, onOpenAiSelection, openAiSelection]);
 
   const handleExportDocx = useCallback(async () => {
     if (!editor) return;
@@ -2456,6 +2492,7 @@ function DocTipTapPaneImpl({
           canEdit={canEdit}
           bubbleState={bubbleState}
           onDismiss={handleDismissBubble}
+          onOpenAiSelection={onOpenAiSelection ? openAiSelection : undefined}
         />
       )}
 

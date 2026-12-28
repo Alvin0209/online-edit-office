@@ -267,28 +267,39 @@ function parseRetryAfterMs(headers?: Headers): number | undefined {
   return undefined;
 }
 
-function extractUpstreamErrorMessage(rawBody: string): string {
-  const trimmed = rawBody.trim();
-  if (!trimmed) return '';
-  try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    const err = parsed.error as Record<string, unknown> | string | undefined;
-    if (typeof err === 'string' && err.trim()) return err.trim().slice(0, 320);
-    if (err && typeof err === 'object') {
-      if (typeof err.message === 'string' && err.message.trim()) return err.message.trim().slice(0, 320);
-      const nested = err.error as Record<string, unknown> | undefined;
-      if (nested && typeof nested.message === 'string') return nested.message.trim().slice(0, 320);
-    }
-    if (typeof parsed.message === 'string' && parsed.message.trim()) {
-      return parsed.message.trim().slice(0, 320);
-    }
-    if (typeof parsed.detail === 'string' && parsed.detail.trim()) {
-      return parsed.detail.trim().slice(0, 320);
-    }
-  } catch {
-    // plain text error body
+// Never include raw provider diagnostics in client or audit errors. They can
+// contain document text, server credentials or arbitrary custom headers.
+function invalidProviderResponse(message = '模型服务返回的数据格式无效'): LlmError {
+  return new LlmError({
+    message,
+    statusCode: 502,
+    code: 'UNKNOWN',
+    hint: '请检查模型服务的协议和接口路径，确认返回完整有效的数据后重试。',
+  });
+}
+
+function checkProviderPayload(value: unknown, eventName?: string): Record<string, unknown> {
+  if (!isPlainJsonObject(value)) throw invalidProviderResponse();
+  const response = isPlainJsonObject(value.response) ? value.response : undefined;
+  const failure = (type: unknown) =>
+    type === 'error' || type === 'response.failed' || type === 'response.cancelled' || type === 'response.canceled';
+  const failed = (status: unknown) => status === 'error' || status === 'failed' || status === 'cancelled' || status === 'canceled';
+  if (
+    failure(eventName) || failure(value.type) || failed(value.status) || failed(response?.status) ||
+    value.error || response?.error
+  ) {
+    throw invalidProviderResponse('模型服务返回错误，已丢弃本次生成的内容');
   }
-  return trimmed.replace(/\s+/g, ' ').slice(0, 260);
+  return value;
+}
+
+async function readProviderJson(response: Response): Promise<Record<string, unknown>> {
+  try {
+    return checkProviderPayload(await response.json());
+  } catch (error) {
+    if (error instanceof SyntaxError) throw invalidProviderResponse();
+    throw error;
+  }
 }
 
 export function isToolsUnsupportedMessage(text: string): boolean {
@@ -310,13 +321,11 @@ export function classifyUpstreamHttpError(params: {
   model: string;
 }): LlmError {
   const { status, rawBody, headers, host, model } = params;
-  const detail = extractUpstreamErrorMessage(rawBody);
   const retryAfterMs = parseRetryAfterMs(headers);
-  const suffix = detail ? `：${detail}` : '';
 
   if (status === 401) {
     return new LlmError({
-      message: `API Key 认证失败（HTTP 401）${suffix}`,
+      message: 'API Key 认证失败（HTTP 401）',
       statusCode: 502,
       code: 'AUTH_ERROR',
       hint: '请打开「模型设置」核对 API Key 是否正确、无多余空格，并确认密钥未过期或被吊销。',
@@ -326,7 +335,7 @@ export function classifyUpstreamHttpError(params: {
   }
   if (status === 402) {
     return new LlmError({
-      message: `模型账户余额不足或额度已用尽（HTTP 402）${suffix}`,
+      message: '模型账户余额不足或额度已用尽（HTTP 402）',
       statusCode: 502,
       code: 'BILLING_ERROR',
       hint: '请前往模型服务商控制台检查账户余额或付费计划，或切换到其他可用模型。',
@@ -336,7 +345,7 @@ export function classifyUpstreamHttpError(params: {
   }
   if (status === 403) {
     return new LlmError({
-      message: `无权访问模型「${model}」或地区受限（HTTP 403）${suffix}`,
+      message: `无权访问模型「${model}」或地区受限（HTTP 403）`,
       statusCode: 502,
       code: 'PERMISSION_ERROR',
       hint: `请确认当前 API Key 具备调用「${model}」的权限，或检查组织/地区访问策略。`,
@@ -346,7 +355,7 @@ export function classifyUpstreamHttpError(params: {
   }
   if (status === 404) {
     return new LlmError({
-      message: `模型「${model}」不存在或接口路径无效（HTTP 404）${suffix}`,
+      message: `模型「${model}」不存在或接口路径无效（HTTP 404）`,
       statusCode: 502,
       code: 'MODEL_NOT_FOUND',
       hint: '请核对模型名称拼写、Base URL 路径（如 /v1 或 Azure Deployment 名称），可点击「刷新模型列表」选择可用模型。',
@@ -356,7 +365,7 @@ export function classifyUpstreamHttpError(params: {
   }
   if (status === 429) {
     return new LlmError({
-      message: `模型服务触发限流（HTTP 429）${suffix}`,
+      message: '模型服务触发限流（HTTP 429）',
       statusCode: 429,
       code: 'RATE_LIMITED',
       hint: '当前模型请求过于频繁或达到配额上限，请稍后重试，或在「模型设置」中配置备用模型自动切换。',
@@ -366,9 +375,9 @@ export function classifyUpstreamHttpError(params: {
     });
   }
   if (status === 400 || status === 422) {
-    if (isToolsUnsupportedMessage(detail || rawBody)) {
+    if (isToolsUnsupportedMessage(rawBody)) {
       return new LlmError({
-        message: `模型「${model}」不支持原生工具调用（HTTP ${status}）${suffix}`,
+        message: `模型「${model}」不支持原生工具调用（HTTP ${status}）`,
         statusCode: 502,
         code: 'TOOLS_UNSUPPORTED',
         hint: '当前模型不支持原生 Function Calling，系统将尝试以兼容文本模式执行，或请切换支持工具调用的模型。',
@@ -376,9 +385,9 @@ export function classifyUpstreamHttpError(params: {
         retryable: false,
       });
     }
-    if (/context[_ ]length|maximum context|too many tokens|token limit|prompt is too long|exceeds.*context/i.test(detail || rawBody)) {
+    if (/context[_ ]length|maximum context|too many tokens|token limit|prompt is too long|exceeds.*context/i.test(rawBody)) {
       return new LlmError({
-        message: `输入内容超出模型上下文上限（HTTP ${status}）${suffix}`,
+        message: `输入内容超出模型上下文上限（HTTP ${status}）`,
         statusCode: 400,
         code: 'CONTEXT_LENGTH',
         hint: '建议开启「仅传表头」隐私模式、清空历史上下文，或切换支持 128K/1M 长上下文的模型。',
@@ -387,7 +396,7 @@ export function classifyUpstreamHttpError(params: {
       });
     }
     return new LlmError({
-      message: `模型拒绝了请求参数（HTTP ${status}）${suffix}`,
+      message: `模型拒绝了请求参数（HTTP ${status}）`,
       statusCode: 502,
       code: 'BAD_REQUEST',
       hint: '请检查所选「协议格式」、模型名称、API Version 与高级参数是否与目标服务商匹配。',
@@ -397,7 +406,7 @@ export function classifyUpstreamHttpError(params: {
   }
   if (status === 408 || status === 500 || status === 502 || status === 503 || status === 504 || status === 529) {
     return new LlmError({
-      message: `模型服务（${host}）暂时过载或不可用（HTTP ${status}）${suffix}`,
+      message: `模型服务（${host}）暂时过载或不可用（HTTP ${status}）`,
       statusCode: 502,
       code: 'UPSTREAM_OVERLOADED',
       hint: '上游服务商正在波动，系统已自动重试；如持续异常请稍后再试或切换至备用模型。',
@@ -407,7 +416,7 @@ export function classifyUpstreamHttpError(params: {
     });
   }
   return new LlmError({
-    message: `模型服务返回异常状态码 HTTP ${status}${suffix}`,
+    message: `模型服务返回异常状态码 HTTP ${status}`,
     statusCode: 502,
     code: 'UNKNOWN',
     hint: '请检查 Base URL、协议格式与服务商状态页。',
@@ -421,7 +430,6 @@ export function classifyUpstreamNetworkError(
   host: string,
   abortedByClient: boolean,
 ): LlmError {
-  if (err instanceof LlmError) return err;
   if (abortedByClient) {
     return new LlmError({
       message: '请求已取消',
@@ -431,6 +439,7 @@ export function classifyUpstreamNetworkError(
       retryable: false,
     });
   }
+  if (err instanceof LlmError) return err;
   const e = err as { name?: string; message?: string; code?: string; cause?: { code?: string; message?: string } };
   const causeCode = e?.cause?.code ?? e?.code ?? '';
   const msg = `${e?.message ?? ''} ${e?.cause?.message ?? ''}`.trim();
@@ -445,8 +454,18 @@ export function classifyUpstreamNetworkError(
     });
   }
 
+  if (/unexpected redirect/i.test(msg)) {
+    return new LlmError({
+      message: '模型服务地址发生重定向，已停止本次请求',
+      statusCode: 502,
+      code: 'BAD_REQUEST',
+      hint: '请将 Base URL 配置为最终服务地址，避免将凭据和文档内容转发到其他地址。',
+    });
+  }
+
   if (causeCode === 'ECONNREFUSED' || /ECONNREFUSED/i.test(msg)) {
-    const local = isLocalOrPrivateHost(host.split(':')[0] ?? host);
+    const hostname = host.startsWith('[') ? host.slice(1, host.indexOf(']')) : host.split(':')[0];
+    const local = isLocalOrPrivateHost(hostname);
     return new LlmError({
       message: `无法连接模型服务（${host}）：连接被拒绝`,
       statusCode: 502,
@@ -472,7 +491,7 @@ export function classifyUpstreamNetworkError(
     `${causeCode} ${msg}`,
   );
   return new LlmError({
-    message: `连接模型服务（${host}）失败${msg ? `：${msg.slice(0, 180)}` : ''}`,
+    message: `连接模型服务（${host}）失败`,
     statusCode: 502,
     code: 'NETWORK_ERROR',
     hint: isTransientSocket
@@ -1620,55 +1639,91 @@ function createIdleAbortHandle(
 
 async function readSseStream(
   body: ReadableStream<Uint8Array>,
-  resetIdle: () => void,
-  onEvent: (eventName: string, data: string) => void,
-): Promise<void> {
+  idle: TimeoutSignalHandle,
+  onEvent: (eventName: string, payload: Record<string, unknown>) => boolean | void,
+): Promise<{ sawDone: boolean }> {
   const reader = body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
   let buffer = '';
+  let sawDone = false;
+  let reachedEof = false;
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
 
   const dispatchBlock = (block: string) => {
     if (!block.trim()) return;
     let eventName = 'message';
     const dataLines: string[] = [];
-    for (const rawLine of block.split(/\r?\n/)) {
-      if (!rawLine || rawLine.startsWith(':')) continue;
-      if (rawLine.startsWith('event:')) {
-        eventName = rawLine.slice(6).trim();
-      } else if (rawLine.startsWith('data:')) {
-        const after = rawLine.slice(5);
-        dataLines.push(after.startsWith(' ') ? after.slice(1) : after);
+    for (const line of block.split(/\r?\n/)) {
+      if (!line || line.startsWith(':')) continue;
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).replace(/^ /, ''));
       }
     }
-    if (dataLines.length > 0) {
-      onEvent(eventName, dataLines.join('\n'));
+    const data = dataLines.join('\n').trim();
+    if (eventName === 'error' || eventName === 'response.failed' || eventName === 'response.cancelled') {
+      throw invalidProviderResponse('模型流式响应失败，已丢弃本次生成的内容');
     }
+    if (!data || eventName === 'ping' || data === 'ping') return;
+    if (data === '[DONE]') {
+      sawDone = true;
+      return;
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(data);
+    } catch {
+      // Dropping a single bad frame can turn two valid fragments into a different write.
+      throw invalidProviderResponse('模型流式响应的数据帧损坏，已丢弃本次生成的内容');
+    }
+    const payload = checkProviderPayload(raw, eventName);
+    if (payload.type === 'ping') return;
+    idle.resetIdle();
+    sawDone = onEvent(eventName, payload) === true;
   };
 
+  idle.signal.addEventListener('abort', cancel, { once: true });
   try {
-    while (true) {
+    idle.signal.throwIfAborted();
+    while (!sawDone) {
       const { value, done } = await reader.read();
-      if (done) break;
-      resetIdle();
+      idle.signal.throwIfAborted();
+      if (done) {
+        reachedEof = true;
+        buffer += decoder.decode();
+        if (buffer.trim()) dispatchBlock(buffer);
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
       const blocks = buffer.split(/\r?\n\r?\n/);
       buffer = blocks.pop() ?? '';
       for (const block of blocks) {
         dispatchBlock(block);
+        if (sawDone) break;
       }
     }
-    // Flush trailing bytes & any final frame lacking trailing blank line
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      dispatchBlock(buffer);
-    }
+    return { sawDone };
   } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // ignore
-    }
+    idle.signal.removeEventListener('abort', cancel);
+    if (!reachedEof) cancel();
+    reader.releaseLock();
   }
+}
+
+// A completed transport does not guarantee a complete tool argument. Never
+// synthesize missing JSON delimiters for native calls assembled from fragments.
+function parseStreamArguments(raw: string): Record<string, unknown> {
+  if (!raw.trim()) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+    if (typeof parsed === 'string') parsed = JSON.parse(parsed);
+  } catch {
+    throw invalidProviderResponse('模型返回的工具调用参数不完整，已丢弃本次生成的内容');
+  }
+  if (!isPlainJsonObject(parsed)) throw invalidProviderResponse();
+  return parsed;
 }
 
 function finalizeUsage(
@@ -1812,12 +1867,13 @@ async function callOpenAiCompatible(
       method: 'POST',
       headers,
       body: JSON.stringify(body),
+      redirect: 'error',
       signal: idle.signal,
     });
     idle.resetIdle();
 
     if (!res.ok) {
-      const rawBody = await res.text().catch(() => '');
+      const rawBody = await res.text();
       // Auto-strip stream_options once if a legacy OpenAI-compatible proxy rejects it
       if (
         stream &&
@@ -1849,14 +1905,7 @@ async function callOpenAiCompatible(
         { id: string; name: string; argsText: string; parsedArgs?: Record<string, unknown> }
       >();
 
-      await readSseStream(res.body, idle.resetIdle, (_ev, data) => {
-        if (data === '[DONE]') return;
-        let chunk: Record<string, unknown>;
-        try {
-          chunk = JSON.parse(data) as Record<string, unknown>;
-        } catch {
-          return;
-        }
+      const streamMeta = await readSseStream(res.body, idle, (_ev, chunk) => {
         const choices = chunk.choices as Array<Record<string, unknown>> | undefined;
         const first = choices?.[0];
         if (first) {
@@ -1884,19 +1933,28 @@ async function callOpenAiCompatible(
               for (let i = 0; i < tcDeltas.length; i++) {
                 const item = tcDeltas[i];
                 const idx = typeof item.index === 'number' ? item.index : i;
+                if (!Number.isSafeInteger(idx) || idx < 0) throw invalidProviderResponse();
                 let slot = toolSlots.get(idx);
                 if (!slot) {
                   slot = { id: '', name: '', argsText: '' };
                   toolSlots.set(idx, slot);
                 }
-                if (typeof item.id === 'string' && item.id) slot.id = item.id;
+                if (typeof item.id === 'string' && item.id) {
+                  if (slot.id && slot.id !== item.id) throw invalidProviderResponse();
+                  slot.id = item.id;
+                }
                 const fn = item.function as Record<string, unknown> | undefined;
                 if (fn) {
-                  if (typeof fn.name === 'string' && fn.name) slot.name += fn.name;
-                  if (typeof fn.arguments === 'string') {
+                  if (typeof fn.name === 'string' && fn.name && slot.name !== fn.name) slot.name += fn.name;
+                  if (typeof fn.arguments === 'string' && fn.arguments) {
+                    if (slot.parsedArgs && Object.keys(slot.parsedArgs).length) throw invalidProviderResponse();
+                    slot.parsedArgs = undefined;
                     slot.argsText += fn.arguments;
-                  } else if (fn.arguments && typeof fn.arguments === 'object') {
-                    slot.parsedArgs = fn.arguments as Record<string, unknown>;
+                  } else if (isPlainJsonObject(fn.arguments)) {
+                    if (slot.argsText || slot.parsedArgs) throw invalidProviderResponse();
+                    slot.parsedArgs = fn.arguments;
+                  } else if (fn.arguments != null && fn.arguments !== '') {
+                    throw invalidProviderResponse();
                   }
                 }
               }
@@ -1923,14 +1981,19 @@ async function callOpenAiCompatible(
         }
       });
 
-      const toolCalls: LlmToolCall[] = Array.from(toolSlots.entries())
-        .sort(([a], [b]) => a - b)
-        .filter(([, slot]) => Boolean(slot.name))
-        .map(([idx, slot]) => ({
-          id: slot.id || `oai_tc_${idx + 1}`,
-          name: slot.name,
-          arguments: slot.parsedArgs ?? parseToolArguments(slot.argsText),
-        }));
+      if (!finishReason && !streamMeta.sawDone) {
+        return { text: '', toolCalls: [], usage, truncated: true, finishReason: 'eof' };
+      }
+      if (finishReason === 'length' && toolSlots.size) {
+        return { text: '', toolCalls: [], usage, finishReason, truncated: true };
+      }
+      const slots = Array.from(toolSlots.entries()).sort(([a], [b]) => a - b);
+      if (slots.some(([, slot]) => !slot.name)) throw invalidProviderResponse();
+      const toolCalls: LlmToolCall[] = slots.map(([idx, slot]) => ({
+        id: slot.id || `oai_tc_${idx + 1}`,
+        name: slot.name,
+        arguments: slot.parsedArgs ?? parseStreamArguments(slot.argsText),
+      }));
 
       return {
         text: text.trim(),
@@ -1943,7 +2006,7 @@ async function callOpenAiCompatible(
     }
 
     // Non-streaming JSON response (also serves as seamless fallback when stream:true hits JSON mock/proxy)
-    const json = (await res.json()) as {
+    const json = (await readProviderJson(res)) as {
       choices?: Array<{
         finish_reason?: string | null;
         message?: {
@@ -2102,12 +2165,13 @@ async function callOpenAiResponses(
       method: 'POST',
       headers,
       body: JSON.stringify(body),
+      redirect: 'error',
       signal: idle.signal,
     });
     idle.resetIdle();
 
     if (!res.ok) {
-      const rawBody = await res.text().catch(() => '');
+      const rawBody = await res.text();
       throw classifyUpstreamHttpError({
         status: res.status,
         rawBody,
@@ -2126,17 +2190,25 @@ async function callOpenAiResponses(
       let truncated = false;
       let usage: AiUsageMetrics | undefined;
       const callMap = new Map<string, { callId: string; name: string; argsText: string }>();
+      // A proxy may forward only output_item.done, or repeat the call in the
+      // completed response. The final snapshot supersedes its deltas.
+      const rememberCall = (item: unknown) => {
+        if (!isPlainJsonObject(item) || item.type !== 'function_call') return;
+        const key = String(item.id ?? item.call_id ?? '');
+        if (!key) throw invalidProviderResponse();
+        const previous = callMap.get(key);
+        if (item.status === 'incomplete') truncated = true;
+        callMap.set(key, {
+          callId: String(item.call_id ?? previous?.callId ?? key),
+          name: String(item.name ?? previous?.name ?? ''),
+          argsText: typeof item.arguments === 'string'
+            ? item.arguments
+            : isPlainJsonObject(item.arguments) ? JSON.stringify(item.arguments) : previous?.argsText ?? '',
+        });
+      };
 
-      await readSseStream(res.body, idle.resetIdle, (evName, data) => {
-        if (data === '[DONE]') return;
-        let payload: Record<string, unknown>;
-        try {
-          payload = JSON.parse(data) as Record<string, unknown>;
-        } catch {
-          return;
-        }
+      const streamMeta = await readSseStream(res.body, idle, (evName, payload) => {
         const type = String(payload.type ?? evName);
-
         if (type === 'response.output_text.delta' && typeof payload.delta === 'string') {
           text += payload.delta;
           callbacks?.onTextDelta?.(payload.delta);
@@ -2146,35 +2218,26 @@ async function callOpenAiResponses(
         ) {
           reasoning += payload.delta;
           callbacks?.onReasoningDelta?.(payload.delta);
-        } else if (type === 'response.output_item.added') {
-          const item = payload.item as Record<string, unknown> | undefined;
-          if (item?.type === 'function_call') {
-            const key = String(item.id ?? item.call_id ?? `fc_${callMap.size + 1}`);
-            callMap.set(key, {
-              callId: String(item.call_id ?? item.id ?? key),
-              name: String(item.name ?? ''),
-              argsText: typeof item.arguments === 'string' ? item.arguments : '',
-            });
-          }
-        } else if (type === 'response.function_call_arguments.delta') {
-          const key = String(payload.item_id ?? '');
-          const slot = callMap.get(key);
-          if (slot && typeof payload.delta === 'string') {
+        } else if (type === 'response.output_item.added' || type === 'response.output_item.done') {
+          rememberCall(payload.item);
+        } else if (type === 'response.function_call_arguments.delta' || type === 'response.function_call_arguments.done') {
+          const slot = callMap.get(String(payload.item_id ?? ''));
+          if (!slot) throw invalidProviderResponse();
+          if (type === 'response.function_call_arguments.delta' && typeof payload.delta === 'string') {
             slot.argsText += payload.delta;
-          }
-        } else if (type === 'response.function_call_arguments.done') {
-          const key = String(payload.item_id ?? '');
-          const slot = callMap.get(key);
-          if (slot && typeof payload.arguments === 'string') {
+          } else if (typeof payload.arguments === 'string') {
             slot.argsText = payload.arguments;
+          } else {
+            throw invalidProviderResponse();
           }
         } else if (type === 'response.completed' || type === 'response.incomplete') {
           const resp = payload.response as Record<string, unknown> | undefined;
+          truncated ||= type === 'response.incomplete' || resp?.status === 'incomplete';
+          finishReason = String(resp?.status ?? type);
           if (resp) {
-            finishReason = String(resp.status ?? type);
-            const incompleteDetails = resp.incomplete_details as Record<string, unknown> | undefined;
-            if (resp.status === 'incomplete' && incompleteDetails?.reason === 'max_output_tokens') {
-              truncated = true;
+            if (Array.isArray(resp.output)) {
+              callMap.clear();
+              for (const item of resp.output) rememberCall(item);
             }
             const rawUsage = resp.usage as Record<string, unknown> | undefined;
             if (rawUsage) {
@@ -2193,15 +2256,22 @@ async function callOpenAiResponses(
             }
           }
         }
+        return type === 'response.completed' || type === 'response.incomplete';
       });
 
-      const toolCalls: LlmToolCall[] = Array.from(callMap.values())
-        .filter((s) => Boolean(s.name))
-        .map((s, idx) => ({
-          id: s.callId || `resp_tc_${idx + 1}`,
-          name: s.name,
-          arguments: parseToolArguments(s.argsText),
-        }));
+      if (!streamMeta.sawDone) {
+        return { text: '', toolCalls: [], usage, truncated: true, finishReason: 'eof' };
+      }
+      if (truncated && callMap.size) {
+        return { text: '', toolCalls: [], usage, finishReason, truncated };
+      }
+      const slots = Array.from(callMap.values());
+      if (slots.some((slot) => !slot.name)) throw invalidProviderResponse();
+      const toolCalls: LlmToolCall[] = slots.map((s) => ({
+        id: s.callId,
+        name: s.name,
+        arguments: parseStreamArguments(s.argsText),
+      }));
 
       return {
         text: text.trim(),
@@ -2214,9 +2284,8 @@ async function callOpenAiResponses(
     }
 
     // Non-streaming Responses JSON
-    const json = (await res.json()) as {
+    const json = (await readProviderJson(res)) as {
       status?: string;
-      incomplete_details?: { reason?: string };
       output_text?: string;
       output?: Array<{
         type?: string;
@@ -2285,7 +2354,7 @@ async function callOpenAiResponses(
       toolCalls,
       usage,
       finishReason: json.status,
-      truncated: json.status === 'incomplete' && json.incomplete_details?.reason === 'max_output_tokens',
+      truncated: json.status === 'incomplete',
     };
   } catch (err) {
     throw classifyUpstreamNetworkError(err, normalizedBase.host, idle.wasClientAborted());
@@ -2374,12 +2443,13 @@ async function callAnthropic(
       method: 'POST',
       headers,
       body: JSON.stringify(body),
+      redirect: 'error',
       signal: idle.signal,
     });
     idle.resetIdle();
 
     if (!res.ok) {
-      const rawBody = await res.text().catch(() => '');
+      const rawBody = await res.text();
       throw classifyUpstreamHttpError({
         status: res.status,
         rawBody,
@@ -2414,14 +2484,7 @@ async function callAnthropic(
         }
       >();
 
-      await readSseStream(res.body, idle.resetIdle, (evName, data) => {
-        if (!data || data === '[DONE]') return;
-        let payload: Record<string, unknown>;
-        try {
-          payload = JSON.parse(data) as Record<string, unknown>;
-        } catch {
-          return;
-        }
+      const streamMeta = await readSseStream(res.body, idle, (evName, payload) => {
         const type = String(payload.type ?? evName);
 
         if (type === 'message_start') {
@@ -2436,6 +2499,7 @@ async function callAnthropic(
         } else if (type === 'content_block_start') {
           const idx = Number(payload.index ?? blockStates.size);
           const cb = payload.content_block as Record<string, unknown> | undefined;
+          if (!Number.isSafeInteger(idx) || idx < 0 || blockStates.has(idx)) throw invalidProviderResponse();
           if (cb) {
             const initText = typeof cb.text === 'string' ? cb.text : '';
             const initThinking = typeof cb.thinking === 'string' ? cb.thinking : '';
@@ -2465,25 +2529,25 @@ async function callAnthropic(
           const idx = Number(payload.index ?? 0);
           const slot = blockStates.get(idx);
           const delta = payload.delta as Record<string, unknown> | undefined;
-          if (slot && delta) {
-            const dType = String(delta.type ?? '');
-            if (dType === 'text_delta' && typeof delta.text === 'string') {
-              slot.text += delta.text;
-              text += delta.text;
-              callbacks?.onTextDelta?.(delta.text);
-            } else if (dType === 'thinking_delta' && typeof delta.thinking === 'string') {
-              slot.thinking += delta.thinking;
-              reasoning += delta.thinking;
-              callbacks?.onReasoningDelta?.(delta.thinking);
-            } else if (dType === 'signature_delta' && typeof delta.signature === 'string') {
-              slot.signature += delta.signature;
-            } else if (dType === 'input_json_delta' && typeof delta.partial_json === 'string') {
-              slot.inputJson += delta.partial_json;
-            }
+          if (!slot || !delta) throw invalidProviderResponse();
+          const dType = String(delta.type ?? '');
+          if (dType === 'text_delta' && typeof delta.text === 'string') {
+            slot.text += delta.text;
+            text += delta.text;
+            callbacks?.onTextDelta?.(delta.text);
+          } else if (dType === 'thinking_delta' && typeof delta.thinking === 'string') {
+            slot.thinking += delta.thinking;
+            reasoning += delta.thinking;
+            callbacks?.onReasoningDelta?.(delta.thinking);
+          } else if (dType === 'signature_delta' && typeof delta.signature === 'string') {
+            slot.signature += delta.signature;
+          } else if (dType === 'input_json_delta') {
+            if (slot.type !== 'tool_use' || typeof delta.partial_json !== 'string') throw invalidProviderResponse();
+            slot.inputJson += delta.partial_json;
           }
         } else if (type === 'message_delta') {
           const delta = payload.delta as Record<string, unknown> | undefined;
-          if (typeof delta?.stop_reason === 'string') {
+          if (typeof delta?.stop_reason === 'string' && delta.stop_reason) {
             stopReason = delta.stop_reason;
           }
           const u = payload.usage as Record<string, unknown> | undefined;
@@ -2491,8 +2555,15 @@ async function callAnthropic(
             outputTokens = Math.max(outputTokens, u.output_tokens);
           }
         }
+        return type === 'message_stop';
       });
 
+      if (!stopReason && !streamMeta.sawDone) {
+        return { text: '', toolCalls: [], truncated: true, finishReason: 'eof' };
+      }
+      if (stopReason === 'max_tokens' && Array.from(blockStates.values()).some((slot) => slot.type === 'tool_use')) {
+        return { text: '', toolCalls: [], finishReason: stopReason, truncated: true };
+      }
       const toolCalls: LlmToolCall[] = [];
       const thinkingBlocks: LlmThinkingBlock[] = [];
       for (const [, slot] of Array.from(blockStates.entries()).sort(([a], [b]) => a - b)) {
@@ -2504,11 +2575,12 @@ async function callAnthropic(
           });
         } else if (slot.type === 'redacted_thinking' && slot.data) {
           thinkingBlocks.push({ type: 'redacted_thinking', data: slot.data });
-        } else if (slot.type === 'tool_use' && slot.name) {
+        } else if (slot.type === 'tool_use') {
+          if (!slot.name) throw invalidProviderResponse();
           toolCalls.push({
             id: slot.id || `anth_tc_${toolCalls.length + 1}`,
             name: slot.name,
-            arguments: parseToolArguments(slot.inputJson),
+            arguments: parseStreamArguments(slot.inputJson),
           });
         }
       }
@@ -2540,7 +2612,7 @@ async function callAnthropic(
     }
 
     // Non-streaming JSON
-    const json = (await res.json()) as {
+    const json = (await readProviderJson(res)) as {
       stop_reason?: string;
       content?: Array<{
         type: string;
@@ -2742,12 +2814,13 @@ async function callGeminiNative(
       method: 'POST',
       headers,
       body: JSON.stringify(body),
+      redirect: 'error',
       signal: idle.signal,
     });
     idle.resetIdle();
 
     if (!res.ok) {
-      const rawBody = await res.text().catch(() => '');
+      const rawBody = await res.text();
       throw classifyUpstreamHttpError({
         status: res.status,
         rawBody,
@@ -2765,6 +2838,9 @@ async function callGeminiNative(
     let usage: AiUsageMetrics | undefined;
 
     const consumeGeminiPayload = (json: Record<string, unknown>) => {
+      if (isPlainJsonObject(json.promptFeedback) && json.promptFeedback.blockReason) {
+        throw invalidProviderResponse('Gemini 未通过本次请求，请检查指令内容后重试');
+      }
       const candidates = json.candidates as
         | Array<{
             finishReason?: string;
@@ -2793,7 +2869,9 @@ async function callGeminiNative(
           toolCalls.push({
             id: `gem_tc_${toolCalls.length + 1}`,
             name: part.functionCall.name,
-            arguments: parseToolArguments(part.functionCall.args),
+            arguments: typeof part.functionCall.args === 'string'
+              ? parseStreamArguments(part.functionCall.args)
+              : parseToolArguments(part.functionCall.args),
             ...(typeof part.thoughtSignature === 'string' && part.thoughtSignature
               ? { thoughtSignature: part.thoughtSignature }
               : {}),
@@ -2820,16 +2898,15 @@ async function callGeminiNative(
 
     const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
     if (stream && contentType.includes('text/event-stream') && res.body) {
-      await readSseStream(res.body, idle.resetIdle, (_ev, data) => {
-        if (!data || data === '[DONE]') return;
-        try {
-          consumeGeminiPayload(JSON.parse(data) as Record<string, unknown>);
-        } catch {
-          // ignore malformed chunk
-        }
+      const streamMeta = await readSseStream(res.body, idle, (eventName, payload) => {
+        consumeGeminiPayload(payload);
+        return eventName === 'done' || payload.done === true || Boolean(finishReason);
       });
+      if (!finishReason && !streamMeta.sawDone) {
+        return { text: '', toolCalls: [], usage, truncated: true, finishReason: 'eof' };
+      }
     } else {
-      const json = (await res.json()) as Record<string, unknown>;
+      const json = await readProviderJson(res);
       consumeGeminiPayload(json);
     }
 
@@ -2837,8 +2914,6 @@ async function callGeminiNative(
     const reasoning = reasoningParts.join('').trim();
 
     if (
-      !text &&
-      toolCalls.length === 0 &&
       finishReason &&
       ['SAFETY', 'RECITATION', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII'].includes(finishReason)
     ) {
@@ -2870,6 +2945,24 @@ async function callGeminiNative(
 // Unified Dispatch + Non-Tool-Calling Fallback + Retry & Fallback Chain
 // ============================================================================
 
+function validateTurn(result: LlmTurnResult, isTestPing = false): LlmTurnResult {
+  if (isTestPing && !result.text && !result.reasoning && !result.usage?.reasoningTokens) {
+    throw invalidProviderResponse('模型服务没有返回可识别的测试结果');
+  }
+  if (/^(?:error|failed|cancelled|canceled|content_filter|refusal|malformed_function_call|unexpected_tool_call)$/i.test(result.finishReason ?? '')) {
+    throw invalidProviderResponse('模型未正常完成本次生成，已丢弃返回的内容');
+  }
+  // The agent also recognizes inline JSON and text-mode tools. A token limit
+  // must never turn a partial plan into an executable preview via JSON repair.
+  if (/^(?:length|max_tokens|max_output_tokens|incomplete|model_context_window_exceeded)$/i.test(result.finishReason ?? '')) {
+    result.truncated = true;
+  }
+  if (result.truncated && (result.toolCalls.length || /[{｛]|<(?:tool_call|function_call)>|\[TOOL_CALLS\]/i.test(result.text))) {
+    return { ...result, text: '', toolCalls: [] };
+  }
+  return result;
+}
+
 export async function callLlmWithTools(params: CallLlmParams): Promise<LlmTurnResult> {
   const normalizedBase = normalizeBaseUrl(params.provider.protocol, params.provider.baseUrl);
   const caps = resolveModelCapabilities(
@@ -2894,7 +2987,7 @@ export async function callLlmWithTools(params: CallLlmParams): Promise<LlmTurnRe
   };
 
   try {
-    return await dispatch(params);
+    return validateTurn(await dispatch(params), params.isTestPing);
   } catch (err) {
     // Auto-fallback for local models (Ollama/LM Studio/vLLM) that reject native `tools` parameter
     if (
@@ -2906,14 +2999,15 @@ export async function callLlmWithTools(params: CallLlmParams): Promise<LlmTurnRe
       const rewrittenMessages = convertMessagesForNoTools(params.messages, params.tools);
       const allowedNames = new Set(params.tools.map((t) => t.name));
       // Buffer text during fallback turn so <tool_call> XML tags aren't streamed raw to the user
-      const fallbackRes = await dispatch({
+      const fallbackRes = validateTurn(await dispatch({
         ...params,
         messages: rewrittenMessages,
         tools: [],
         callbacks: {
           onReasoningDelta: params.callbacks?.onReasoningDelta,
         },
-      });
+      }));
+      if (fallbackRes.truncated) return { ...fallbackRes, usedTextToolFallback: true };
       const parsed = parseTextToolCalls(fallbackRes.text, allowedNames);
       if (parsed.cleanText && parsed.toolCalls.length === 0) {
         params.callbacks?.onTextDelta?.(parsed.cleanText);
@@ -3096,22 +3190,30 @@ export async function discoverProviderModels(params: {
       const headers: Record<string, string> = { ...customHeaders };
       if (provider.apiKey) headers['api-key'] = provider.apiKey;
       const endpoint = `${normalizedBase.origin}/openai/deployments?api-version=${encodeURIComponent(apiVersion)}`;
-      try {
-        const res = await fetch(endpoint, { method: 'GET', headers, signal: idle.signal });
-        if (res.ok) {
-          const json = (await res.json()) as { data?: Array<{ id?: string; model?: string }> };
-          const models = (json.data ?? [])
-            .filter((d) => Boolean(d.id))
-            .map((d) =>
-              enrichDiscoveredModel('azure', normalizedBase.toString(), {
-                id: d.id!,
-                label: d.model ? `${d.id} (${d.model})` : d.id,
-              }),
-            );
-          if (models.length > 0) return { models, source: 'live' };
-        }
-      } catch {
-        // Azure data-plane keys frequently disallow listing deployments; fall back gracefully
+      const res = await fetch(endpoint, { method: 'GET', headers, redirect: 'error', signal: idle.signal });
+      if (res.ok) {
+        const json = (await readProviderJson(res)) as { data?: Array<{ id?: string; model?: string }> };
+        const models = (json.data ?? [])
+          .filter((d) => Boolean(d.id))
+          .map((d) =>
+            enrichDiscoveredModel('azure', normalizedBase.toString(), {
+              id: d.id!,
+              label: d.model ? `${d.id} (${d.model})` : d.id,
+            }),
+          );
+        if (models.length > 0) return { models, source: 'live' };
+      } else if (![403, 404, 405].includes(res.status)) {
+        throw classifyUpstreamHttpError({
+          status: res.status,
+          rawBody: await res.text(),
+          headers: res.headers,
+          host: normalizedBase.host,
+          protocol: provider.protocol,
+          model: provider.model,
+        });
+      } else {
+        // Data-plane keys frequently disallow enumerating deployments.
+        await res.body?.cancel();
       }
       const azurePreset = AI_PROVIDER_PRESETS.find((p) => p.id === 'azure');
       return {
@@ -3134,9 +3236,9 @@ export async function discoverProviderModels(params: {
         'anthropic-version': '2023-06-01',
       };
       if (provider.apiKey) headers['x-api-key'] = provider.apiKey;
-      const res = await fetch(endpoint, { method: 'GET', headers, signal: idle.signal });
+      const res = await fetch(endpoint, { method: 'GET', headers, redirect: 'error', signal: idle.signal });
       if (!res.ok) {
-        const rawBody = await res.text().catch(() => '');
+        const rawBody = await res.text();
         throw classifyUpstreamHttpError({
           status: res.status,
           rawBody,
@@ -3146,7 +3248,7 @@ export async function discoverProviderModels(params: {
           model: provider.model,
         });
       }
-      const json = (await res.json()) as {
+      const json = (await readProviderJson(res)) as {
         data?: Array<{ id?: string; display_name?: string }>;
       };
       const models = (json.data ?? [])
@@ -3165,9 +3267,9 @@ export async function discoverProviderModels(params: {
       const endpoint = buildEndpointUrl(normalizedBase, '/models');
       const headers: Record<string, string> = { ...customHeaders };
       if (provider.apiKey) headers['x-goog-api-key'] = provider.apiKey;
-      const res = await fetch(endpoint, { method: 'GET', headers, signal: idle.signal });
+      const res = await fetch(endpoint, { method: 'GET', headers, redirect: 'error', signal: idle.signal });
       if (!res.ok) {
-        const rawBody = await res.text().catch(() => '');
+        const rawBody = await res.text();
         throw classifyUpstreamHttpError({
           status: res.status,
           rawBody,
@@ -3177,7 +3279,7 @@ export async function discoverProviderModels(params: {
           model: provider.model,
         });
       }
-      const json = (await res.json()) as {
+      const json = (await readProviderJson(res)) as {
         models?: Array<{
           name?: string;
           displayName?: string;
@@ -3208,9 +3310,9 @@ export async function discoverProviderModels(params: {
     const headers: Record<string, string> = { ...customHeaders };
     if (provider.apiKey) headers.Authorization = `Bearer ${provider.apiKey}`;
 
-    const res = await fetch(endpoint, { method: 'GET', headers, signal: idle.signal });
+    const res = await fetch(endpoint, { method: 'GET', headers, redirect: 'error', signal: idle.signal });
     if (res.ok) {
-      const json = (await res.json()) as {
+      const json = (await readProviderJson(res)) as {
         data?: Array<{ id?: string; name?: string; owned_by?: string; context_length?: number }>;
         models?: Array<{ name?: string; model?: string }>;
       };
@@ -3238,29 +3340,31 @@ export async function discoverProviderModels(params: {
       }
     }
 
-    // Ollama native fallback: GET <origin>/api/tags when /v1/models fails or returns empty on local host
-    if (isLocalOrPrivateHost(normalizedBase.hostname)) {
+    // Try Ollama's local endpoint only for missing / empty model lists, never on authentication failure.
+    if ((res.ok || res.status === 404 || res.status === 405) && isLocalOrPrivateHost(normalizedBase.hostname)) {
+      if (!res.ok) await res.body?.cancel();
       const ollamaTagsUrl = `${normalizedBase.origin}/api/tags`;
       try {
-        const tagRes = await fetch(ollamaTagsUrl, { method: 'GET', headers: customHeaders, signal: idle.signal });
+        const tagRes = await fetch(ollamaTagsUrl, { method: 'GET', headers: customHeaders, redirect: 'error', signal: idle.signal });
         if (tagRes.ok) {
-          const tagJson = (await tagRes.json()) as { models?: Array<{ name?: string; model?: string }> };
+          const tagJson = (await readProviderJson(tagRes)) as { models?: Array<{ name?: string; model?: string }> };
           const models = (tagJson.models ?? [])
             .map((m) => m.name || m.model || '')
             .filter(Boolean)
             .map((id) => enrichDiscoveredModel(provider.protocol, normalizedBase.toString(), { id }));
           return { models, source: 'live' };
         }
+        await tagRes.body?.cancel();
       } catch {
+        idle.signal.throwIfAborted();
         // fall through to primary error
       }
     }
 
     if (!res.ok) {
-      const rawBody = await res.text().catch(() => '');
       throw classifyUpstreamHttpError({
         status: res.status,
-        rawBody,
+        rawBody: res.bodyUsed ? '' : await res.text(),
         headers: res.headers,
         host: normalizedBase.host,
         protocol: provider.protocol,

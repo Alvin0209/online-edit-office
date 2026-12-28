@@ -10,7 +10,7 @@
     "start": "node dist/index.js",
     "dev:preview": "tsx watch src/preview-standalone.ts",
     "start:preview": "node dist/preview-standalone.js",
-    "test": "vitest run --pool=forks --poolOptions.forks.singleFork"
+    "test": "vitest run --pool=forks --maxWorkers=1 --no-isolate"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.726.0",

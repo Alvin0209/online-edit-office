@@ -26,6 +26,13 @@ import { registerPreviewRoutes } from './preview-routes.js';
 import { shutdownPrintPdfBrowser } from './print-pdf-service.js';
 import { registerPrintRoutes } from './print-routes.js';
 import {
+  isAllowedCorsOrigin,
+  parseCorsOrigins,
+  resolveCorsOriginHeader,
+  resolveUserIdHeader,
+  toPublicWorkspaceEvent,
+} from './security.js';
+import {
   detectDocTypeFromFileName,
   stripFileExtension,
 } from './file-importer.js';
@@ -71,8 +78,13 @@ valkeyPub.on('error', () => {
   // Non-fatal in single-node local mode; direct internal HTTP fallback remains active
 });
 
+const allowedCorsOrigins = parseCorsOrigins(config.corsOrigin);
 await app.register(cors, {
-  origin: true,
+  // Reflect only explicitly configured origins. Requests without an Origin header
+  // (health checks, server-to-server calls and Fastify inject tests) remain allowed.
+  origin: (origin, callback) => {
+    callback(null, isAllowedCorsOrigin(origin, allowedCorsOrigins));
+  },
   credentials: true,
 });
 registerHttpCompression(app);
@@ -81,9 +93,16 @@ registerHttpCompression(app);
 // Lightweight Real-Time Workspace Event Bus (SSE) for instant multi-tab sync
 // ============================================================================
 export interface WorkspaceStreamEvent {
-  type: 'doc.moved' | 'doc.updated' | 'doc.created' | 'doc.deleted' | 'doc.restored' | 'org.changed';
-  actorId: string;
-  actorName: string;
+  type:
+    | 'doc.moved'
+    | 'doc.updated'
+    | 'doc.created'
+    | 'doc.deleted'
+    | 'doc.restored'
+    | 'org.changed'
+    | 'org.acl.changed';
+  actorId?: string;
+  actorName?: string;
   ts: number;
   docIds?: string[];
   docId?: string;
@@ -99,7 +118,10 @@ const sseClients = new Set<ServerResponse>();
 
 function broadcastWorkspaceEvent(ev: WorkspaceStreamEvent): void {
   if (sseClients.size === 0) return;
-  const payload = `event: workspace\ndata: ${JSON.stringify(ev)}\n\n`;
+  // Workspace streams are intentionally global because EventSource cannot send
+  // custom auth headers. Publish only a refresh hint. Document IDs, titles,
+  // folder paths and actor identities are kept out of the cross-user channel.
+  const payload = `event: workspace\ndata: ${JSON.stringify(toPublicWorkspaceEvent(ev))}\n\n`;
   for (const res of sseClients) {
     try {
       res.write(payload);
@@ -123,13 +145,15 @@ setInterval(() => {
 app.get('/api/events', async (req, reply) => {
   reply.hijack();
   const raw = reply.raw;
-  raw.writeHead(200, {
+  const corsOrigin = resolveCorsOriginHeader(req.headers.origin, allowedCorsOrigins);
+  const headers: Record<string, string> = {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
-    'Access-Control-Allow-Origin': req.headers.origin || '*',
-  });
+  };
+  if (corsOrigin) headers['Access-Control-Allow-Origin'] = corsOrigin;
+  raw.writeHead(200, headers);
   raw.write(`event: ready\ndata: ${JSON.stringify({ ok: true, ts: Date.now() })}\n\n`);
   sseClients.add(raw);
   req.raw.on('close', () => {
@@ -577,7 +601,11 @@ const DEFAULT_TITLES: Record<DocType, string> = {
 };
 
 async function resolveCurrentUser(userIdHeader?: string): Promise<AuthUser> {
-  const targetId = userIdHeader || SEED_USERS.ALICE;
+  const requestedUserId = resolveUserIdHeader(userIdHeader, config.allowImplicitUser);
+  if (requestedUserId === undefined) {
+    throw Object.assign(new Error('Missing X-User-Id'), { statusCode: 401 });
+  }
+  const targetId = requestedUserId || SEED_USERS.ALICE;
   const res = await pool.query<AuthUser>(
     `SELECT id, email, name, avatar_color FROM users WHERE id = $1`,
     [targetId],
@@ -745,6 +773,15 @@ registerAiRoutes(app, {
   resolveCurrentUser,
   requireDocRole,
   loadLiveYDoc,
+  async loadDocumentInfo(docId) {
+    const { rows } = await pool.query<{ docType: DocType; docEpoch: number; title: string }>(
+      `SELECT doc_type AS "docType", doc_epoch AS "docEpoch", title
+         FROM documents WHERE id = $1 AND deleted_at IS NULL`,
+      [docId],
+    );
+    if (!rows[0]) throw Object.assign(new Error('文档不存在或已移入回收站'), { statusCode: 404 });
+    return rows[0];
+  },
   recordAudit: (entry) => recordMcpAuditLog(entry),
 });
 
