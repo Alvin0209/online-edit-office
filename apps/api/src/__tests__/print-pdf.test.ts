@@ -1,7 +1,7 @@
 import http from 'node:http';
 import Fastify from 'fastify';
-import { PDFDocument } from 'pdf-lib';
-import { afterAll, describe, expect, it } from 'vitest';
+import { PDFArray, PDFDocument, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type PrintPdfRenderOptions,
   buildHeaderFooterTemplates,
@@ -27,6 +27,21 @@ const BASE_OPTIONS: PrintPdfRenderOptions = {
   showHeaderFooter: false,
   pageNumberFormat: 'none',
 };
+
+function expectVectorText(pdf: PDFDocument): void {
+  for (const page of pdf.getPages()) {
+    const contents = page.node.Contents();
+    const streams = contents instanceof PDFArray
+      ? contents.asArray().map((ref) => pdf.context.lookup(ref, PDFRawStream))
+      : [contents];
+    const operators = streams.map((stream) => {
+      if (!(stream instanceof PDFRawStream)) throw new Error('Missing PDF page content stream');
+      return Buffer.from(decodePDFRawStream(stream).decode()).toString('latin1');
+    }).join('\n');
+    // A screenshot in an otherwise valid page has no PDF text-showing operators.
+    expect(operators).toMatch(/\bBT\b[\s\S]*?\bT[jJ]\b[\s\S]*?\bET\b/);
+  }
+}
 
 describe('Backend Headless Vector PDF Print Engine', () => {
   afterAll(async () => {
@@ -197,7 +212,21 @@ describe('Backend Headless Vector PDF Print Engine', () => {
   const describeLive = detectedBrowser ? describe : describe.skip;
 
   describeLive('Live Headless Chromium CDP Integration', () => {
-    it('compiles a multi-page Chinese HTML document to vector PDF, blocks SSRF probes, and supports pageRanges', async () => {
+    // A fresh profile on CI pays for Chromium startup and first-use font and
+    // print initialization. Validate a real cold print even when filtering to
+    // one integration test, then measure the reusable browser independently.
+    beforeAll(async () => {
+      const coldPdf = await renderHtmlToPdfBuffer({
+        title: '首次打印',
+        html: '<!DOCTYPE html><html lang="zh-CN"><body><h1>首次打印 · Print test</h1></body></html>',
+        options: { ...BASE_OPTIONS, showHeaderFooter: true, pageNumberFormat: 'of-total' },
+      });
+      const parsedCold = await PDFDocument.load(coldPdf);
+      expect(parsedCold.getPageCount()).toBe(1);
+      expectVectorText(parsedCold);
+    }, 30_000);
+
+    it('renders a warm two-page vector PDF in under 10s, blocks external requests, and supports pageRanges', async () => {
       let ssrfHits = 0;
       const trapServer = http.createServer((_req, res) => {
         ssrfHits += 1;
@@ -282,13 +311,13 @@ describe('Backend Headless Vector PDF Print Engine', () => {
           pageNumberFormat: 'of-total',
         };
 
-        const startedAt = Date.now();
+        const startedAt = performance.now();
         const fullPdf = await renderHtmlToPdfBuffer({
           title: '2026年度产品战略规划书',
           html: chineseDocHtml,
           options: renderOptions,
         });
-        const elapsedMs = Date.now() - startedAt;
+        const elapsedMs = performance.now() - startedAt;
 
         expect(elapsedMs).toBeLessThan(10_000);
         expect(ssrfHits).toBe(0);
@@ -298,6 +327,7 @@ describe('Backend Headless Vector PDF Print Engine', () => {
 
         const parsedFull = await PDFDocument.load(fullPdf);
         expect(parsedFull.getPageCount()).toBe(2);
+        expectVectorText(parsedFull);
 
         const singlePagePdf = await renderHtmlToPdfBuffer({
           title: '2026年度产品战略规划书',
@@ -314,6 +344,7 @@ describe('Backend Headless Vector PDF Print Engine', () => {
 
         const parsedSingle = await PDFDocument.load(singlePagePdf);
         expect(parsedSingle.getPageCount()).toBe(1);
+        expectVectorText(parsedSingle);
       } finally {
         await new Promise<void>((resolve) => trapServer.close(() => resolve()));
       }

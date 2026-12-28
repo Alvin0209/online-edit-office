@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import {
+  SlidesYjsModel,
   YDOC_ROOTS,
   applyDrawingMlFillShade,
+  applySlideOperations,
   areSlideParagraphsEqual,
   composeMetricSlideFontFamily,
   evaluatePresetGeometry,
@@ -12,6 +14,7 @@ import {
   slideElementToTipTapDoc,
   tipTapDocToSlideParagraphs,
   type SlideElementData,
+  type SlideParagraph,
 } from '../index.js';
 
 describe('PPTX 187-shape DrawingML geometry engine', () => {
@@ -128,5 +131,99 @@ describe('Slide rich-text TipTap lossless conversion', () => {
     expect(restored.paragraphs[0].runs[1].verticalAlign).toBe('super');
     expect(restored.paragraphs[1].runs[0].href).toBe('https://example.com');
     expect(restored.paragraphs[1].runs[1].smallCaps).toBe(true);
+  });
+});
+
+describe('PPT update_element text replacement', () => {
+  function fixture(paragraphs?: SlideParagraph[]) {
+    const doc = new Y.Doc();
+    const model = new SlidesYjsModel(doc);
+    const element: SlideElementData = {
+      id: 'selected', type: 'text', x: 32, y: 34, w: 440, h: 220,
+      content: '旧内容', ...(paragraphs ? { paragraphs } : {}),
+    };
+    model.addSlide({ elements: [element, { ...element, id: 'other', y: 280 }] });
+    const target = { op: 'update_element' as const, slideIndex: 1, elementId: element.id };
+    const current = () => model.listSlides()[0].elements[0];
+    return { doc, model, target, current };
+  }
+
+  it('keeps plain text native and respects explicitly supplied rich runs', () => {
+    const { doc, current, target } = fixture();
+    try {
+      applySlideOperations(doc, [{ ...target, content: '原生\n文本' }]);
+      expect(current().content).toBe('原生\n文本');
+      expect(current().paragraphs).toBeUndefined();
+      const paragraphs = [{ runs: [{ text: '新', bold: true }, { text: '内容', italic: true }] }];
+      applySlideOperations(doc, [{ ...target, content: '新内容', paragraphs }]);
+      expect(current().paragraphs).toEqual(paragraphs);
+    } finally {
+      doc.destroy();
+    }
+  });
+
+  it('updates the rendered text, preserves line styles, and undoes in one transaction', () => {
+    const paragraphs: SlideParagraph[] = [
+      {
+        align: 'center', bullet: '•', indent: -8, spaceAfter: 5,
+        runs: [
+          { text: '旧', bold: true, color: '#112233', fontSize: 24, href: 'https://example.test/old' },
+          { text: '内容', italic: true },
+        ],
+      },
+      { align: 'right', runs: [{ text: '说明', fontFamily: 'Calibri', italic: true }] },
+    ];
+    const { doc, model, target, current } = fixture(paragraphs);
+    const undo = new Y.UndoManager(doc.getMap(YDOC_ROOTS.SLIDES), { trackedOrigins: new Set(['ai-agent']) });
+    try {
+      const before = current();
+      const content = '新内容\n新说明\n\n尾行';
+      const op = { ...target, content: content.replace(/\n/g, '\r\n') };
+      applySlideOperations(doc, [op], { dryRun: true });
+      expect(current()).toEqual(before);
+      applySlideOperations(doc, [op]);
+      const updated = current();
+      expect(updated.content).toBe(content);
+      expect(updated.paragraphs).toEqual([
+        { ...paragraphs[0], runs: [{ text: '新内容', bold: true, color: '#112233', fontSize: 24 }] },
+        { ...paragraphs[1], runs: [{ text: '新说明', fontFamily: 'Calibri', italic: true }] },
+        { ...paragraphs[0], runs: [{ text: '', bold: true, color: '#112233', fontSize: 24 }] },
+        { ...paragraphs[0], runs: [{ text: '尾行', bold: true, color: '#112233', fontSize: 24 }] },
+      ]);
+      expect(slideElementToTipTapDoc(updated).content.map((p) =>
+        p.content?.map((run) => run.text).join('') ?? '',
+      )).toEqual(['新内容', '新说明', '', '尾行']);
+      expect(model.listSlides()[0].elements[1].paragraphs).toEqual(paragraphs);
+      undo.undo();
+      expect(current()).toEqual(before);
+      undo.redo();
+      expect(current()).toEqual(updated);
+    } finally {
+      undo.destroy();
+      doc.destroy();
+    }
+  });
+
+  it('keeps unchanged partial links intact without copying links to changed or added lines', () => {
+    const paragraphs: SlideParagraph[] = [
+      { runs: [{ text: '参考', href: 'https://example.test/ref' }, { text: '文献' }] },
+      { runs: [{ text: '跳转', slideJumpIndex: 0 }, { text: '部分' }] },
+      { runs: [{ text: '整行', slideJumpIndex: 0 }] },
+    ];
+    const { doc, current, target } = fixture(paragraphs);
+    try {
+      applySlideOperations(doc, [{ ...target, content: '参考文献\n修改\n整行更新\n新增' }]);
+      expect(current().paragraphs).toEqual([
+        paragraphs[0],
+        { runs: [{ text: '修改' }] },
+        { runs: [{ text: '整行更新' }] },
+        { runs: [{ text: '新增' }] },
+      ]);
+      applySlideOperations(doc, [{ ...target, content: '' }]);
+      expect(current().content).toBe('');
+      expect(current().paragraphs).toEqual([{ runs: [{ text: '' }] }]);
+    } finally {
+      doc.destroy();
+    }
   });
 });

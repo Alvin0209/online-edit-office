@@ -122,6 +122,7 @@ interface PendingProposal {
   affectedRanges?: string[];
   isHighRisk?: boolean;
   capturedEpoch: number;
+  capturedRevision: number;
   appliedReply?: string;
   apply: (backup: boolean) => Promise<string> | string;
 }
@@ -652,6 +653,7 @@ export function SmartTransformDrawer({
   const [applying, setApplying] = useState(false);
   const [proposal, setProposal] = useState<PendingProposal | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const aiContentRevision = useRef(0);
 
   const busy = proposing || applying;
   const canRun = canEdit && !IS_DEMO_MODE;
@@ -680,6 +682,14 @@ export function SmartTransformDrawer({
   useEffect(() => {
     rememberConversation(ydoc, conversationKey, turns);
   }, [ydoc, conversationKey, turns]);
+
+  useEffect(() => {
+    const onTransaction = () => {
+      aiContentRevision.current += 1;
+    };
+    ydoc.on('afterTransaction', onTransaction);
+    return () => ydoc.off('afterTransaction', onTransaction);
+  }, [ydoc]);
 
   // The workspace remounts for a different file, user, role or epoch.
   useEffect(() => {
@@ -1004,7 +1014,7 @@ export function SmartTransformDrawer({
       try {
         await api.createNamedSnapshot(userId, docId, 'AI 批量操作前自动备份', plan.summary);
       } catch {
-        // non-blocking
+        throw new Error('自动备份失败，未应用高风险变更。请检查连接后重试。');
       }
     }
 
@@ -1052,7 +1062,7 @@ export function SmartTransformDrawer({
       } else if (act.action === 'move_document') {
         await api.updateDoc(userId, docId, {
           parentFolderId: act.parentFolderId,
-          forceMove: true,
+          forceMove: false,
         });
         onWorkspaceMutated?.();
         doneMessages.push(
@@ -1309,7 +1319,15 @@ export function SmartTransformDrawer({
            throw new Error('选区已失效，请重新选择后再试。');
          };
 
-         if (autoApply && !planData.isHighRisk && !selectionOnly) {
+        const safeAutoApply = autoApply &&
+          !selectionOnly &&
+          res.outcome === 'preview' &&
+          !res.truncated &&
+          !planData.isHighRisk &&
+          workspaceActions.length === 0 &&
+          /(?:添加|新增|插入|写入|生成|创建|改写|修复|替换|设置|美化|调整|填充|追加|绘制|排序|对齐|标注|高亮)|\b(?:add|insert|write|create|replace|format|update|append|align|highlight)\b/i.test(trimmed) &&
+          !/(?:不要|无需|别改|不改|仅分析|只读|只需|只回答|如何|怎样|怎么|是否|能否|[?？]|do not|don't|read.only|how (?:to|can))/i.test(trimmed);
+        if (safeAutoApply) {
           setApplying(true);
           const msg = await executeStagedPlan(planData);
           updateLastTurn({ status: 'applied', reply: appliedReply });
@@ -1331,6 +1349,7 @@ export function SmartTransformDrawer({
             affectedRanges: diff?.affectedRanges,
             isHighRisk: planData.isHighRisk,
             capturedEpoch: docEpoch,
+            capturedRevision: aiContentRevision.current,
              apply: async (backup) => selectionOnly ? applySelection() : executeStagedPlan(planData, backup),
           });
         }
@@ -1371,6 +1390,7 @@ export function SmartTransformDrawer({
         summary: dry.summaryLines.join('；'),
         previewLines: dry.summaryLines,
         capturedEpoch: docEpoch,
+        capturedRevision: aiContentRevision.current,
         apply: () => {
           preflightOfficeOperations(
             ydoc,
@@ -1404,6 +1424,7 @@ export function SmartTransformDrawer({
         summary: dry.summaryLines.join('；'),
         previewLines: dry.summaryLines,
         capturedEpoch: docEpoch,
+        capturedRevision: aiContentRevision.current,
         apply: () => {
           preflightOfficeOperations(
             ydoc,
@@ -1469,6 +1490,7 @@ export function SmartTransformDrawer({
         .slice(0, 10)
         .map((f) => `${colLetters(f.col)}${f.row + 1}: "${f.before}" → "${f.after}"`),
       capturedEpoch: docEpoch,
+      capturedRevision: aiContentRevision.current,
       apply: () => {
         const cells = fixes.map((f) => ({ row: f.row, col: f.col, cell: f.cell }));
         preflightYDocMutation(ydoc, (targetDoc) => {
@@ -1536,7 +1558,8 @@ export function SmartTransformDrawer({
       title: `为「${sheet.name}」追加动态 SUM 汇总行`,
       summary: `将在第 ${targetRow + 1} 行自动写入 ${cols.length} 个动态汇总公式（支持 Ctrl+Z 撤销）`,
       previewLines: updates.slice(0, 10).map((u) => `${colLetters(u.col)}${u.row + 1}: ${u.cell.f ?? u.cell.v}`),
-      capturedEpoch: docEpoch,
+        capturedEpoch: docEpoch,
+        capturedRevision: aiContentRevision.current,
       apply: () => {
         preflightYDocMutation(ydoc, (targetDoc) => {
           new UniverYjsModel(targetDoc).setRangeCells(sid, updates, 'local-smart-transform-preflight');
@@ -1567,7 +1590,8 @@ export function SmartTransformDrawer({
       title: '左对齐首张幻灯片内容元素',
       summary: `将「${first.title || '第 1 页'}」中 ${editableEls.length} 个元素统一左对齐至 x=${targetX}px 基准线`,
       previewLines: editableEls.slice(0, 8).map((e) => `${e.type} (${Math.round(e.x)}px → ${targetX}px)`),
-      capturedEpoch: docEpoch,
+        capturedEpoch: docEpoch,
+        capturedRevision: aiContentRevision.current,
       apply: () => {
         preflightYDocMutation(ydoc, (targetDoc) => {
           const targetModel = new SlidesYjsModel(targetDoc);
@@ -1593,6 +1617,12 @@ export function SmartTransformDrawer({
     }
     if (proposal.capturedEpoch !== docEpoch) {
       setErrorMsg('文档已发生版本回滚（纪元变更），请重新生成建议后再应用。');
+      if (proposal.source === 'llm') updateLastTurn({ status: 'discarded' });
+      setProposal(null);
+      return;
+    }
+    if (proposal.capturedRevision !== aiContentRevision.current) {
+      setErrorMsg('文档在生成预览后发生了协同编辑，请重新生成建议后再应用。');
       if (proposal.source === 'llm') updateLastTurn({ status: 'discarded' });
       setProposal(null);
       return;

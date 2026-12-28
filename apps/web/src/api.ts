@@ -36,6 +36,7 @@ import {
   demoApi,
   demoSubscribeWorkspaceEvents,
 } from './demo/localDemoBackend';
+import { consumeSheetAgentStream } from './aiAgentStream';
 
 export * from './apiTypes';
 
@@ -509,15 +510,48 @@ const liveApi = {
         ? { onStep: callbacksOrOnStep }
         : callbacksOrOnStep ?? {};
 
-    const res = await fetch(`${API_BASE}/api/ai/agent`, {
-      signal,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-User-Id': userId,
-      },
-      body: JSON.stringify({ ...body, stream: true }),
-    });
+    const fetchController = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+    let removeCallerAbort: (() => void) | undefined;
+    let headerTimeoutId: ReturnType<typeof setTimeout> | undefined;
+    let headerTimedOut = false;
+    if (fetchController && signal) {
+      const onAbort = () => fetchController.abort(signal.reason);
+      if (signal.aborted) onAbort();
+      else {
+        signal.addEventListener('abort', onAbort, { once: true });
+        removeCallerAbort = () => signal.removeEventListener('abort', onAbort);
+      }
+    }
+    if (fetchController) {
+      headerTimeoutId = setTimeout(() => {
+        headerTimedOut = true;
+        fetchController.abort();
+      }, 30_000);
+    }
+    let res: Response;
+    try {
+      res = await fetch(`${API_BASE}/api/ai/agent`, {
+        signal: fetchController?.signal ?? signal,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-User-Id': userId,
+        },
+        body: JSON.stringify({ ...body, stream: true }),
+      });
+    } catch (error) {
+      if (headerTimedOut && !signal?.aborted) {
+        throw new ApiError('AI 助手连接超时，服务端未及时响应', 504, {
+          statusCode: 504,
+          code: 'AI_REQUEST_TIMEOUT',
+          message: 'AI 助手连接超时，服务端未及时响应',
+        });
+      }
+      throw error;
+    } finally {
+      if (headerTimeoutId !== undefined) clearTimeout(headerTimeoutId);
+      removeCallerAbort?.();
+    }
     if (!res.ok) {
       const text = await res.text();
       let detail = text;
@@ -534,101 +568,23 @@ const liveApi = {
 
     const contentType = res.headers.get('content-type') ?? '';
     if (!contentType.includes('text/event-stream') || !res.body) {
-      return (await res.json()) as SheetAgentResponse;
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let finalResult: SheetAgentResponse | null = null;
-    let streamError: { message: string; code?: string; hint?: string; upstreamStatus?: number } | null = null;
-
-    const processSseBlock = (block: string) => {
-      if (!block.trim()) return;
-      let evName = 'message';
-      const dataLines: string[] = [];
-      for (const rawLine of block.split(/\r?\n/)) {
-        if (!rawLine || rawLine.startsWith(':')) continue;
-        if (rawLine.startsWith('event:')) {
-          evName = rawLine.slice(6).trim();
-        } else if (rawLine.startsWith('data:')) {
-          const after = rawLine.slice(5);
-          dataLines.push(after.startsWith(' ') ? after.slice(1) : after);
-        }
-      }
-      if (dataLines.length === 0) return;
-      const dataStr = dataLines.join('\n');
       try {
-        const payload = JSON.parse(dataStr) as Record<string, unknown>;
-        if (evName === 'step' && callbacks.onStep) {
-          callbacks.onStep(payload as unknown as SheetAgentTraceStep);
-        } else if (evName === 'token' && callbacks.onToken) {
-          if (typeof payload.delta === 'string' && payload.delta) {
-            callbacks.onToken(payload.delta, Number(payload.turn ?? 1) || 1);
-          }
-        } else if (evName === 'reasoning' && callbacks.onReasoning) {
-          if (typeof payload.delta === 'string' && payload.delta) {
-            callbacks.onReasoning(payload.delta, Number(payload.turn ?? 1) || 1);
-          }
-        } else if (evName === 'usage' && callbacks.onUsage) {
-          callbacks.onUsage(payload as unknown as AiUsageMetrics);
-        } else if (evName === 'result') {
-          finalResult = payload as unknown as SheetAgentResponse;
-        } else if (evName === 'error') {
-          streamError = {
-            message: String(payload.message ?? 'AI 代理执行失败'),
-            code: typeof payload.code === 'string' ? payload.code : undefined,
-            hint: typeof payload.hint === 'string' ? payload.hint : undefined,
-            upstreamStatus: typeof payload.upstreamStatus === 'number' ? payload.upstreamStatus : undefined,
-          };
+        const payload = await res.json() as unknown;
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+          throw new Error('invalid payload');
         }
-      } catch {
-        // ignore malformed SSE chunk
-      }
-    };
-
-    try {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const blocks = buffer.split(/\r?\n\r?\n/);
-        buffer = blocks.pop() ?? '';
-        for (const block of blocks) {
-          processSseBlock(block);
-        }
-      }
-      buffer += decoder.decode();
-      if (buffer.trim()) {
-        processSseBlock(buffer);
-      }
-    } finally {
-      try {
-        reader.releaseLock();
-      } catch {
-        // ignore
+        return payload as SheetAgentResponse;
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        throw new ApiError('AI 助手返回了损坏的 JSON 响应', 502, {
+          statusCode: 502,
+          code: 'AI_INVALID_JSON',
+          message: 'AI 助手返回了损坏的 JSON 响应',
+        });
       }
     }
 
-    if (streamError !== null) {
-      const errInfo = streamError as {
-        message: string;
-        code?: string;
-        hint?: string;
-        upstreamStatus?: number;
-      };
-      throw new ApiError(errInfo.message, errInfo.upstreamStatus ?? 502, {
-        statusCode: errInfo.upstreamStatus ?? 502,
-        code: errInfo.code ?? 'UNKNOWN',
-        message: errInfo.message,
-        hint: errInfo.hint,
-        upstreamStatus: errInfo.upstreamStatus,
-      });
-    }
-    if (!finalResult) {
-      throw new ApiError('AI 助手连接意外中断，未返回结果', 502);
-    }
-    return finalResult;
+    return consumeSheetAgentStream(res, callbacks, signal);
   },
 
   getMcpToolsCatalog: (userId: string) =>

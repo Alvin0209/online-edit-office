@@ -7060,6 +7060,38 @@ function clampSmallSlideOvershoot(
   return { x, y, w, h };
 }
 
+/**
+ * Keep paragraph and first-run presentation style when update_element receives
+ * plain text without an explicit rich-text payload. Links remain range-local.
+ */
+function paragraphsForSlideContent(
+  content: string,
+  original: SlideParagraph[] | undefined,
+): SlideParagraph[] | undefined {
+  if (!original || original.length === 0) return undefined;
+  const lines = content.split(/\r\n|\r|\n/);
+  const firstParagraph = original[0];
+  const firstRun = firstParagraph.runs[0] ?? { text: '' };
+  const paragraphText = (paragraph: SlideParagraph): string =>
+    paragraph.runs.map((run) => run.text).join('');
+
+  return lines.map((line, index) => {
+    const template = original[index] ?? firstParagraph;
+    if (line === paragraphText(template)) {
+      return {
+        ...template,
+        runs: template.runs.map((run) => ({ ...run })),
+      };
+    }
+    const { text: _text, href: _href, slideJumpIndex: _slideJumpIndex, ...style } =
+      template.runs[0] ?? firstRun;
+    return {
+      ...template,
+      runs: [{ ...style, text: line }],
+    };
+  });
+}
+
 function executeSlideOpsInternal(
   ydoc: Y.Doc,
   rawOperations: SlideToolOperation[],
@@ -7427,7 +7459,14 @@ function executeSlideOpsInternal(
           const exists = target.elements.find((e) => e.id === op.elementId);
           if (!exists) throw new Error(`第 ${idx + 1} 页未找到元素 elementId="${op.elementId}"`);
           const patch: Partial<SlideElementData> = {};
-          if (op.content !== undefined) patch.content = op.content;
+          if (op.content !== undefined) {
+            const content = op.content.replace(/\r\n?/g, '\n');
+            patch.content = content;
+            if (op.paragraphs === undefined) {
+              const paragraphs = paragraphsForSlideContent(content, exists.paragraphs);
+              if (paragraphs !== undefined) patch.paragraphs = paragraphs;
+            }
+          }
           if (op.paragraphs !== undefined) patch.paragraphs = op.paragraphs;
           if (op.x !== undefined) patch.x = op.x;
           if (op.y !== undefined) patch.y = op.y;
