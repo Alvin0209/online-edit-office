@@ -540,6 +540,7 @@ const liveApi = {
         body: JSON.stringify({ ...body, stream: true }),
       });
     } catch (error) {
+      removeCallerAbort?.();
       if (headerTimedOut && !signal?.aborted) {
         throw new ApiError('AI 助手连接超时，服务端未及时响应', 504, {
           statusCode: 504,
@@ -550,23 +551,26 @@ const liveApi = {
       throw error;
     } finally {
       if (headerTimeoutId !== undefined) clearTimeout(headerTimeoutId);
-      removeCallerAbort?.();
     }
     if (!res.ok) {
-      const text = await res.text();
-      let detail = text;
-      let parsedPayload: (MoveConflictPayload & { hint?: string; upstreamStatus?: number }) | undefined;
       try {
-        const parsed = JSON.parse(text) as MoveConflictPayload & { hint?: string; upstreamStatus?: number };
-        parsedPayload = parsed;
-        if (parsed?.message) detail = parsed.message;
-      } catch {
-        // ignore
+        const text = await res.text();
+        let detail = text;
+        let parsedPayload: (MoveConflictPayload & { hint?: string; upstreamStatus?: number }) | undefined;
+        try {
+          const parsed = JSON.parse(text) as MoveConflictPayload & { hint?: string; upstreamStatus?: number };
+          parsedPayload = parsed;
+          if (parsed?.message) detail = parsed.message;
+        } catch {
+          // ignore
+        }
+        throw new ApiError(detail || `AI 助手调用失败（HTTP ${res.status}）`, res.status, parsedPayload);
+      } finally {
+        removeCallerAbort?.();
       }
-      throw new ApiError(detail || `AI 助手调用失败（HTTP ${res.status}）`, res.status, parsedPayload);
     }
 
-    const contentType = res.headers.get('content-type') ?? '';
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
     if (!contentType.includes('text/event-stream') || !res.body) {
       try {
         const payload = await res.json() as unknown;
@@ -575,16 +579,22 @@ const liveApi = {
         }
         return payload as SheetAgentResponse;
       } catch (error) {
-        if (signal?.aborted) throw error;
+        if (signal?.aborted) throw signal.reason ?? error;
         throw new ApiError('AI 助手返回了损坏的 JSON 响应', 502, {
           statusCode: 502,
           code: 'AI_INVALID_JSON',
           message: 'AI 助手返回了损坏的 JSON 响应',
         });
+      } finally {
+        removeCallerAbort?.();
       }
     }
 
-    return consumeSheetAgentStream(res, callbacks, signal);
+    try {
+      return await consumeSheetAgentStream(res, callbacks, signal);
+    } finally {
+      removeCallerAbort?.();
+    }
   },
 
   getMcpToolsCatalog: (userId: string) =>
