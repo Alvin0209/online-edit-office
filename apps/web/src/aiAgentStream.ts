@@ -75,16 +75,18 @@ export async function consumeSheetAgentStream(
   let streamErrorPayload: StreamErrorPayload | null = null;
   let terminalSeen = false;
   let resultDeadlineAt: number | null = null;
-  let readerCancelled = false;
+  let readerCancelPromise: Promise<void> | undefined;
 
-  const cancelReader = async () => {
-    if (readerCancelled) return;
-    readerCancelled = true;
-    try {
-      await reader.cancel();
-    } catch {
-      // The underlying fetch may already have closed the stream.
-    }
+  const cancelReader = (): Promise<void> => {
+    if (readerCancelPromise) return readerCancelPromise;
+    readerCancelPromise = (async () => {
+      try {
+        await reader.cancel();
+      } catch {
+        // The underlying fetch may already have closed the stream.
+      }
+    })();
+    return readerCancelPromise;
   };
 
   const readWithTimeout = async (): Promise<ReadableStreamReadResult<Uint8Array>> => {
