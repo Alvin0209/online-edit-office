@@ -210,7 +210,10 @@ export async function consumeSheetAgentStream(
       'message_stop', 'response.completed',
     ]).has(eventName);
     if (terminalEvent || (eventName === 'message' && isRecord(payload) && payload.done === true)) {
-      if (isRecord(payload) && payload.ok === false) {
+      if (!isRecord(payload)) {
+        throw streamError('AI 助手返回了无效完成信号', 'AI_STREAM_INVALID_DONE');
+      }
+      if (payload.ok === false) {
         throw streamError('AI 助手未能完成响应', 'AI_STREAM_INCOMPLETE');
       }
       terminalSeen = true;
