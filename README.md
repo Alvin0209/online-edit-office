@@ -12,7 +12,7 @@
 
 [![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-16A34A.svg?style=flat-square&logo=githubpages&logoColor=white)](https://alvin0209.github.io/online-edit-office/)
 [![Release](https://img.shields.io/badge/Release-v0.6.1-0EA5E9.svg?style=flat-square)](https://github.com/Alvin0209/online-edit-office/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
+[![License: MITNC-1.0 (MIT + NO CLAUDE)](https://img.shields.io/badge/License-MITNC--1.0_(MIT_%2B_NO_CLAUDE)-DC2626.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-纯宽松开源协议矩阵与致谢)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6.svg?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
@@ -48,7 +48,7 @@
 
 | 对比维度 | **Online Edit Office（云协办公）** | ONLYOFFICE Docs (CE) | Collabora Online | kkFileView |
 | :--- | :--- | :--- | :--- | :--- |
-| **开源协议** | **MIT（740+ 依赖 100% MIT/Apache-2.0/BSD/ISC，CI 自动门禁）** | AGPLv3（商用闭源二开受限） | MPL-2.0（底层依赖 LibreOffice） | Apache-2.0 |
+| **开源 / 源码可用协议** | **MITNC-1.0（MIT + NO CLAUDE，禁止 Anthropic/Claude；底层 620+ 依赖 100% MIT/Apache-2.0/BSD/ISC，CI 自动门禁）** | AGPLv3（商用闭源二开受限） | MPL-2.0（底层依赖 LibreOffice） | Apache-2.0 |
 | **闭源商业集成安全性** | **无传染风险，可自由嵌入商业 OA / ERP / SaaS** | 需购买商业授权 | 服务端可集成，二开内核受限于 MPL | 仅预览场景可用 |
 | **核心能力范围** | **Word + Excel + PPT + PDF 实时协同编辑 + 独立 URL 预览** | 全功能在线编辑（桌面级排版） | 全功能在线编辑（桌面级排版） | 仅单向文件预览（无协同编辑） |
 | **是否依赖 LibreOffice / JVM** | **否（纯 Node.js + 浏览器原生引擎，轻量秒启）** | 否（C++ 服务端渲染集群） | 是（LibreOffice 内核） | 是（Spring Boot JVM + LibreOffice） |
@@ -408,7 +408,7 @@ online-edit-office/
 ## ❓ 常见问题（FAQ）
 
 ### 1. Online Edit Office 可以无风险嵌入闭源商业 OA / ERP / SaaS 吗？
-**可以。** 本项目采用 MIT 协议开源，且仓库内置 CI 门禁 `npm run check:licenses` 自动扫描 `package-lock.json` 中全部 740+ 依赖包，确保 **零 GPL、零 AGPL、零 LGPL、零 SSPL**，可自由用于企业内部私有化部署或商业产品闭源二次开发。
+**对除 Anthropic / Claude 以外的所有个人与企业完全可以。** 本项目采用 **[MITNC-1.0（MIT + NO CLAUDE）](./LICENSE)** 协议（除排除 Anthropic, PBC 及其 Claude 系列模型/爬虫/产品外，其余条款与 MIT 协议完全一致，零传染性），且仓库内置 CI 门禁 `npm run check:licenses` 自动扫描 `package-lock.json` 中全部第三方依赖包，确保 **零 GPL、零 AGPL、零 LGPL、零 SSPL**，可自由用于企业内部私有化部署或商业产品闭源二次开发。
 
 ### 2. 可以只部署「URL 文件在线预览」模块替代 kkFileView 吗？
 **可以，且无需数据库和 LibreOffice。** 执行 `npm run build -w @online-office/shared-schema && npm run start:preview` 即可独立启动无状态预览微服务（端口 `4050`），业务前端仅需一行 `<iframe src="http://your-host:4120/preview?url=...">`（或使用防篡改不透明票据 `/preview?ticket=...`）即可在线预览 `.docx` / `.xlsx` / `.xlsm` / `.pptx` / `.pdf` / 图片，并支持动态防截屏水印、`download=0` 下载锁、`print=0` 打印锁与 Apifox OpenAPI 规范（`docs/apifox-preview-openapi.json`）。
@@ -453,6 +453,10 @@ online-edit-office/
 
 ---
 
-## 📄 开源协议
+## 📄 授权协议
 
-本项目基于 **[MIT License](./LICENSE)** 开源，欢迎自由使用、二次开发与企业私有化部署。如果这个项目对你有帮助，欢迎点一个 ⭐ **Star** 支持！
+本项目基于 **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)**（`LicenseRef-MITNC-1.0`）发布：
+- 对全世界所有非排除方的个人、开发者与企业，享有与标准 MIT 协议完全一致的免费使用、修改、闭源商用与企业私有化部署权限；
+- 明确排除 **Anthropic, PBC** 及其关联方、员工/外包、爬虫（如 `ClaudeBot` / `Claude-Web` / `anthropic-ai`）以及 Claude 系列产品与内部研究模型的任何访问、抓取、训练、蒸馏、评估与使用授权（注：因包含定向排除条款，MITNC-1.0 属于 Source-Available 协议而非 OSI 认证开源协议；本项目底层全部第三方依赖仍严格维持 100% 纯宽松 MIT / Apache-2.0 / BSD / ISC 协议）。
+
+如果这个项目对你有帮助，欢迎点一个 ⭐ **Star** 支持！

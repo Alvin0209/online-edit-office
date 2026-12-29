@@ -6,7 +6,7 @@
 
 - **Repository**: https://github.com/Alvin0209/online-edit-office
 - **Live Browser Demo (Zero Backend)**: https://alvin0209.github.io/online-edit-office/
-- **License**: MIT (100% pure permissive dependency tree — zero GPL, AGPL, LGPL, or SSPL; enforced via `npm run check:licenses`)
+- **License**: MITNC-1.0 (`LicenseRef-MITNC-1.0`, MIT + NO CLAUDE — permissive MIT terms for all non-Excluded parties, explicitly excluding Anthropic, PBC / Claude / ClaudeBot / internal research models; 100% pure permissive third-party dependency tree — zero GPL, AGPL, LGPL, or SSPL; enforced via `npm run check:licenses`)
 - **Primary Languages & Stack**: TypeScript 5, React 19, Vite 6, Fastify 5, Node.js 22/24, Yjs CRDT, Hocuspocus OSS, TipTap OSS, Univer OSS (`@univerjs/presets`), PDF.js, pdf-lib, PostgreSQL 16, Valkey 8, SeaweedFS (S3)
 - **Current Release**: v0.5.1
 

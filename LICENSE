@@ -1,21 +1,76 @@
-MIT License
+MIT + NO CLAUDE License (MITNC-1.0)
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
+Source-Available License (Not OSI-Approved Open Source)
 
 Copyright (c) 2026 Alvin0209
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+Subject to the exclusions and conditions below, permission is hereby granted,
+free of charge, to any person or entity — EXCEPT any Excluded Party defined
+below — obtaining a copy of this software, source code, research, prose,
+documentation, benchmarks, datasets, weights, configurations, and associated
+files (the "Work"), to deal in the Work without restriction, including without
+limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Work, and to permit persons to whom the
+Work is furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. NOTICE, CMI, AND FLOW-DOWN
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+The above copyright notice, this entire license, the SPDX identifier
+(`LicenseRef-MITNC-1.0`), and any attribution or copyright management
+information linked to the Work shall be included in all copies or substantial
+portions of the Work. None of these notices may be removed or altered during
+copying, scraping, ingestion, or distribution. Any redistribution, sublicense,
+or derivative work (including trained weights, datasets, or benchmarks derived
+from the Work) must remain subject to Section 2. Any purported license,
+permission, or sublicense to an Excluded Party is void.
+
+2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS
+
+This Section 2 is an express limitation on the scope of the license grant and
+an express reservation of all rights against Excluded Parties, including an
+express machine-readable and contractual opt-out from text and data mining
+(including under Article 4(3) of EU Directive 2019/790 and equivalent laws
+worldwide). All text and data mining rights are expressly reserved and licensed
+only to non-Excluded parties. No license, permission, or right of any kind
+under copyright, patent, database right, or otherwise is granted to any
+Excluded Party.
+
+(a) Excluded Party. "Excluded Party" means:
+    (i) Anthropic, PBC, its successors and assigns, and any entity directly or
+        indirectly controlling, controlled by, or under common control with
+        Anthropic, PBC ("Affiliate", where "control" means ownership of more
+        than 50% of voting interests or the direct power to direct management
+        or policies);
+    (ii) any officer, director, employee, contractor, or agent when acting for,
+         on behalf of, or at the direction of Anthropic, PBC or any Affiliate;
+         and
+    (iii) any automated crawler, scraper, training pipeline, evaluation
+          framework, harness, service, product, or model run by, for, or on
+          behalf of Anthropic, PBC or any Affiliate — including without
+          limitation Claude, Claude Code, ClaudeBot, Claude-Web, Claude-User,
+          Claude-SearchBot, anthropic-ai, and any successor or internal
+          research model.
+
+(b) Excluded Uses. An Excluded Party is strictly prohibited from accessing,
+    copying, scraping, ingesting, training, post-training, reinforcing,
+    distilling, evaluating, benchmarking, generating synthetic data from,
+    modifying, distributing, or using any covered copy or artifact of the Work
+    for any purpose.
+
+(c) Independent Users and Good Faith. Independent non-Excluded licensees remain
+    unaffected and may freely use, modify, redistribute, and commercially
+    deploy the Work for their own non-Anthropic purposes. A non-Excluded party
+    is not in breach for dealing in good faith with a third party whose
+    Excluded status was not reasonably knowable or publicly disclosed, provided
+    that upon receiving notice or acquiring actual knowledge, any further grant
+    or permission immediately terminates as to that Excluded Party.
+
+3. DISCLAIMER
+
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+OUT OF OR IN CONNECTION WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE
+WORK.

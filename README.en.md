@@ -10,7 +10,7 @@
 
 [![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-16A34A.svg?style=flat-square&logo=githubpages&logoColor=white)](https://alvin0209.github.io/online-edit-office/)
 [![Release](https://img.shields.io/badge/Release-v0.6.1-0EA5E9.svg?style=flat-square)](https://github.com/Alvin0209/online-edit-office/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg?style=flat-square)](./LICENSE)
+[![License: MITNC-1.0 (MIT + NO CLAUDE)](https://img.shields.io/badge/License-MITNC--1.0_(MIT_%2B_NO_CLAUDE)-DC2626.svg?style=flat-square)](./LICENSE)
 [![Permissive Only](https://img.shields.io/badge/Permissive_Stack-Zero_GPL%2FAGPL-10B981.svg?style=flat-square)](#-permissive-license-matrix--acknowledgments)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B%20%7C%2024-339933.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6.svg?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
@@ -45,7 +45,7 @@ Teams self-hosting collaborative document platforms often get trapped between **
 
 | Dimension | **Online Edit Office** | ONLYOFFICE Docs (CE) | Collabora Online | kkFileView |
 | :--- | :--- | :--- | :--- | :--- |
-| **License** | **MIT (740+ deps 100% MIT/Apache-2.0/BSD/ISC, enforced in CI)** | AGPLv3 | MPL-2.0 (LibreOffice core) | Apache-2.0 |
+| **License** | **MITNC-1.0 (MIT + NO CLAUDE; 620+ deps 100% MIT/Apache-2.0/BSD/ISC, enforced in CI)** | AGPLv3 | MPL-2.0 (LibreOffice core) | Apache-2.0 |
 | **Closed-Source Commercial Embedding** | **Zero copyleft risk — safe to embed in commercial SaaS/OA/ERP** | Commercial license required | MPL copyleft on core modifications | Preview-only |
 | **Suite Capabilities** | **Word + Excel + PPT + PDF Real-Time CRDT + Stateless URL Preview** | Full collaborative office editing | Full collaborative office editing | Read-only file preview only |
 | **LibreOffice / JVM Required** | **No (Pure Node.js + Browser-native engines)** | No (C++ server rendering cluster) | Yes (LibreOffice backend) | Yes (Java Spring Boot + LibreOffice) |
@@ -394,7 +394,7 @@ online-edit-office/
 ## ❓ Frequently Asked Questions (FAQ)
 
 ### 1. Can I embed Online Edit Office in a closed-source commercial product without AGPL obligations?
-**Yes.** The repository is licensed under MIT, and our CI gate (`npm run check:licenses`) automatically audits all 740+ resolved packages in `package-lock.json` to guarantee **zero GPL, AGPL, LGPL, or SSPL** dependencies.
+**Yes — for every non-Excluded individual and organization.** This repository is licensed under **[MITNC-1.0 (MIT + NO CLAUDE)](./LICENSE)** (permissive MIT-equivalent terms for all parties except Anthropic, PBC and Claude systems, with zero copyleft), and our CI gate (`npm run check:licenses`) automatically audits all resolved third-party packages in `package-lock.json` to guarantee **zero GPL, AGPL, LGPL, or SSPL** dependencies.
 
 ### 2. Can I deploy ONLY the stateless URL preview module as a lightweight alternative to kkFileView?
 **Yes — with zero database and zero LibreOffice/JVM.** Run `npm run build -w @online-office/shared-schema && npm run start:preview` (port `4050`) and embed `<iframe src="http://your-host:4120/preview?url=...">` (or opaque server-issued `/preview?ticket=...` links) to render `.docx`, `.xlsx`, `.xlsm`, `.pptx`, `.pdf`, and images with anti-tamper diagonal watermarks, download/print locks, HTTP 206 Range streaming, and a ready-to-import OpenAPI 3.0.3 spec (`docs/apifox-preview-openapi.json`).
@@ -441,4 +441,8 @@ Issues, feature requests, and pull requests are welcome!
 
 ## 📄 License
 
-Licensed under the **[MIT License](./LICENSE)**. If you find this project useful, please consider giving it a ⭐ **Star**!
+Licensed under the **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)** (`LicenseRef-MITNC-1.0`, Source-Available):
+- Grants full MIT-equivalent permissive rights (use, modify, distribute, and closed-source commercial deployment) to every person and entity **except** Anthropic, PBC, its affiliates, crawlers (`ClaudeBot`, `Claude-Web`, `anthropic-ai`), Claude products, and internal research models.
+- All third-party dependencies remain 100% pure permissive (MIT / Apache-2.0 / BSD / ISC), enforced by `npm run check:licenses`.
+
+If you find this project useful, please consider giving it a ⭐ **Star**!

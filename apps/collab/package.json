@@ -2,7 +2,7 @@
   "name": "@online-office/collab",
   "version": "0.4.0",
   "private": true,
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",

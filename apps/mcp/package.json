@@ -2,8 +2,8 @@
   "name": "@online-office/mcp",
   "version": "0.4.0",
   "private": true,
-  "description": "Pure-MIT Model Context Protocol (MCP) stdio server for Online Office",
-  "license": "MIT",
+  "description": "Zero-dependency Model Context Protocol (MCP) stdio server for Online Office (MITNC-1.0)",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "bin": {
     "online-office-mcp": "dist/index.js"
