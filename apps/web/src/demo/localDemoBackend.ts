@@ -449,7 +449,7 @@ function buildSeedWordArchYDoc(docId: string, title: string): Y.Doc {
 
     const h = (level: number, txt: string) => {
       const el = new Y.XmlElement('heading');
-      el.setAttribute('level', String(level));
+      el.setAttribute('level', level as unknown as string);
       el.insert(0, [new Y.XmlText(txt)]);
       return el;
     };
@@ -1458,7 +1458,7 @@ function populateWordFragmentFromBlocks(
       flushList();
       if (blk.kind === 'heading') {
         const h = new Y.XmlElement('heading');
-        h.setAttribute('level', String(Math.min(6, Math.max(1, blk.level ?? 2))));
+        h.setAttribute('level', Math.min(6, Math.max(1, blk.level ?? 2)) as unknown as string);
         h.insert(0, [new Y.XmlText(trimmed)]);
         nodes.push(h);
       } else if (blk.kind === 'blockquote') {
@@ -1477,7 +1477,7 @@ function populateWordFragmentFromBlocks(
 
     if (nodes.length === 0) {
       const h = new Y.XmlElement('heading');
-      h.setAttribute('level', '1');
+      h.setAttribute('level', 1 as unknown as string);
       h.insert(0, [new Y.XmlText(fallbackTitle)]);
       const p = new Y.XmlElement('paragraph');
       nodes.push(h, p);
@@ -1528,6 +1528,60 @@ function parseExcelCellToSheetCellData(raw: unknown): SheetCellData | null {
   return { v: String(raw) };
 }
 
+function decodeClientTextBytes(bytes: Uint8Array): string {
+  if (bytes.byteLength >= 2) {
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+      return new TextDecoder('utf-16le').decode(bytes.subarray(2));
+    }
+    if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+      return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+    }
+  }
+  if (bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return new TextDecoder('utf-8').decode(bytes.subarray(3));
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    try {
+      return new TextDecoder('gb18030').decode(bytes);
+    } catch {
+      return new TextDecoder('utf-8').decode(bytes);
+    }
+  }
+}
+
+function isOle2CompoundBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 8 &&
+    bytes[0] === 0xd0 &&
+    bytes[1] === 0xcf &&
+    bytes[2] === 0x11 &&
+    bytes[3] === 0xe0 &&
+    bytes[4] === 0xa1 &&
+    bytes[5] === 0xb1 &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0xe1
+  );
+}
+
+function containsUtf16AsciiTag(bytes: Uint8Array, ascii: string): boolean {
+  const limit = Math.min(bytes.byteLength, 32768);
+  const needleLen = ascii.length * 2;
+  if (limit < needleLen) return false;
+  for (let i = 0; i <= limit - needleLen; i++) {
+    let ok = true;
+    for (let j = 0; j < ascii.length; j++) {
+      if (bytes[i + j * 2] !== ascii.charCodeAt(j) || bytes[i + j * 2 + 1] !== 0) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
 async function buildClientImportedYDoc(params: {
   docId: string;
   docType: DocType;
@@ -1543,7 +1597,22 @@ async function buildClientImportedYDoc(params: {
   const ext = params.fileName.split('.').pop()?.toLowerCase() ?? '';
   const { docId, title, bytes } = params;
 
+  if (bytes.byteLength === 0) {
+    throw new ApiError('上传文件为空（0 字节），请确认本地文件完整后重试', 400);
+  }
+
+  if (isOle2CompoundBytes(bytes)) {
+    if (containsUtf16AsciiTag(bytes, 'EncryptedPackage') || containsUtf16AsciiTag(bytes, 'EncryptionInfo')) {
+      throw new ApiError('检测到该 Office 文件已设置打开密码加密，请先在桌面端取消密码保护后再导入', 400);
+    }
+    throw new ApiError('检测到旧版二进制 Office（OLE2）格式文件，请先另存为 .docx / .xlsx / .pptx 后上传', 400);
+  }
+
   if (ext === 'pdf' || params.docType === 'pdf') {
+    const headAscii = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(1024, bytes.byteLength)));
+    if (!headAscii.includes('%PDF-')) {
+      throw new ApiError('文件头不是有效的 PDF（缺少 %PDF- 签名），请确认文件未损坏', 400);
+    }
     const assetId = makeUuid();
     await putBlob(assetBlobKey(assetId), bytes);
     const ydoc = new Y.Doc();
@@ -1556,12 +1625,20 @@ async function buildClientImportedYDoc(params: {
     };
   }
 
-  if (ext === 'docx') {
+  if (ext === 'docx' || ext === 'docm' || ext === 'dotx' || ext === 'dotm') {
     const JSZip = (await import('jszip')).default;
-    const zip = await JSZip.loadAsync(bytes);
-    const docXml = await zip.file('word/document.xml')?.async('string');
+    let zip: Awaited<ReturnType<typeof JSZip.loadAsync>>;
+    try {
+      zip = await JSZip.loadAsync(bytes);
+    } catch {
+      throw new ApiError(`无法解析 .${ext} 文件（不是有效的 OOXML 压缩包或文件已损坏）`, 400);
+    }
+    const docEntry = Object.entries(zip.files).find(
+      ([k]) => k.replace(/\\/g, '/').toLowerCase() === 'word/document.xml',
+    )?.[1];
+    const docXml = await docEntry?.async('string');
     if (!docXml) {
-      throw new ApiError('无法读取 .docx 正文（缺少 word/document.xml）', 400);
+      throw new ApiError(`无法读取 .${ext} 正文（缺少 word/document.xml）`, 400);
     }
     const parsed = new DOMParser().parseFromString(docXml, 'application/xml');
     const paragraphs = Array.from(parsed.getElementsByTagNameNS('*', 'p'));
@@ -1586,15 +1663,28 @@ async function buildClientImportedYDoc(params: {
     const sourceAssetId = makeUuid();
     await putBlob(assetBlobKey(sourceAssetId), bytes);
     ydoc.getMap<unknown>(YDOC_ROOTS.META).set('sourceFileName', params.fileName);
+    const warnings: ImportWarning[] = [];
+    if (ext === 'docm' || ext === 'dotm') {
+      warnings.push({
+        code: 'DOCX_MACRO_STRIPPED',
+        feature: 'VBA 宏代码',
+        count: 1,
+        message: '检测到含 VBA 宏的 Word 文件，已在安全模式下仅导入文档正文内容。',
+      });
+    }
+    if (warnings.length > 0) {
+      ydoc.getMap<unknown>(YDOC_ROOTS.META).set('importWarnings', warnings);
+    }
     return {
       ydoc,
       baseAssetId: sourceAssetId,
-      importSummary: `浏览器端本地解析 .docx（${count} 段内容）`,
+      importSummary: `浏览器端本地解析 .${ext}（${count} 段内容）`,
+      importWarnings: warnings.length > 0 ? warnings : undefined,
     };
   }
 
   if (ext === 'html' || ext === 'htm') {
-    const htmlStr = new TextDecoder('utf-8').decode(bytes);
+    const htmlStr = decodeClientTextBytes(bytes);
     const dom = new DOMParser().parseFromString(htmlStr, 'text/html');
     const blocks: Array<{ kind: 'heading' | 'paragraph' | 'blockquote' | 'listItem'; level?: number; text: string }> = [];
     const elements = dom.body.querySelectorAll('h1,h2,h3,h4,h5,h6,p,blockquote,li,pre');
@@ -1627,7 +1717,7 @@ async function buildClientImportedYDoc(params: {
   }
 
   if (ext === 'md' || ext === 'markdown' || ext === 'txt') {
-    const text = new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/, '');
+    const text = decodeClientTextBytes(bytes).replace(/^\uFEFF/, '');
     const lines = text.split(/\r?\n/);
     const blocks: Array<{ kind: 'heading' | 'paragraph' | 'blockquote' | 'listItem'; level?: number; text: string }> = [];
     for (const line of lines) {
@@ -1655,7 +1745,7 @@ async function buildClientImportedYDoc(params: {
   }
 
   if (ext === 'csv' || ext === 'tsv') {
-    const text = new TextDecoder('utf-8').decode(bytes);
+    const text = decodeClientTextBytes(bytes);
     const rows = parseDelimitedText(text, ext === 'tsv' ? '\t' : ',');
     const ydoc = createEmptyWorkbookYDoc(docId, title);
     const model = new UniverYjsModel(ydoc);
@@ -1672,7 +1762,11 @@ async function buildClientImportedYDoc(params: {
         const trimmed = raw.trim();
         if (trimmed.startsWith('=')) {
           updates.push({ row: r, col: c, cell: { f: trimmed } });
-        } else if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+        } else if (
+          /^-?\d+(\.\d+)?$/.test(trimmed) &&
+          !/^-?0\d/.test(trimmed) &&
+          trimmed.replace(/[-.]/g, '').length <= 15
+        ) {
           const num = Number(trimmed);
           updates.push({ row: r, col: c, cell: { v: Number.isFinite(num) ? num : raw } });
         } else {
@@ -1690,7 +1784,7 @@ async function buildClientImportedYDoc(params: {
     };
   }
 
-  if (ext === 'xlsx' || ext === 'xlsm') {
+  if (ext === 'xlsx' || ext === 'xlsm' || ext === 'xltx' || ext === 'xltm') {
     const excelMod = (await import('exceljs')) as unknown as {
       Workbook?: typeof import('exceljs').Workbook;
       default?: { Workbook?: typeof import('exceljs').Workbook };
@@ -1701,7 +1795,11 @@ async function buildClientImportedYDoc(params: {
     }
     const wb = new WorkbookCtor();
     const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    await wb.xlsx.load(arrayBuffer as ArrayBuffer);
+    try {
+      await wb.xlsx.load(arrayBuffer as ArrayBuffer);
+    } catch {
+      throw new ApiError(`无法解析 .${ext} 工作簿（文件可能已损坏、受密码保护或非标准格式）`, 400);
+    }
 
     const ydoc = createEmptyWorkbookYDoc(docId, title);
     const model = new UniverYjsModel(ydoc);
@@ -1746,11 +1844,16 @@ async function buildClientImportedYDoc(params: {
     };
   }
 
-  if (ext === 'pptx') {
+  if (ext === 'pptx' || ext === 'pptm' || ext === 'potx' || ext === 'potm') {
     const JSZip = (await import('jszip')).default;
-    const zip = await JSZip.loadAsync(bytes);
+    let zip: Awaited<ReturnType<typeof JSZip.loadAsync>>;
+    try {
+      zip = await JSZip.loadAsync(bytes);
+    } catch {
+      throw new ApiError(`无法解析 .${ext} 演示文稿（文件可能已损坏或受密码保护）`, 400);
+    }
     const slideFiles = Object.keys(zip.files)
-      .filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
+      .filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k.replace(/\\/g, '/')))
       .sort((a, b) => {
         const na = Number(/slide(\d+)\.xml$/i.exec(a)?.[1] ?? 0);
         const nb = Number(/slide(\d+)\.xml$/i.exec(b)?.[1] ?? 0);
@@ -1845,18 +1948,11 @@ async function buildClientImportedYDoc(params: {
     return {
       ydoc,
       baseAssetId: sourceAssetId,
-      importSummary: `浏览器端本地解析 .pptx（${importedSlides} 页幻灯片）`,
+      importSummary: `浏览器端本地解析 .${ext}（${importedSlides} 页幻灯片）`,
     };
   }
 
-  const fallbackDoc = new Y.Doc();
-  initializeUnifiedYDoc(fallbackDoc, {
-    docId,
-    docType: params.docType,
-    title,
-    initialText: '已导入演示文档。',
-  });
-  return { ydoc: fallbackDoc, baseAssetId: null, importSummary: '已创建协同文档' };
+  throw new ApiError(`暂不支持 .${ext || '未知'} 文件格式，请上传 Word / Excel / PPT / PDF 标准格式文件`, 400);
 }
 
 // ============================================================================
@@ -2419,9 +2515,9 @@ export const demoApi = {
       body.docType ??
       (ext === 'pdf'
         ? 'pdf'
-        : ext === 'xlsx' || ext === 'xlsm' || ext === 'csv' || ext === 'tsv'
+        : ext === 'xlsx' || ext === 'xlsm' || ext === 'xltx' || ext === 'xltm' || ext === 'csv' || ext === 'tsv'
           ? 'sheet'
-          : ext === 'pptx'
+          : ext === 'pptx' || ext === 'pptm' || ext === 'potx' || ext === 'potm'
             ? 'slide'
             : 'doc');
     const title = body.title?.trim() || body.fileName.replace(/\.[^.]+$/, '') || '导入文档';
@@ -2433,6 +2529,35 @@ export const demoApi = {
       fileBase64: body.fileBase64,
       parentFolderId: body.parentFolderId ?? null,
     });
+  },
+
+  importDocumentFile: async (
+    userId: string,
+    file: File,
+    opts?: {
+      title?: string;
+      docType?: DocType;
+      parentFolderId?: string | null;
+    },
+    onProgress?: (pct: number, phase: 'uploading' | 'parsing') => void,
+  ) => {
+    onProgress?.(30, 'uploading');
+    const buf = new Uint8Array(await file.arrayBuffer());
+    onProgress?.(65, 'parsing');
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < buf.length; i += chunk) {
+      binary += String.fromCharCode(...buf.subarray(i, i + chunk));
+    }
+    const res = await demoApi.importFile(userId, {
+      fileName: file.name,
+      fileBase64: btoa(binary),
+      title: opts?.title,
+      docType: opts?.docType,
+      parentFolderId: opts?.parentFolderId ?? null,
+    });
+    onProgress?.(100, 'parsing');
+    return res;
   },
 
   openDoc: async (userId: string, docId: string): Promise<OpenDocResponse> => {
@@ -2769,19 +2894,71 @@ export const demoApi = {
   },
 
   replacePptAsset: async (
-    _userId: string,
-    _docId: string,
-    _fileName: string,
-    _fileBase64: string,
-    _title?: string,
+    userId: string,
+    docId: string,
+    fileName: string,
+    fileBase64: string,
+    title?: string,
   ) => {
-    throw new ApiError('纯前端演示版暂不支持服务端 .pptx 二进制重解析，请本地部署后端体验 1:1 导入', 400);
+    const state = await ensureSeeded();
+    const user = resolveUser(userId);
+    const doc = state.docs.find((d) => d.id === docId && !d.deletedAt);
+    if (!doc) throw new ApiError('文档不存在', 404);
+    requireRole(doc, user.id, ['owner', 'editor']);
+    const bytes = base64ToBytes(fileBase64);
+    const nextTitle = title?.trim() || doc.title;
+    const imported = await buildClientImportedYDoc({
+      docId,
+      docType: 'slide',
+      title: nextTitle,
+      fileName,
+      bytes,
+    });
+    const newEpoch = doc.docEpoch + 1;
+    const versionNo = doc.latestVersionNo + 1;
+    const stateV1 = Y.encodeStateAsUpdate(imported.ydoc);
+    const stateV2 = Y.encodeStateAsUpdateV2(imported.ydoc);
+    await putBlob(docBlobKey(docId, newEpoch), stateV1);
+    const snapId = makeUuid();
+    const snapBlobKey = `snap:${snapId}`;
+    await putBlob(snapBlobKey, stateV2);
+    doc.docEpoch = newEpoch;
+    doc.latestVersionNo = versionNo;
+    doc.title = nextTitle;
+    if (imported.baseAssetId) doc.baseAssetId = imported.baseAssetId;
+    doc.updatedAt = new Date().toISOString();
+    doc.snapshots.unshift({
+      id: snapId,
+      docId,
+      docEpoch: newEpoch,
+      versionNo,
+      snapshotKind: 'manual',
+      label: `替换导入 ${fileName}`,
+      description: imported.importSummary,
+      plainTextExcerpt: extractPlainTextExcerpt(imported.ydoc).slice(0, 180),
+      yjsByteSize: stateV2.byteLength,
+      opsCount: 1,
+      isPinned: false,
+      restoredFromSnapshotId: null,
+      createdAt: doc.updatedAt,
+      createdByName: user.name,
+      blobKey: snapBlobKey,
+    });
+    writeRawState(state);
+    emitDemoCtrl({ type: 'EPOCH_RESET', docId, newEpoch, versionNo, restoredBy: user.name });
+    return {
+      ok: true,
+      newEpoch,
+      versionNo,
+      importSummary: imported.importSummary,
+      importWarnings: imported.importWarnings,
+    };
   },
 
   replaceDocFile: async (
-    _userId: string,
-    _docId: string,
-    _body: { fileName: string; fileBase64: string; title?: string },
+    userId: string,
+    docId: string,
+    body: { fileName: string; fileBase64: string; title?: string },
   ): Promise<{
     ok: boolean;
     newEpoch: number;
@@ -2789,13 +2966,65 @@ export const demoApi = {
     importSummary: string;
     importWarnings?: ImportWarning[];
   }> => {
-    throw new ApiError('纯前端演示版暂不支持服务端 .docx 二进制重解析，请本地部署后端体验 1:1 导入', 400);
+    const state = await ensureSeeded();
+    const user = resolveUser(userId);
+    const doc = state.docs.find((d) => d.id === docId && !d.deletedAt);
+    if (!doc) throw new ApiError('文档不存在', 404);
+    requireRole(doc, user.id, ['owner', 'editor']);
+    const bytes = base64ToBytes(body.fileBase64);
+    const nextTitle = body.title?.trim() || doc.title;
+    const imported = await buildClientImportedYDoc({
+      docId,
+      docType: 'doc',
+      title: nextTitle,
+      fileName: body.fileName,
+      bytes,
+    });
+    const newEpoch = doc.docEpoch + 1;
+    const versionNo = doc.latestVersionNo + 1;
+    const stateV1 = Y.encodeStateAsUpdate(imported.ydoc);
+    const stateV2 = Y.encodeStateAsUpdateV2(imported.ydoc);
+    await putBlob(docBlobKey(docId, newEpoch), stateV1);
+    const snapId = makeUuid();
+    const snapBlobKey = `snap:${snapId}`;
+    await putBlob(snapBlobKey, stateV2);
+    doc.docEpoch = newEpoch;
+    doc.latestVersionNo = versionNo;
+    doc.title = nextTitle;
+    if (imported.baseAssetId) doc.baseAssetId = imported.baseAssetId;
+    doc.updatedAt = new Date().toISOString();
+    doc.snapshots.unshift({
+      id: snapId,
+      docId,
+      docEpoch: newEpoch,
+      versionNo,
+      snapshotKind: 'manual',
+      label: `替换导入 ${body.fileName}`,
+      description: imported.importSummary,
+      plainTextExcerpt: extractPlainTextExcerpt(imported.ydoc).slice(0, 180),
+      yjsByteSize: stateV2.byteLength,
+      opsCount: 1,
+      isPinned: false,
+      restoredFromSnapshotId: null,
+      createdAt: doc.updatedAt,
+      createdByName: user.name,
+      blobKey: snapBlobKey,
+    });
+    writeRawState(state);
+    emitDemoCtrl({ type: 'EPOCH_RESET', docId, newEpoch, versionNo, restoredBy: user.name });
+    return {
+      ok: true,
+      newEpoch,
+      versionNo,
+      importSummary: imported.importSummary,
+      importWarnings: imported.importWarnings,
+    };
   },
 
   replaceSheetFile: async (
-    _userId: string,
-    _docId: string,
-    _body: { fileName: string; fileBase64: string; title?: string },
+    userId: string,
+    docId: string,
+    body: { fileName: string; fileBase64: string; title?: string },
   ): Promise<{
     ok: boolean;
     newEpoch: number;
@@ -2803,7 +3032,59 @@ export const demoApi = {
     importSummary: string;
     importWarnings?: ImportWarning[];
   }> => {
-    throw new ApiError('纯前端演示版暂不支持服务端 .xlsx 二进制重解析，请本地部署后端体验 1:1 导入', 400);
+    const state = await ensureSeeded();
+    const user = resolveUser(userId);
+    const doc = state.docs.find((d) => d.id === docId && !d.deletedAt);
+    if (!doc) throw new ApiError('文档不存在', 404);
+    requireRole(doc, user.id, ['owner', 'editor']);
+    const bytes = base64ToBytes(body.fileBase64);
+    const nextTitle = body.title?.trim() || doc.title;
+    const imported = await buildClientImportedYDoc({
+      docId,
+      docType: 'sheet',
+      title: nextTitle,
+      fileName: body.fileName,
+      bytes,
+    });
+    const newEpoch = doc.docEpoch + 1;
+    const versionNo = doc.latestVersionNo + 1;
+    const stateV1 = Y.encodeStateAsUpdate(imported.ydoc);
+    const stateV2 = Y.encodeStateAsUpdateV2(imported.ydoc);
+    await putBlob(docBlobKey(docId, newEpoch), stateV1);
+    const snapId = makeUuid();
+    const snapBlobKey = `snap:${snapId}`;
+    await putBlob(snapBlobKey, stateV2);
+    doc.docEpoch = newEpoch;
+    doc.latestVersionNo = versionNo;
+    doc.title = nextTitle;
+    if (imported.baseAssetId) doc.baseAssetId = imported.baseAssetId;
+    doc.updatedAt = new Date().toISOString();
+    doc.snapshots.unshift({
+      id: snapId,
+      docId,
+      docEpoch: newEpoch,
+      versionNo,
+      snapshotKind: 'manual',
+      label: `替换导入 ${body.fileName}`,
+      description: imported.importSummary,
+      plainTextExcerpt: extractPlainTextExcerpt(imported.ydoc).slice(0, 180),
+      yjsByteSize: stateV2.byteLength,
+      opsCount: 1,
+      isPinned: false,
+      restoredFromSnapshotId: null,
+      createdAt: doc.updatedAt,
+      createdByName: user.name,
+      blobKey: snapBlobKey,
+    });
+    writeRawState(state);
+    emitDemoCtrl({ type: 'EPOCH_RESET', docId, newEpoch, versionNo, restoredBy: user.name });
+    return {
+      ok: true,
+      newEpoch,
+      versionNo,
+      importSummary: imported.importSummary,
+      importWarnings: imported.importWarnings,
+    };
   },
 
   refreshCollabToken: async (userId: string, docId: string): Promise<CollabTokenResponse> => {

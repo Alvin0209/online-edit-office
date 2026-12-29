@@ -30,7 +30,7 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-start;
   padding: 20px 24px 64px;
 }
 
@@ -43,7 +43,7 @@
   justify-content: space-between;
   gap: 8px;
   height: 26px;
-  margin-bottom: 10px;
+  margin: 0 auto 10px;
   background: var(--surface, #ffffff);
   border: 1px solid var(--border, #e2e8f0);
   border-radius: 6px;
@@ -544,7 +544,7 @@
 /* Visual Page Break Separator (simulating A4 page gap) */
 .editor-paper.paper-a4 .ProseMirror .doc-page-break {
   position: relative;
-  margin: 28px -76px;
+  margin: 28px calc(-1 * var(--paper-pad-right, 76px)) 28px calc(-1 * var(--paper-pad-left, 76px));
   height: 22px;
   background: var(--doc-desk-bg);
   border-top: 1px solid rgba(15, 23, 42, 0.08);
@@ -851,7 +851,6 @@
 
 @media print {
   @page {
-    size: A4 portrait;
     margin: 18mm 20mm;
   }
 

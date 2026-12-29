@@ -271,6 +271,76 @@ const liveApi = {
       importWarnings?: ImportWarning[];
     }>('/api/docs/import', userId, { method: 'POST', body: JSON.stringify(body) }),
 
+  importDocumentFile: (
+    userId: string,
+    file: File,
+    opts?: {
+      title?: string;
+      docType?: DocType;
+      parentFolderId?: string | null;
+    },
+    onProgress?: (pct: number, phase: 'uploading' | 'parsing') => void,
+  ): Promise<{
+    id: string;
+    docType: DocType;
+    title: string;
+    docEpoch: number;
+    versionNo: number;
+    parentFolderId: string | null;
+    importSummary?: string;
+    importWarnings?: ImportWarning[];
+  }> =>
+    new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `${API_BASE}/api/docs/import-raw`, true);
+      xhr.setRequestHeader('X-User-Id', userId);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+      if (opts?.title?.trim()) {
+        xhr.setRequestHeader('X-Title', encodeURIComponent(opts.title.trim()));
+      }
+      if (opts?.docType) {
+        xhr.setRequestHeader('X-Doc-Type', opts.docType);
+      }
+      if (opts?.parentFolderId) {
+        xhr.setRequestHeader('X-Org-Node-Id', opts.parentFolderId);
+      }
+
+      xhr.upload.onprogress = (ev) => {
+        if (!ev.lengthComputable || ev.total <= 0) return;
+        const pct = Math.max(1, Math.min(92, Math.round((ev.loaded / ev.total) * 92)));
+        onProgress?.(pct, 'uploading');
+      };
+      xhr.upload.onload = () => {
+        onProgress?.(95, 'parsing');
+      };
+
+      xhr.onerror = () => {
+        reject(new ApiError('上传文件时网络连接中断，请检查网络后重试', 0));
+      };
+      xhr.onabort = () => {
+        reject(new ApiError('文件上传已取消', 0));
+      };
+      xhr.onload = () => {
+        const text = xhr.responseText ?? '';
+        let parsed: any = null;
+        try {
+          parsed = text ? JSON.parse(text) : null;
+        } catch {
+          // non-JSON error
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && parsed) {
+          onProgress?.(100, 'parsing');
+          resolve(parsed);
+          return;
+        }
+        const detail = parsed?.message || text || `文件导入失败（状态码 ${xhr.status}）`;
+        reject(new ApiError(detail, xhr.status || 500, parsed ?? undefined));
+      };
+
+      xhr.send(file);
+    }),
+
   openDoc: (userId: string, docId: string) =>
     request<OpenDocResponse>(`/api/docs/${docId}/open`, userId),
 
@@ -368,11 +438,16 @@ const liveApi = {
     fileBase64: string,
     title?: string,
   ) =>
-    request<{ ok: boolean; newEpoch: number; versionNo: number; importSummary: string }>(
-      `/api/docs/${docId}/replace-ppt`,
-      userId,
-      { method: 'POST', body: JSON.stringify({ fileName, fileBase64, title }) },
-    ),
+    request<{
+      ok: boolean;
+      newEpoch: number;
+      versionNo: number;
+      importSummary: string;
+      importWarnings?: ImportWarning[];
+    }>(`/api/docs/${docId}/replace-ppt`, userId, {
+      method: 'POST',
+      body: JSON.stringify({ fileName, fileBase64, title }),
+    }),
 
   replaceDocFile: (
     userId: string,

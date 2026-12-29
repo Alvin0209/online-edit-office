@@ -33,7 +33,9 @@ import {
   toPublicWorkspaceEvent,
 } from './security.js';
 import {
+  MAX_UPLOAD_BINARY_BYTES,
   detectDocTypeFromFileName,
+  stripBase64DataUrlPrefix,
   stripFileExtension,
 } from './file-importer.js';
 import {
@@ -88,6 +90,37 @@ await app.register(cors, {
   credentials: true,
 });
 registerHttpCompression(app);
+
+// Support raw binary file uploads (zero Base64 inflation / real upload progress via XHR)
+app.addContentTypeParser(
+  'application/octet-stream',
+  { parseAs: 'buffer', bodyLimit: MAX_UPLOAD_BINARY_BYTES + 1024 * 1024 },
+  (_req, body, done) => {
+    done(null, body);
+  },
+);
+
+// Translate Fastify internal payload / parser errors into actionable Chinese UX messages
+app.setErrorHandler((err, _req, reply) => {
+  const fastifyErr = err as Error & { statusCode?: number; code?: string };
+  if (fastifyErr.code === 'FST_ERR_CTP_BODY_TOO_LARGE' || fastifyErr.statusCode === 413) {
+    return reply.code(413).send({
+      error: `上传内容超过服务端限制（单个文件最大 ${Math.round(MAX_UPLOAD_BINARY_BYTES / (1024 * 1024))}MB），请压缩后重试`,
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+  }
+  const status =
+    typeof fastifyErr.statusCode === 'number' && fastifyErr.statusCode >= 400 && fastifyErr.statusCode < 600
+      ? fastifyErr.statusCode
+      : 500;
+  if (status >= 500) {
+    app.log.error(err);
+  }
+  return reply.code(status).send({
+    error: status >= 500 ? '服务端处理异常，请稍后重试' : fastifyErr.message || '请求参数无效',
+    ...(fastifyErr.code ? { code: fastifyErr.code } : {}),
+  });
+});
 
 // ============================================================================
 // Lightweight Real-Time Workspace Event Bus (SSE) for instant multi-tab sync
@@ -1959,7 +1992,13 @@ app.post<{
       ? req.body.docType
       : 'doc';
 
-  if (req.body?.fileName && req.body?.fileBase64) {
+  if (req.body?.fileName) {
+    const rawB64 = req.body.fileBase64 ?? (docType === 'pdf' ? req.body.pdfBase64 : undefined);
+    if (!rawB64 || !stripBase64DataUrlPrefix(rawB64)) {
+      throw Object.assign(new Error(`文件「${req.body.fileName}」为空文件（0 字节），无法解析导入`), {
+        statusCode: 400,
+      });
+    }
     const detected = detectDocTypeFromFileName(req.body.fileName);
     if (!req.body.docType) {
       docType = detected;
@@ -2020,9 +2059,14 @@ app.post<{
 }>('/api/docs/import', async (req, reply) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
   const fileName = (req.body?.fileName ?? '').trim();
-  const fileBase64 = req.body?.fileBase64 ?? '';
-  if (!fileName || !fileBase64) {
-    throw Object.assign(new Error('缺少文件名或文件内容'), { statusCode: 400 });
+  const fileBase64 = stripBase64DataUrlPrefix(req.body?.fileBase64 ?? '');
+  if (!fileName) {
+    throw Object.assign(new Error('缺少上传文件名'), { statusCode: 400 });
+  }
+  if (!fileBase64) {
+    throw Object.assign(new Error(`文件「${fileName}」为空文件（0 字节），无法解析导入`), {
+      statusCode: 400,
+    });
   }
 
   const detectedType = detectDocTypeFromFileName(fileName);
@@ -2047,6 +2091,75 @@ app.post<{
     creatorId: user.id,
     fileName,
     fileBase64,
+    parentFolderId,
+    folderAclEntries,
+  });
+  broadcastWorkspaceEvent({
+    type: 'doc.created',
+    docId: created.id,
+    parentFolderId: created.parentFolderId,
+    actorId: user.id,
+    actorName: user.name,
+    ts: Date.now(),
+  });
+  return reply.code(201).send(created);
+});
+
+// Zero-Base64 binary streaming file import endpoint (enables real XHR upload progress & lower peak RAM)
+app.post('/api/docs/import-raw', async (req, reply) => {
+  const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
+  const rawFileNameHeader = String(req.headers['x-file-name'] ?? '').trim();
+  let fileName = rawFileNameHeader;
+  try {
+    fileName = decodeURIComponent(rawFileNameHeader).trim();
+  } catch {
+    fileName = rawFileNameHeader;
+  }
+  if (!fileName) {
+    throw Object.assign(new Error('缺少上传文件名（X-File-Name）'), { statusCode: 400 });
+  }
+
+  const fileBuffer = Buffer.isBuffer(req.body)
+    ? req.body
+    : req.body instanceof Uint8Array
+      ? Buffer.from(req.body)
+      : Buffer.alloc(0);
+  if (fileBuffer.byteLength === 0) {
+    throw Object.assign(new Error(`文件「${fileName}」为空文件（0 字节），无法解析导入`), {
+      statusCode: 400,
+    });
+  }
+
+  const detectedType = detectDocTypeFromFileName(fileName);
+  const rawDocType = String(req.headers['x-doc-type'] ?? '').trim() as DocType;
+  const docType =
+    rawDocType && VALID_DOC_TYPES.includes(rawDocType) ? rawDocType : detectedType;
+  if (docType !== detectedType) {
+    throw Object.assign(
+      new Error(`文件「${fileName}」类型识别为 ${detectedType}，与请求类型不一致`),
+      { statusCode: 400 },
+    );
+  }
+
+  const rawOrgHeader = String(req.headers['x-org-node-id'] ?? '').trim();
+  const parentFolderId = await normalizeValidOrgNodeId(rawOrgHeader || null);
+  const { folderAclEntries } = await requireFolderUploadPermission(parentFolderId, user.id);
+
+  const rawTitleHeader = String(req.headers['x-title'] ?? '').trim();
+  let decodedTitle = rawTitleHeader;
+  try {
+    decodedTitle = decodeURIComponent(rawTitleHeader).trim();
+  } catch {
+    decodedTitle = rawTitleHeader;
+  }
+  const title = decodedTitle || stripFileExtension(fileName) || DEFAULT_TITLES[docType];
+
+  const created = await createDocumentWithInitialSnapshot({
+    title,
+    docType,
+    creatorId: user.id,
+    fileName,
+    fileBuffer,
     parentFolderId,
     folderAclEntries,
   });
@@ -2630,18 +2743,22 @@ app.post<{ Params: { docId: string } }>('/api/docs/:docId/duplicate', async (req
   return reply.code(201).send(created);
 });
 
-// Replace PDF base file for a PDF document
+// Replace PDF base file for a PDF document (epoch-safe broadcast to remote collaborators)
 app.post<{
   Params: { docId: string };
-  Body: { pdfBase64: string; title?: string };
+  Body: { pdfBase64: string; title?: string; fileName?: string };
 }>('/api/docs/:docId/replace-pdf', async (req) => {
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
   const { docId } = req.params;
   await requireDocRole(docId, user.id, ['owner', 'editor']);
-  if (!req.body?.pdfBase64) {
-    throw Object.assign(new Error('缺少版式文档内容'), { statusCode: 400 });
+  const cleanB64 = stripBase64DataUrlPrefix(req.body?.pdfBase64 ?? '');
+  if (!cleanB64) {
+    throw Object.assign(new Error('缺少版式文档内容或文件为空（0 字节）'), { statusCode: 400 });
   }
-  const pdfBuf = Buffer.from(req.body.pdfBase64, 'base64');
+  const pdfBuf = Buffer.from(cleanB64, 'base64');
+  if (pdfBuf.byteLength === 0) {
+    throw Object.assign(new Error('上传的 PDF 文件为空（0 字节）'), { statusCode: 400 });
+  }
   if (!pdfBuf.subarray(0, 1024).toString('latin1').includes('%PDF-')) {
     throw Object.assign(new Error('上传的文件不是有效的 PDF 文档'), { statusCode: 400 });
   }
@@ -2649,20 +2766,44 @@ app.post<{
     buffer: pdfBuf,
     mimeType: 'application/pdf',
     creatorId: user.id,
+    meta: req.body?.fileName ? { fileName: req.body.fileName } : undefined,
   });
-  await pool.query(
+  const updated = await pool.query<{ doc_epoch: number; latest_version_no: number }>(
     `UPDATE documents
         SET base_asset_id = $2,
             title = COALESCE($3, title),
+            doc_epoch = doc_epoch + 1,
             updated_by = $4,
             updated_at = now()
-      WHERE id = $1 AND doc_type = 'pdf' AND deleted_at IS NULL`,
+      WHERE id = $1 AND doc_type = 'pdf' AND deleted_at IS NULL
+      RETURNING doc_epoch, latest_version_no`,
     [docId, stored.id, req.body.title?.trim() || null, user.id],
   );
-  return { ok: true, baseAssetId: stored.id, byteSize: stored.byteSize };
+  const row = updated.rows[0];
+  if (row) {
+    await callCollabInternal(`/internal/docs/${docId}/epoch-reset`, {
+      newEpoch: row.doc_epoch,
+      versionNo: row.latest_version_no,
+      restoredBy: user.name,
+    });
+    await publishCollabControl({
+      type: STATELESS_EVENTS.EPOCH_RESET,
+      docId,
+      newEpoch: row.doc_epoch,
+      versionNo: row.latest_version_no,
+      restoredBy: user.name,
+      timestamp: Date.now(),
+    });
+  }
+  return {
+    ok: true,
+    baseAssetId: stored.id,
+    byteSize: stored.byteSize,
+    newEpoch: row?.doc_epoch,
+  };
 });
 
-// Re-import / replace a PPT slide deck with a local .pptx file (epoch-safe broadcast)
+// Re-import / replace a PPT slide deck with a local .pptx/.pptm/.potx file (epoch-safe broadcast)
 app.post<{
   Params: { docId: string };
   Body: { fileName: string; fileBase64: string; title?: string };
@@ -2670,19 +2811,20 @@ app.post<{
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
   const { docId } = req.params;
   await requireDocRole(docId, user.id, ['owner', 'editor']);
-  if (!req.body?.fileBase64 || !req.body?.fileName) {
-    throw Object.assign(new Error('缺少 PPT 文件内容'), { statusCode: 400 });
+  const cleanB64 = stripBase64DataUrlPrefix(req.body?.fileBase64 ?? '');
+  if (!cleanB64 || !req.body?.fileName) {
+    throw Object.assign(new Error('缺少 PPT 文件内容或文件为空（0 字节）'), { statusCode: 400 });
   }
   const detected = detectDocTypeFromFileName(req.body.fileName);
   if (detected !== 'slide') {
-    throw Object.assign(new Error('仅支持上传 .pptx 格式文件'), { statusCode: 400 });
+    throw Object.assign(new Error('仅支持上传 .pptx / .pptm / .potx 格式文件'), { statusCode: 400 });
   }
   const result = await replacePptDocumentFromFile({
     docId,
     actorId: user.id,
     actorName: user.name,
     fileName: req.body.fileName,
-    fileBuffer: Buffer.from(req.body.fileBase64, 'base64'),
+    fileBuffer: Buffer.from(cleanB64, 'base64'),
     title: req.body.title,
   });
   await publishCollabControl({
@@ -2696,7 +2838,7 @@ app.post<{
   return { ok: true, ...result };
 });
 
-// Re-import / replace a Word document with a local .docx/.md/.html file (epoch-safe broadcast)
+// Re-import / replace a Word document with a local .docx/.docm/.dotx/.md/.html file (epoch-safe broadcast)
 app.post<{
   Params: { docId: string };
   Body: { fileName: string; fileBase64: string; title?: string };
@@ -2704,19 +2846,22 @@ app.post<{
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
   const { docId } = req.params;
   await requireDocRole(docId, user.id, ['owner', 'editor']);
-  if (!req.body?.fileBase64 || !req.body?.fileName) {
-    throw Object.assign(new Error('缺少 Word 文档内容'), { statusCode: 400 });
+  const cleanB64 = stripBase64DataUrlPrefix(req.body?.fileBase64 ?? '');
+  if (!cleanB64 || !req.body?.fileName) {
+    throw Object.assign(new Error('缺少 Word 文档内容或文件为空（0 字节）'), { statusCode: 400 });
   }
   const detected = detectDocTypeFromFileName(req.body.fileName);
   if (detected !== 'doc') {
-    throw Object.assign(new Error('仅支持上传 .docx / .md / .txt / .html 格式文件'), { statusCode: 400 });
+    throw Object.assign(new Error('仅支持上传 .docx / .docm / .dotx / .md / .txt / .html 格式文件'), {
+      statusCode: 400,
+    });
   }
   const result = await replaceDocDocumentFromFile({
     docId,
     actorId: user.id,
     actorName: user.name,
     fileName: req.body.fileName,
-    fileBuffer: Buffer.from(req.body.fileBase64, 'base64'),
+    fileBuffer: Buffer.from(cleanB64, 'base64'),
     title: req.body.title,
   });
   await publishCollabControl({
@@ -2730,7 +2875,7 @@ app.post<{
   return { ok: true, ...result };
 });
 
-// Re-import / replace an Excel spreadsheet with a local .xlsx/.xlsm/.csv/.tsv file (epoch-safe)
+// Re-import / replace an Excel spreadsheet with a local .xlsx/.xlsm/.xltx/.csv/.tsv file (epoch-safe)
 app.post<{
   Params: { docId: string };
   Body: { fileName: string; fileBase64: string; title?: string };
@@ -2738,19 +2883,22 @@ app.post<{
   const user = await resolveCurrentUser(req.headers['x-user-id'] as string | undefined);
   const { docId } = req.params;
   await requireDocRole(docId, user.id, ['owner', 'editor']);
-  if (!req.body?.fileBase64 || !req.body?.fileName) {
-    throw Object.assign(new Error('缺少 Excel 表格内容'), { statusCode: 400 });
+  const cleanB64 = stripBase64DataUrlPrefix(req.body?.fileBase64 ?? '');
+  if (!cleanB64 || !req.body?.fileName) {
+    throw Object.assign(new Error('缺少 Excel 表格内容或文件为空（0 字节）'), { statusCode: 400 });
   }
   const detected = detectDocTypeFromFileName(req.body.fileName);
   if (detected !== 'sheet') {
-    throw Object.assign(new Error('仅支持上传 .xlsx / .xlsm / .csv / .tsv 格式文件'), { statusCode: 400 });
+    throw Object.assign(new Error('仅支持上传 .xlsx / .xlsm / .xltx / .csv / .tsv 格式文件'), {
+      statusCode: 400,
+    });
   }
   const result = await replaceSheetDocumentFromFile({
     docId,
     actorId: user.id,
     actorName: user.name,
     fileName: req.body.fileName,
-    fileBuffer: Buffer.from(req.body.fileBase64, 'base64'),
+    fileBuffer: Buffer.from(cleanB64, 'base64'),
     title: req.body.title,
   });
   await publishCollabControl({

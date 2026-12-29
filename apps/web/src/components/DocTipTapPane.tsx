@@ -61,7 +61,7 @@ import {
 import { api } from '../api';
 import { captureWordSelection, type WordSelectionTarget } from '../aiSelection';
 import { exportTipTapJsonToDocxBlob } from '../exporters/docxExporter';
-import { fileToBase64, stripExtension } from '../fileUploadUtils';
+import { UPLOAD_CONFIG_BY_TYPE, fileToBase64, stripExtension, validateUploadFile } from '../fileUploadUtils';
 import type { PrintDocumentSource } from '../print/printEngine';
 import {
   type CalloutTone,
@@ -101,6 +101,7 @@ interface DocTipTapPaneProps {
   onOpenPrintPreview?: (source: PrintDocumentSource) => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
   onOpenAiSelection?: (text: string, target?: WordSelectionTarget) => void;
+  isActiveView?: boolean;
 }
 
 const TEXT_COLORS = ['#0F172A', '#DC2626', '#EA580C', '#D97706', '#059669', '#2563EB', '#7C3AED', '#64748B'];
@@ -1457,6 +1458,7 @@ function DocTipTapPaneImpl({
   onOpenPrintPreview,
   onNotify,
   onOpenAiSelection,
+  isActiveView = true,
 }: DocTipTapPaneProps) {
   const [findOpen, setFindOpen] = useState(false);
   const [replaceOpen, setReplaceOpen] = useState(false);
@@ -2033,6 +2035,7 @@ function DocTipTapPaneImpl({
 
   // Native Word keyboard shortcuts (Ctrl+F, Ctrl+H, Ctrl+K, headings, lists, Ctrl+Enter)
   useEffect(() => {
+    if (!isActiveView) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (document.querySelector('.modal-backdrop')) return;
       const mod = e.ctrlKey || e.metaKey;
@@ -2117,7 +2120,7 @@ function DocTipTapPaneImpl({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [editor, canEdit, findOpen, onOpenAiSelection, openAiSelection]);
+  }, [editor, canEdit, findOpen, onOpenAiSelection, openAiSelection, isActiveView]);
 
   const handleExportDocx = useCallback(async () => {
     if (!editor) return;
@@ -2183,6 +2186,11 @@ function DocTipTapPaneImpl({
 
   const handleReplaceDocxFile = useCallback(
     async (file: File) => {
+      const check = validateUploadFile(file, 'doc');
+      if (!check.ok) {
+        onNotify?.(check.error || '文件校验未通过', 'warning');
+        return;
+      }
       setImportingDocx(true);
       try {
         const fileBase64 = await fileToBase64(file);
@@ -2191,7 +2199,13 @@ function DocTipTapPaneImpl({
           fileBase64,
           title: stripExtension(file.name),
         });
-        onDocReplaced?.(`已高保真重新导入 Word 文档（${res.importSummary}），已升级至第 ${res.versionNo} 版`);
+        const warnSuffix =
+          res.importWarnings && res.importWarnings.length > 0
+            ? `（含 ${res.importWarnings.length} 项格式兼容提示）`
+            : '';
+        onDocReplaced?.(
+          `已高保真重新导入 Word 文档（${res.importSummary}）${warnSuffix}，已升级至第 ${res.versionNo} 版`,
+        );
       } catch (err) {
         onNotify?.(`重新导入 Word 失败：${(err as Error).message}`, 'error');
       } finally {
@@ -2222,6 +2236,8 @@ function DocTipTapPaneImpl({
         ? {
             width: `${a4Width}px`,
             padding: `${padTop}px ${padRight}px ${padBottom}px ${padLeft}px`,
+            ['--paper-pad-left' as string]: `${padLeft}px`,
+            ['--paper-pad-right' as string]: `${padRight}px`,
           }
         : {};
     if (zoom !== 1) {
@@ -2276,7 +2292,7 @@ function DocTipTapPaneImpl({
       <input
         ref={docxFileInputRef}
         type="file"
-        accept=".docx,.md,.txt,.html"
+        accept={UPLOAD_CONFIG_BY_TYPE.doc.accept}
         style={{ display: 'none' }}
         onChange={(e) => {
           const f = e.target.files?.[0];

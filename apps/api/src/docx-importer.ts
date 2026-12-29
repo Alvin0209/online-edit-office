@@ -1,7 +1,7 @@
 import JSZip from 'jszip';
 import { SaxesParser } from 'saxes';
 import * as Y from 'yjs';
-import { type DocPageSetup, YDOC_ROOTS } from '@online-office/shared-schema';
+import { type DocPageSetup, type ImportWarning, YDOC_ROOTS } from '@online-office/shared-schema';
 import type { StoreMediaAssetFn } from './pptx-importer.js';
 
 interface XmlNode {
@@ -23,7 +23,8 @@ interface DocxStyleDef {
   id: string;
   name?: string;
   basedOn?: string;
-  outlineLevel?: number;
+  /** `null` explicitly clears inherited heading level (ECMA-376 outlineLvl=9 Body Text). */
+  outlineLevel?: number | null;
   align?: 'left' | 'center' | 'right' | 'justify';
   bold?: boolean;
   italic?: boolean;
@@ -158,9 +159,27 @@ function findFirstDesc(node: XmlNode | undefined, localName: string): XmlNode | 
   return undefined;
 }
 
+function findAllDesc(node: XmlNode | undefined, localName: string, out: XmlNode[] = []): XmlNode[] {
+  if (!node) return out;
+  for (const child of node.children) {
+    if (child.local === localName) {
+      out.push(child);
+    } else {
+      findAllDesc(child, localName, out);
+    }
+  }
+  return out;
+}
+
 function resolveZipPath(baseDir: string, target: string): string {
-  const cleanTarget = target.replace(/^\/+/, '');
-  if (target.startsWith('/')) return cleanTarget;
+  let normalized = target.replace(/\\/g, '/');
+  try {
+    normalized = decodeURIComponent(normalized);
+  } catch {
+    // keep raw if malformed percent-encoding
+  }
+  const cleanTarget = normalized.replace(/^\/+/, '');
+  if (normalized.startsWith('/')) return cleanTarget;
   const parts = (baseDir ? `${baseDir}/${cleanTarget}` : cleanTarget).split('/');
   const resolved: string[] = [];
   for (const part of parts) {
@@ -409,10 +428,10 @@ function applyParagraphAttrs(el: Y.XmlElement, attrs: ParagraphStyleAttrs): void
   if (attrs.lineHeight) {
     el.setAttribute('lineHeight', attrs.lineHeight);
   }
-  if (attrs.marginTop !== undefined && attrs.marginTop > 0) {
+  if (attrs.marginTop !== undefined && attrs.marginTop >= 0) {
     el.setAttribute('marginTop', Math.min(80, Math.round(attrs.marginTop)) as unknown as string);
   }
-  if (attrs.marginBottom !== undefined && attrs.marginBottom > 0) {
+  if (attrs.marginBottom !== undefined && attrs.marginBottom >= 0) {
     el.setAttribute(
       'marginBottom',
       Math.min(80, Math.round(attrs.marginBottom)) as unknown as string,
@@ -478,7 +497,13 @@ export async function parseDocxHighFidelity(params: {
   ydoc: Y.Doc;
   buffer: Buffer;
   storeMediaAsset?: StoreMediaAssetFn;
-}): Promise<{ elements: Y.XmlElement[]; blockCount: number; imageCount: number; tableCount: number }> {
+}): Promise<{
+  elements: Y.XmlElement[];
+  blockCount: number;
+  imageCount: number;
+  tableCount: number;
+  warnings: ImportWarning[];
+}> {
   const { ydoc, buffer, storeMediaAsset } = params;
 
   let zip: JSZip;
@@ -491,21 +516,58 @@ export async function parseDocxHighFidelity(params: {
     );
   }
 
-  const docEntry = zip.file('word/document.xml');
+  // Case-insensitive ZIP index for WPS / third-party archives with mixed-case paths
+  const zipIndex = new Map<string, JSZip.JSZipObject>();
+  for (const [k, obj] of Object.entries(zip.files)) {
+    zipIndex.set(k.replace(/\\/g, '/').toLowerCase(), obj);
+  }
+  const getZipEntry = (p: string): JSZip.JSZipObject | null => {
+    const clean = p.replace(/\\/g, '/').replace(/^\/+/, '');
+    return zip.file(clean) ?? zipIndex.get(clean.toLowerCase()) ?? null;
+  };
+
+  // Resolve main document path from _rels/.rels (fallback to word/document.xml)
+  let mainDocPath = 'word/document.xml';
+  const rootRelsEntry = getZipEntry('_rels/.rels');
+  if (rootRelsEntry) {
+    const rootRelsTree = parseXmlTree(await rootRelsEntry.async('string'));
+    for (const rel of findChildren(rootRelsTree, 'Relationship')) {
+      const relType = (rel.attrs.Type ?? '').toLowerCase();
+      if (relType.endsWith('/officedocument') && rel.attrs.Target) {
+        const candidate = resolveZipPath('', rel.attrs.Target);
+        if (getZipEntry(candidate)) {
+          mainDocPath = candidate;
+          break;
+        }
+      }
+    }
+  }
+  const mainDocDir = mainDocPath.includes('/') ? mainDocPath.slice(0, mainDocPath.lastIndexOf('/')) : '';
+  const mainDocBase = mainDocPath.includes('/') ? mainDocPath.slice(mainDocPath.lastIndexOf('/') + 1) : mainDocPath;
+
+  const docEntry = getZipEntry(mainDocPath);
   if (!docEntry) {
-    throw Object.assign(new Error('无效的 .docx 文件（缺少 word/document.xml）'), { statusCode: 400 });
+    throw Object.assign(new Error('无效的 .docx 文件（缺少正文 document.xml）'), { statusCode: 400 });
   }
 
-  // 1. Parse document relationships (embedded images + external hyperlinks)
+  const runtimeWarnings: ImportWarning[] = [];
+  let skippedUnsupportedMediaCount = 0;
+  let externalLinkedImageCount = 0;
+  let flattenedTextboxCount = 0;
+
+  // 1. Parse document relationships (embedded images + external hyperlinks + header/footer refs)
   const relsMap = new Map<string, RelEntry>();
-  const relsEntry = zip.file('word/_rels/document.xml.rels');
+  const relsPath = mainDocDir ? `${mainDocDir}/_rels/${mainDocBase}.rels` : `_rels/${mainDocBase}.rels`;
+  const relsEntry = getZipEntry(relsPath) ?? getZipEntry('word/_rels/document.xml.rels');
   if (relsEntry) {
     const relsTree = parseXmlTree(await relsEntry.async('string'));
     for (const rel of findChildren(relsTree, 'Relationship')) {
       if (rel.attrs.Id && rel.attrs.Target) {
-        const external = (rel.attrs.TargetMode ?? '').toLowerCase() === 'external';
+        const external =
+          (rel.attrs.TargetMode ?? '').toLowerCase() === 'external' ||
+          /^(https?:|mailto:)/i.test(rel.attrs.Target);
         relsMap.set(rel.attrs.Id, {
-          target: external ? rel.attrs.Target : resolveZipPath('word', rel.attrs.Target),
+          target: external ? rel.attrs.Target : resolveZipPath(mainDocDir || 'word', rel.attrs.Target),
           rawTarget: rel.attrs.Target,
           type: rel.attrs.Type ?? '',
           external,
@@ -530,7 +592,7 @@ export async function parseDocxHighFidelity(params: {
   };
   let themeMajorFont = 'Microsoft YaHei';
   let themeMinorFont = 'Microsoft YaHei';
-  const themeEntry = zip.file('word/theme/theme1.xml');
+  const themeEntry = getZipEntry('word/theme/theme1.xml');
   if (themeEntry) {
     const themeTree = parseXmlTree(await themeEntry.async('string'));
     const clrScheme = findFirstDesc(themeTree, 'clrScheme');
@@ -602,16 +664,29 @@ export async function parseDocxHighFidelity(params: {
     const emPx = defaultFontSizePx();
     const align = parseJc(findChild(pPr, 'jc')?.attrs.val);
     const spc = findChild(pPr, 'spacing');
-    let spaceBeforePx =
-      spc?.attrs.before !== undefined && Number(spc.attrs.before) >= 0 ? twipsToPx(Number(spc.attrs.before)) : undefined;
-    if (spaceBeforePx === undefined && spc?.attrs.beforeLines !== undefined && Number(spc.attrs.beforeLines) >= 0) {
-      spaceBeforePx = Math.round(((Number(spc.attrs.beforeLines) / 100) * emPx * 1.4) * 10) / 10;
+    // Per ECMA-376, non-zero beforeLines/afterLines take precedence over 0 twips (common in WPS)
+    const beforeLinesVal = spc?.attrs.beforeLines !== undefined ? Number(spc.attrs.beforeLines) : NaN;
+    const beforeTwipsVal = spc?.attrs.before !== undefined ? Number(spc.attrs.before) : NaN;
+    let spaceBeforePx: number | undefined;
+    if (Number.isFinite(beforeLinesVal) && beforeLinesVal > 0) {
+      spaceBeforePx = Math.round(((beforeLinesVal / 100) * emPx * 1.4) * 10) / 10;
+    } else if (Number.isFinite(beforeTwipsVal) && beforeTwipsVal >= 0) {
+      spaceBeforePx = twipsToPx(beforeTwipsVal);
+    } else if (Number.isFinite(beforeLinesVal) && beforeLinesVal === 0) {
+      spaceBeforePx = 0;
     }
-    let spaceAfterPx =
-      spc?.attrs.after !== undefined && Number(spc.attrs.after) >= 0 ? twipsToPx(Number(spc.attrs.after)) : undefined;
-    if (spaceAfterPx === undefined && spc?.attrs.afterLines !== undefined && Number(spc.attrs.afterLines) >= 0) {
-      spaceAfterPx = Math.round(((Number(spc.attrs.afterLines) / 100) * emPx * 1.4) * 10) / 10;
+
+    const afterLinesVal = spc?.attrs.afterLines !== undefined ? Number(spc.attrs.afterLines) : NaN;
+    const afterTwipsVal = spc?.attrs.after !== undefined ? Number(spc.attrs.after) : NaN;
+    let spaceAfterPx: number | undefined;
+    if (Number.isFinite(afterLinesVal) && afterLinesVal > 0) {
+      spaceAfterPx = Math.round(((afterLinesVal / 100) * emPx * 1.4) * 10) / 10;
+    } else if (Number.isFinite(afterTwipsVal) && afterTwipsVal >= 0) {
+      spaceAfterPx = twipsToPx(afterTwipsVal);
+    } else if (Number.isFinite(afterLinesVal) && afterLinesVal === 0) {
+      spaceAfterPx = 0;
     }
+
     let lineHeight: string | undefined;
     if (spc?.attrs.line && Number(spc.attrs.line) > 0) {
       const rule = spc.attrs.lineRule ?? 'auto';
@@ -624,31 +699,40 @@ export async function parseDocxHighFidelity(params: {
       }
     }
     const ind = findChild(pPr, 'ind');
-    let indentLeftPx =
-      ind?.attrs.left !== undefined && Number(ind.attrs.left) >= 0
-        ? twipsToPx(Number(ind.attrs.left))
-        : ind?.attrs.start !== undefined && Number(ind.attrs.start) >= 0
-          ? twipsToPx(Number(ind.attrs.start))
-          : undefined;
-    if (indentLeftPx === undefined && ind?.attrs.leftChars !== undefined && Number(ind.attrs.leftChars) > 0) {
-      indentLeftPx = Math.round(((Number(ind.attrs.leftChars) / 100) * emPx) * 10) / 10;
+    const leftCharsVal = ind?.attrs.leftChars !== undefined ? Number(ind.attrs.leftChars) : NaN;
+    const leftTwipsVal =
+      ind?.attrs.left !== undefined
+        ? Number(ind.attrs.left)
+        : ind?.attrs.start !== undefined
+          ? Number(ind.attrs.start)
+          : NaN;
+    let indentLeftPx: number | undefined;
+    if (Number.isFinite(leftCharsVal) && leftCharsVal > 0) {
+      indentLeftPx = Math.round(((leftCharsVal / 100) * emPx) * 10) / 10;
+    } else if (Number.isFinite(leftTwipsVal) && leftTwipsVal >= 0) {
+      indentLeftPx = twipsToPx(leftTwipsVal);
     }
-    let firstLinePx =
-      ind?.attrs.firstLine !== undefined && Number(ind.attrs.firstLine) >= 0
-        ? twipsToPx(Number(ind.attrs.firstLine))
-        : undefined;
-    if (firstLinePx === undefined && ind?.attrs.firstLineChars !== undefined && Number(ind.attrs.firstLineChars) > 0) {
-      firstLinePx = Math.round(((Number(ind.attrs.firstLineChars) / 100) * emPx) * 10) / 10;
+
+    const firstLineCharsVal =
+      ind?.attrs.firstLineChars !== undefined ? Number(ind.attrs.firstLineChars) : NaN;
+    const firstLineTwipsVal = ind?.attrs.firstLine !== undefined ? Number(ind.attrs.firstLine) : NaN;
+    let firstLinePx: number | undefined;
+    if (Number.isFinite(firstLineCharsVal) && firstLineCharsVal > 0) {
+      firstLinePx = Math.round(((firstLineCharsVal / 100) * emPx) * 10) / 10;
+    } else if (Number.isFinite(firstLineTwipsVal) && firstLineTwipsVal >= 0) {
+      firstLinePx = twipsToPx(firstLineTwipsVal);
     }
     if (ind?.attrs.hanging !== undefined && Number(ind.attrs.hanging) > 0 && indentLeftPx === undefined) {
       indentLeftPx = twipsToPx(Number(ind.attrs.hanging));
     }
 
+    // Per ECMA-376 §17.3.1.20: outlineLvl >= 9 explicitly means normal Body Text (NOT h6!)
     const outlineVal = findChild(pPr, 'outlineLvl')?.attrs.val;
-    const outlineLevel =
-      outlineVal !== undefined && Number.isFinite(Number(outlineVal))
-        ? Math.min(6, Math.max(1, Number(outlineVal) + 1))
-        : undefined;
+    let outlineLevel: number | null | undefined;
+    if (outlineVal !== undefined && Number.isFinite(Number(outlineVal))) {
+      const numVal = Number(outlineVal);
+      outlineLevel = numVal >= 9 ? null : Math.min(6, Math.max(1, numVal + 1));
+    }
     const pageBreakBefore = flagEnabled(pPr, 'pageBreakBefore');
     const backgroundColor = resolveShadingColor(findChild(pPr, 'shd'));
     const borderBottom = parseWordBorderCss(findChild(findChild(pPr, 'pBdr'), 'bottom'), false);
@@ -672,7 +756,23 @@ export async function parseDocxHighFidelity(params: {
     };
   };
 
-  const stylesEntry = zip.file('word/styles.xml');
+  interface TableStyleDef {
+    tblBorders?: {
+      top?: string;
+      bottom?: string;
+      left?: string;
+      right?: string;
+      insideH?: string;
+      insideV?: string;
+    };
+    firstRowBg?: string;
+    firstRowColor?: string;
+    firstRowBold?: boolean;
+  }
+  const tableStylesMap = new Map<string, TableStyleDef>();
+  let defaultParagraphStyleId: string | undefined;
+
+  const stylesEntry = getZipEntry('word/styles.xml');
   if (stylesEntry) {
     const stylesTree = parseXmlTree(await stylesEntry.async('string'));
     const docDefaults = findChild(stylesTree, 'docDefaults');
@@ -688,27 +788,61 @@ export async function parseDocxHighFidelity(params: {
     for (const st of findChildren(stylesTree, 'style')) {
       const id = st.attrs.styleId;
       if (!id) continue;
+      const stType = (st.attrs.type ?? '').toLowerCase();
+      if (stType === 'table') {
+        const tblPr = findChild(st, 'tblPr');
+        const tblBordersNode = findChild(tblPr, 'tblBorders');
+        const def: TableStyleDef = {};
+        if (tblBordersNode) {
+          def.tblBorders = {
+            top: parseWordBorderCss(findChild(tblBordersNode, 'top'), true),
+            bottom: parseWordBorderCss(findChild(tblBordersNode, 'bottom'), true),
+            left: parseWordBorderCss(findChild(tblBordersNode, 'left'), true),
+            right: parseWordBorderCss(findChild(tblBordersNode, 'right'), true),
+            insideH: parseWordBorderCss(findChild(tblBordersNode, 'insideH'), true),
+            insideV: parseWordBorderCss(findChild(tblBordersNode, 'insideV'), true),
+          };
+        }
+        const firstRowPr = findChildren(st, 'tblStylePr').find((p) => p.attrs.type === 'firstRow');
+        if (firstRowPr) {
+          def.firstRowBg = resolveShadingColor(findChild(findChild(firstRowPr, 'tcPr'), 'shd'));
+          const frRun = parseRunStyleProps(findChild(firstRowPr, 'rPr'));
+          def.firstRowColor = frRun.color;
+          def.firstRowBold = frRun.bold;
+        }
+        tableStylesMap.set(id, def);
+        continue;
+      }
+
+      if (stType === 'paragraph' && (st.attrs.default === '1' || st.attrs.default === 'true')) {
+        defaultParagraphStyleId = id;
+      }
       const name = findChild(st, 'name')?.attrs.val;
       const basedOn = findChild(st, 'basedOn')?.attrs.val;
       const pProps = parseParaStyleProps(findChild(st, 'pPr'));
       const rProps = parseRunStyleProps(findChild(st, 'rPr'));
-      const headingLvl = inferHeadingLevel(name ?? '') ?? inferHeadingLevel(id) ?? pProps.outlineLevel;
+      const inferredHeading = inferHeadingLevel(name ?? '') ?? inferHeadingLevel(id);
+      const outlineLevel =
+        pProps.outlineLevel === null
+          ? null
+          : (inferredHeading ?? pProps.outlineLevel ?? undefined);
       rawStyles.set(id, {
         id,
         name,
         basedOn,
         ...pProps,
         ...rProps,
-        outlineLevel: headingLvl ?? undefined,
+        outlineLevel,
       });
     }
   }
 
   const resolvedStyleCache = new Map<string, DocxStyleDef>();
   const resolveStyle = (styleId: string | undefined, depth = 0): DocxStyleDef | undefined => {
-    if (!styleId || depth > 8) return undefined;
-    if (resolvedStyleCache.has(styleId)) return resolvedStyleCache.get(styleId);
-    const raw = rawStyles.get(styleId);
+    const effectiveId = styleId ?? (depth === 0 ? defaultParagraphStyleId : undefined);
+    if (!effectiveId || depth > 8) return undefined;
+    if (resolvedStyleCache.has(effectiveId)) return resolvedStyleCache.get(effectiveId);
+    const raw = rawStyles.get(effectiveId);
     if (!raw) return undefined;
     const parent = raw.basedOn ? resolveStyle(raw.basedOn, depth + 1) : undefined;
     const merged: DocxStyleDef = {
@@ -716,27 +850,34 @@ export async function parseDocxHighFidelity(params: {
       ...Object.fromEntries(Object.entries(raw).filter(([, v]) => v !== undefined)),
       id: raw.id,
     };
-    resolvedStyleCache.set(styleId, merged);
+    // Keep explicit null sentinel so child style with outlineLvl=9 clears parent heading level
+    if (raw.outlineLevel === null) {
+      merged.outlineLevel = null;
+    }
+    resolvedStyleCache.set(effectiveId, merged);
     return merged;
   };
 
-  // 4. Parse word/numbering.xml (full multi-level ordered vs bullet & listStyleType per ilvl)
+  // 4. Parse word/numbering.xml (multi-level ordered/bullet/none + start & lvlOverride)
   interface NumLevelInfo {
     ordered: boolean;
+    isNone?: boolean;
     listStyle?: string;
+    start?: number;
   }
-  const mapNumFmtToCss = (fmt: string): NumLevelInfo => {
+  const mapNumFmtToCss = (fmt: string, start?: number): NumLevelInfo => {
     const f = fmt.toLowerCase();
-    if (f === 'bullet' || f === 'none') return { ordered: false };
-    if (f === 'lowerletter') return { ordered: true, listStyle: 'lower-alpha' };
-    if (f === 'upperletter') return { ordered: true, listStyle: 'upper-alpha' };
-    if (f === 'lowerroman') return { ordered: true, listStyle: 'lower-roman' };
-    if (f === 'upperroman') return { ordered: true, listStyle: 'upper-roman' };
-    return { ordered: true, listStyle: 'decimal' };
+    if (f === 'none') return { ordered: false, isNone: true };
+    if (f === 'bullet') return { ordered: false };
+    if (f === 'lowerletter') return { ordered: true, listStyle: 'lower-alpha', start };
+    if (f === 'upperletter') return { ordered: true, listStyle: 'upper-alpha', start };
+    if (f === 'lowerroman') return { ordered: true, listStyle: 'lower-roman', start };
+    if (f === 'upperroman') return { ordered: true, listStyle: 'upper-roman', start };
+    return { ordered: true, listStyle: 'decimal', start };
   };
   const abstractNumLevels = new Map<string, Map<number, NumLevelInfo>>();
   const numLevelMap = new Map<string, Map<number, NumLevelInfo>>();
-  const numberingEntry = zip.file('word/numbering.xml');
+  const numberingEntry = getZipEntry('word/numbering.xml');
   if (numberingEntry) {
     const numTree = parseXmlTree(await numberingEntry.async('string'));
     for (const abs of findChildren(numTree, 'abstractNum')) {
@@ -746,7 +887,9 @@ export async function parseDocxHighFidelity(params: {
       for (const lvl of findChildren(abs, 'lvl')) {
         const ilvl = Number(lvl.attrs.ilvl ?? 0);
         const fmt = findChild(lvl, 'numFmt')?.attrs.val ?? 'bullet';
-        lvlMap.set(Number.isFinite(ilvl) ? ilvl : 0, mapNumFmtToCss(fmt));
+        const startRaw = Number(findChild(lvl, 'start')?.attrs.val ?? 1);
+        const start = Number.isFinite(startRaw) && startRaw >= 1 ? startRaw : 1;
+        lvlMap.set(Number.isFinite(ilvl) ? ilvl : 0, mapNumFmtToCss(fmt, start));
       }
       abstractNumLevels.set(id, lvlMap);
     }
@@ -754,14 +897,32 @@ export async function parseDocxHighFidelity(params: {
       const numId = num.attrs.numId;
       const absRef = findChild(num, 'abstractNumId')?.attrs.val;
       if (numId && absRef && abstractNumLevels.has(absRef)) {
-        numLevelMap.set(numId, abstractNumLevels.get(absRef)!);
+        const cloned = new Map<number, NumLevelInfo>();
+        for (const [k, v] of abstractNumLevels.get(absRef)!) {
+          cloned.set(k, { ...v });
+        }
+        for (const ov of findChildren(num, 'lvlOverride')) {
+          const ilvl = Number(ov.attrs.ilvl ?? 0);
+          if (!Number.isFinite(ilvl)) continue;
+          const startOv = Number(findChild(ov, 'startOverride')?.attrs.val ?? NaN);
+          const ovLvl = findChild(ov, 'lvl');
+          if (ovLvl) {
+            const fmt = findChild(ovLvl, 'numFmt')?.attrs.val ?? 'bullet';
+            const st = Number(findChild(ovLvl, 'start')?.attrs.val ?? (Number.isFinite(startOv) ? startOv : 1));
+            cloned.set(ilvl, mapNumFmtToCss(fmt, Number.isFinite(st) && st >= 1 ? st : 1));
+          } else if (Number.isFinite(startOv) && startOv >= 1) {
+            const existing = cloned.get(ilvl) ?? { ordered: true, listStyle: 'decimal' };
+            cloned.set(ilvl, { ...existing, start: startOv });
+          }
+        }
+        numLevelMap.set(numId, cloned);
       }
     }
   }
 
   // 4b. Parse word/footnotes.xml
   const footnotesMap = new Map<string, string>();
-  const footnotesEntry = zip.file('word/footnotes.xml');
+  const footnotesEntry = getZipEntry('word/footnotes.xml');
   if (footnotesEntry) {
     const fnTree = parseXmlTree(await footnotesEntry.async('string'));
     for (const fn of findChildren(fnTree, 'footnote')) {
@@ -770,7 +931,7 @@ export async function parseDocxHighFidelity(params: {
       if (!id || fnType === 'separator' || fnType === 'continuationseparator' || Number(id) <= 0) continue;
       const collectText = (n: XmlNode): string =>
         n.local === 't' ? n.text : n.children.map(collectText).join('');
-      const txt = findChildren(fn, 'p')
+      const txt = findAllDesc(fn, 'p')
         .map((p) => collectText(p).trim())
         .filter(Boolean)
         .join(' ')
@@ -781,43 +942,59 @@ export async function parseDocxHighFidelity(params: {
   const referencedFootnotes: Array<{ id: string; num: number; text: string }> = [];
   const seenFootnoteIds = new Set<string>();
 
-  // 4c. Parse document headers & footers
+  // 4c. Parse document.xml first so we can resolve default header/footer via sectPr
+  const docTree = parseXmlTree(await docEntry.async('string'));
+  const body = findChild(docTree, 'body') ?? docTree;
+  const sectPr = findChild(body, 'sectPr');
+
   const extractPartTextLines = async (partName: string): Promise<string[]> => {
-    const entry = zip.file(partName);
+    const entry = getZipEntry(partName);
     if (!entry) return [];
     const tree = parseXmlTree(await entry.async('string'));
     const collectText = (n: XmlNode): string => {
       if (n.local === 't') return n.text;
-      if (n.local === 'instrText') return '';
+      if (n.local === 'instrText' || n.local === 'del' || n.local === 'delText') return '';
+      if (n.local === 'AlternateContent') {
+        const ch = findChild(n, 'Choice') ?? findChild(n, 'Fallback');
+        return ch ? collectText(ch) : '';
+      }
       return n.children.map(collectText).join('');
     };
     const out: string[] = [];
-    for (const p of findChildren(tree, 'p')) {
+    for (const p of findAllDesc(tree, 'p')) {
       const txt = collectText(p).replace(/\s+/g, ' ').trim();
-      if (txt) out.push(txt);
+      if (txt && !out.includes(txt)) out.push(txt);
     }
     return out;
   };
+
+  const resolveHeaderFooterParts = (refTag: 'headerReference' | 'footerReference', pattern: RegExp): string[] => {
+    const refs = findChildren(sectPr, refTag);
+    const defaultRef = refs.find((r) => (r.attrs.type ?? 'default').toLowerCase() === 'default') ?? refs[0];
+    if (defaultRef) {
+      const rid = defaultRef.attrs['r:id'] ?? defaultRef.attrs.id;
+      const rel = rid ? relsMap.get(rid) : undefined;
+      if (rel && !rel.external && rel.target) return [rel.target];
+    }
+    return Object.keys(zip.files)
+      .filter((name) => pattern.test(name))
+      .sort();
+  };
+
   const headerTexts: string[] = [];
   const footerTexts: string[] = [];
-  for (const name of Object.keys(zip.files).sort()) {
-    if (/^word\/header\d+\.xml$/i.test(name)) {
-      for (const line of await extractPartTextLines(name)) {
-        if (!headerTexts.includes(line)) headerTexts.push(line);
-      }
-    } else if (/^word\/footer\d+\.xml$/i.test(name)) {
-      for (const line of await extractPartTextLines(name)) {
-        if (!footerTexts.includes(line)) footerTexts.push(line);
-      }
+  for (const name of resolveHeaderFooterParts('headerReference', /^word\/header\d+\.xml$/i)) {
+    for (const line of await extractPartTextLines(name)) {
+      if (!headerTexts.includes(line)) headerTexts.push(line);
+    }
+  }
+  for (const name of resolveHeaderFooterParts('footerReference', /^word\/footer\d+\.xml$/i)) {
+    for (const line of await extractPartTextLines(name)) {
+      if (!footerTexts.includes(line)) footerTexts.push(line);
     }
   }
 
-  // Parse document.xml upfront so we can pre-resolve all embedded images in parallel + read sectPr
-  const docTree = parseXmlTree(await docEntry.async('string'));
-  const body = findChild(docTree, 'body') ?? docTree;
-
   // 4d. Extract <w:sectPr> page setup (dimensions, margins, orientation) into META
-  const sectPr = findChild(body, 'sectPr');
   const pgSz = findChild(sectPr, 'pgSz');
   const pgMar = findChild(sectPr, 'pgMar');
   const pageSetup: DocPageSetup = {};
@@ -834,6 +1011,11 @@ export async function parseDocxHighFidelity(params: {
   if (headerTexts.length > 0) pageSetup.headerText = headerTexts[0];
   if (footerTexts.length > 0) pageSetup.footerText = footerTexts[0];
 
+  const usablePageWidthPx = Math.max(
+    360,
+    (pageSetup.pageWidthPx ?? 794) - (pageSetup.marginLeftPx ?? 76) - (pageSetup.marginRightPx ?? 76),
+  );
+
   // 5. Parallel image asset extraction -> batched single Y.Doc transaction
   const mediaUrlCache = new Map<string, string | null>();
   const pendingAssetManifest: Array<{
@@ -846,14 +1028,56 @@ export async function parseDocxHighFidelity(params: {
   }> = [];
   let imageCount = 0;
 
+  // Smart AlternateContent picker: avoid walking both Choice and Fallback for images
+  const hasSupportedImageInBranch = (branch: XmlNode): boolean => {
+    for (const blip of findAllDesc(branch, 'blip')) {
+      const rid = blip.attrs['r:embed'] ?? blip.attrs.embed;
+      const rel = rid ? relsMap.get(rid) : undefined;
+      if (rel && !rel.external && rel.target && guessImageMime(rel.target) !== 'application/octet-stream') {
+        return true;
+      }
+    }
+    for (const imgData of findAllDesc(branch, 'imagedata')) {
+      const rid = imgData.attrs['r:id'] ?? imgData.attrs['o:relid'] ?? imgData.attrs.id ?? imgData.attrs.relid;
+      const rel = rid ? relsMap.get(rid) : undefined;
+      if (rel && !rel.external && rel.target && guessImageMime(rel.target) !== 'application/octet-stream') {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const hasRenderableContentInBranch = (branch: XmlNode): boolean => {
+    if (findFirstDesc(branch, 't') || findFirstDesc(branch, 'txbxContent')) return true;
+    return hasSupportedImageInBranch(branch);
+  };
+
+  const pickAlternateContentBranch = (acNode: XmlNode): XmlNode | undefined => {
+    const choice = findChild(acNode, 'Choice');
+    const fallback = findChild(acNode, 'Fallback');
+    if (choice && hasRenderableContentInBranch(choice)) return choice;
+    return fallback ?? choice;
+  };
+
   const referencedTargets = new Set<string>();
   const collectReferencedImageRIds = (n: XmlNode) => {
+    if (n.local === 'AlternateContent') {
+      const picked = pickAlternateContentBranch(n);
+      if (picked) collectReferencedImageRIds(picked);
+      return;
+    }
+    if (n.local === 'del') return;
     if (n.local === 'blip') {
       const rid = n.attrs['r:embed'] ?? n.attrs.embed;
-      const rel = rid ? relsMap.get(rid) : undefined;
-      if (rel && !rel.external && rel.target) referencedTargets.add(rel.target);
+      const linkRid = n.attrs['r:link'] ?? n.attrs.link;
+      if (!rid && linkRid) {
+        externalLinkedImageCount++;
+      } else {
+        const rel = rid ? relsMap.get(rid) : undefined;
+        if (rel && !rel.external && rel.target) referencedTargets.add(rel.target);
+      }
     } else if (n.local === 'imagedata') {
-      const rid = n.attrs['r:id'] ?? n.attrs.id;
+      const rid = n.attrs['r:id'] ?? n.attrs['o:relid'] ?? n.attrs.id ?? n.attrs.relid;
       const rel = rid ? relsMap.get(rid) : undefined;
       if (rel && !rel.external && rel.target) referencedTargets.add(rel.target);
     }
@@ -863,13 +1087,14 @@ export async function parseDocxHighFidelity(params: {
 
   const resolveMediaTarget = async (target: string): Promise<string | null> => {
     if (mediaUrlCache.has(target)) return mediaUrlCache.get(target)!;
-    const entry = zip.file(target);
+    const entry = getZipEntry(target);
     if (!entry) {
       mediaUrlCache.set(target, null);
       return null;
     }
     const mimeType = guessImageMime(target);
     if (mimeType === 'application/octet-stream') {
+      skippedUnsupportedMediaCount++;
       mediaUrlCache.set(target, null);
       return null;
     }
@@ -926,38 +1151,291 @@ export async function parseDocxHighFidelity(params: {
   };
 
   // 6. Paragraph extractor returning rich runs (including true hardBreak), images, textBoxes & page breaks
+  const parseVmlStyleDimPx = (styleStr: string | undefined, prop: 'width' | 'height'): number | undefined => {
+    if (!styleStr) return undefined;
+    const m = styleStr.match(new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*([0-9.]+)(pt|px|in|cm|mm)?`, 'i'));
+    if (!m) return undefined;
+    const val = Number(m[1]);
+    if (!Number.isFinite(val) || val <= 0) return undefined;
+    const unit = (m[2] ?? 'pt').toLowerCase();
+    if (unit === 'px') return Math.round(val);
+    if (unit === 'in') return Math.round(val * 96);
+    if (unit === 'cm') return Math.round((val / 2.54) * 96);
+    if (unit === 'mm') return Math.round((val / 25.4) * 96);
+    return Math.round((val * 96) / 72);
+  };
+
+  const scaleImageToUsableWidth = (
+    cx: number | undefined,
+    cy: number | undefined,
+  ): { width?: number; height?: number } => {
+    const validW = cx && cx > 10 ? cx : undefined;
+    const validH = cy && cy > 10 ? cy : undefined;
+    if (validW && validW > usablePageWidthPx) {
+      const ratio = usablePageWidthPx / validW;
+      return {
+        width: Math.round(usablePageWidthPx),
+        height: validH ? Math.max(12, Math.round(validH * ratio)) : undefined,
+      };
+    }
+    return { width: validW, height: validH };
+  };
+
+  const extractHyperlinkFromFieldInstr = (instr: string): string | undefined => {
+    const m = instr.match(/HYPERLINK\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i);
+    const candidate = (m?.[1] ?? m?.[2] ?? m?.[3] ?? '').trim();
+    if (/^(https?:|mailto:)/i.test(candidate)) return candidate;
+    return undefined;
+  };
+
   const extractParagraphContent = async (
     pNode: XmlNode,
     paraStyle: DocxStyleDef | undefined,
   ): Promise<{
     runs: RichInlineRun[];
+    segmentsAfterPageBreak: RichInlineRun[][];
     images: Array<{ src: string; width?: number; height?: number }>;
-    textBoxes: Array<{ text: string; bgColor?: string; borderColor?: string }>;
+    textBoxes: Array<{ blocks: Y.XmlElement[]; bgColor?: string; borderColor?: string }>;
     hasPageBreakBefore: boolean;
     hasPageBreakAfter: boolean;
   }> => {
     const pPr = findChild(pNode, 'pPr');
     let hasPageBreakBefore = (flagEnabled(pPr, 'pageBreakBefore') ?? paraStyle?.pageBreakBefore) === true;
     let hasPageBreakAfter = false;
-    const runs: RichInlineRun[] = [];
+    const segments: RichInlineRun[][] = [[]];
+    let runs = segments[0];
     const images: Array<{ src: string; width?: number; height?: number }> = [];
-    const textBoxes: Array<{ text: string; bgColor?: string; borderColor?: string }> = [];
+    const textBoxes: Array<{ blocks: Y.XmlElement[]; bgColor?: string; borderColor?: string }> = [];
+
+    // Complex field (w:fldChar begin/separate/end + w:instrText) state stack
+    const fieldStack: Array<{ phase: 'instr' | 'result'; instr: string; href?: string }> = [];
+    const currentFieldHref = (): string | undefined => {
+      for (let idx = fieldStack.length - 1; idx >= 0; idx--) {
+        if (fieldStack[idx].phase === 'result' && fieldStack[idx].href) {
+          return fieldStack[idx].href;
+        }
+      }
+      return undefined;
+    };
+    const isInsideFieldInstr = (): boolean =>
+      fieldStack.length > 0 && fieldStack[fieldStack.length - 1].phase === 'instr';
+
+    const processDrawingOrPict = async (node: XmlNode) => {
+      // Collect ALL textboxes inside drawing/pict (including grouped shapes wpg:wgp / v:group)
+      const txbxNodes = findAllDesc(node, 'txbxContent');
+      for (const txbx of txbxNodes) {
+        const spPr = findFirstDesc(node, 'spPr');
+        const hasNoFill = Boolean(findChild(spPr, 'noFill'));
+        const tbBgColor = hasNoFill
+          ? undefined
+          : normalizeHex(findChild(findChild(spPr, 'solidFill'), 'srgbClr')?.attrs.val);
+        const lnNode = findChild(spPr, 'ln');
+        const hasNoLn = Boolean(findChild(lnNode, 'noFill'));
+        const tbBorderColor = hasNoLn
+          ? undefined
+          : normalizeHex(findChild(findChild(lnNode, 'solidFill'), 'srgbClr')?.attrs.val) ?? '#CBD5E1';
+
+        const tbBlocks: Y.XmlElement[] = [];
+        for (const tChild of txbx.children) {
+          if (tChild.local === 'p') {
+            const tpPr = findChild(tChild, 'pPr');
+            const tStyle = resolveStyle(findChild(tpPr, 'pStyle')?.attrs.val);
+            const tAttrs = buildParagraphAttrs(tpPr, tStyle);
+            const innerExt = await extractParagraphContent(tChild, tStyle);
+            for (const img of innerExt.images) {
+              tbBlocks.push(makeDocImageNode({ src: img.src, width: img.width, height: img.height }));
+            }
+            if (innerExt.runs.length > 0) {
+              tbBlocks.push(
+                makeRichParagraph(innerExt.runs, {
+                  ...tAttrs,
+                  backgroundColor: tAttrs.backgroundColor ?? tbBgColor,
+                  borderColor: tAttrs.borderColor ?? tbBorderColor,
+                }),
+              );
+            }
+          } else if (tChild.local === 'tbl') {
+            const nestedTbl = await buildTableElement(tChild);
+            if (nestedTbl) tbBlocks.push(nestedTbl);
+          } else if (tChild.local === 'sdt') {
+            const sdtContent = findChild(tChild, 'sdtContent');
+            if (sdtContent) {
+              for (const sc of sdtContent.children) {
+                if (sc.local === 'p') {
+                  const tpPr = findChild(sc, 'pPr');
+                  const tStyle = resolveStyle(findChild(tpPr, 'pStyle')?.attrs.val);
+                  const tAttrs = buildParagraphAttrs(tpPr, tStyle);
+                  const innerExt = await extractParagraphContent(sc, tStyle);
+                  if (innerExt.runs.length > 0) {
+                    tbBlocks.push(
+                      makeRichParagraph(innerExt.runs, {
+                        ...tAttrs,
+                        backgroundColor: tAttrs.backgroundColor ?? tbBgColor,
+                        borderColor: tAttrs.borderColor ?? tbBorderColor,
+                      }),
+                    );
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (tbBlocks.length > 0) {
+          flattenedTextboxCount++;
+          textBoxes.push({ blocks: tbBlocks, bgColor: tbBgColor, borderColor: tbBorderColor });
+        }
+      }
+
+      // Collect ALL embedded images inside drawing/pict (blip + VML imagedata)
+      const seenEmbedIds = new Set<string>();
+      const blips = findAllDesc(node, 'blip');
+      for (const blip of blips) {
+        const embedId = blip.attrs['r:embed'] ?? blip.attrs.embed;
+        if (!embedId || seenEmbedIds.has(embedId)) continue;
+        seenEmbedIds.add(embedId);
+        const url = await resolveWordImageUrl(embedId);
+        if (url) {
+          const extent = findFirstDesc(node, 'extent');
+          const cx = extent?.attrs.cx ? Math.round(Number(extent.attrs.cx) / 9525) : undefined;
+          const cy = extent?.attrs.cy ? Math.round(Number(extent.attrs.cy) / 9525) : undefined;
+          const scaled = scaleImageToUsableWidth(cx, cy);
+          images.push({ src: url, width: scaled.width, height: scaled.height });
+        }
+      }
+      const imgDatas = findAllDesc(node, 'imagedata');
+      for (const imgData of imgDatas) {
+        const embedId =
+          imgData.attrs['r:id'] ?? imgData.attrs['o:relid'] ?? imgData.attrs.id ?? imgData.attrs.relid;
+        if (!embedId || seenEmbedIds.has(embedId)) continue;
+        seenEmbedIds.add(embedId);
+        const url = await resolveWordImageUrl(embedId);
+        if (url) {
+          const shapeNode = findFirstDesc(node, 'shape');
+          const cx = parseVmlStyleDimPx(shapeNode?.attrs.style, 'width');
+          const cy = parseVmlStyleDimPx(shapeNode?.attrs.style, 'height');
+          const scaled = scaleImageToUsableWidth(cx, cy);
+          images.push({ src: url, width: scaled.width, height: scaled.height });
+        }
+      }
+    };
+
+    const visitRunChildren = async (
+      children: XmlNode[],
+      pushText: (str: string) => void,
+      pushHardBreak: () => void,
+      pushInlineRun: (r: RichInlineRun) => void,
+      flushTextBuf: () => void,
+    ) => {
+      for (const rc of children) {
+        if (rc.local === 'AlternateContent') {
+          const picked = pickAlternateContentBranch(rc);
+          if (picked) {
+            await visitRunChildren(picked.children, pushText, pushHardBreak, pushInlineRun, flushTextBuf);
+          }
+          continue;
+        }
+        if (rc.local === 'fldChar') {
+          const fldType = (rc.attrs.fldCharType ?? '').toLowerCase();
+          if (fldType === 'begin') {
+            fieldStack.push({ phase: 'instr', instr: '' });
+          } else if (fldType === 'separate') {
+            const top = fieldStack[fieldStack.length - 1];
+            if (top) {
+              top.phase = 'result';
+              top.href = extractHyperlinkFromFieldInstr(top.instr);
+            }
+          } else if (fldType === 'end') {
+            fieldStack.pop();
+          }
+          continue;
+        }
+        if (rc.local === 'instrText') {
+          const top = fieldStack[fieldStack.length - 1];
+          if (top && top.phase === 'instr') {
+            top.instr += rc.text;
+          }
+          continue;
+        }
+        if (isInsideFieldInstr()) {
+          // Skip display-less tokens inside field instructions (between begin and separate)
+          continue;
+        }
+
+        if (rc.local === 't') {
+          pushText(rc.text);
+        } else if (rc.local === 'tab') {
+          pushText('    ');
+        } else if (rc.local === 'noBreakHyphen') {
+          pushText('-');
+        } else if (rc.local === 'footnoteReference') {
+          const fnId = rc.attrs.id;
+          if (fnId && footnotesMap.has(fnId)) {
+            if (!seenFootnoteIds.has(fnId)) {
+              seenFootnoteIds.add(fnId);
+              referencedFootnotes.push({
+                id: fnId,
+                num: referencedFootnotes.length + 1,
+                text: footnotesMap.get(fnId)!,
+              });
+            }
+            const fnNum = referencedFootnotes.find((f) => f.id === fnId)?.num ?? Number(fnId);
+            flushTextBuf();
+            pushInlineRun({ text: `[${fnNum}]`, superscript: true, color: '#2563EB' });
+          }
+        } else if (rc.local === 'br') {
+          if (rc.attrs.type === 'page') {
+            flushTextBuf();
+            if (runs.length === 0 && segments.length === 1) {
+              hasPageBreakBefore = true;
+            } else {
+              // Start a new segment after mid-paragraph page break
+              const nextSeg: RichInlineRun[] = [];
+              segments.push(nextSeg);
+              runs = nextSeg;
+            }
+          } else {
+            flushTextBuf();
+            pushHardBreak();
+          }
+        } else if (rc.local === 'cr') {
+          flushTextBuf();
+          pushHardBreak();
+        } else if (rc.local === 'lastRenderedPageBreak') {
+          // Transient Word line-wrap pagination hint — NEVER inject synthetic hard page breaks
+          continue;
+        } else if (rc.local === 'drawing' || rc.local === 'pict') {
+          await processDrawingOrPict(rc);
+        }
+      }
+    };
 
     const visit = async (container: XmlNode, activeHref?: string) => {
       for (const child of container.children) {
+        if (child.local === 'del' || child.local === 'moveFrom') continue;
         if (child.local === 'AlternateContent') {
-          const choice = findChild(child, 'Choice') ?? findChild(child, 'Fallback');
-          if (choice) await visit(choice, activeHref);
+          const picked = pickAlternateContentBranch(child);
+          if (picked) await visit(picked, activeHref);
           continue;
         }
         if (child.local === 'hyperlink') {
           const rid = child.attrs['r:id'] ?? child.attrs.id;
           const rel = rid ? relsMap.get(rid) : undefined;
-          const href = rel?.external && /^(https?:|mailto:)/i.test(rel.rawTarget) ? rel.rawTarget : undefined;
+          const href = rel && /^(https?:|mailto:)/i.test(rel.rawTarget) ? rel.rawTarget : undefined;
           await visit(child, href ?? activeHref);
           continue;
         }
-        if (child.local === 'sdt' || child.local === 'sdtContent' || child.local === 'ins' || child.local === 'smartTag') {
+        if (child.local === 'fldSimple') {
+          const fldHref = extractHyperlinkFromFieldInstr(child.attrs.instr ?? '');
+          await visit(child, fldHref ?? activeHref);
+          continue;
+        }
+        if (
+          child.local === 'sdt' ||
+          child.local === 'sdtContent' ||
+          child.local === 'ins' ||
+          child.local === 'moveTo' ||
+          child.local === 'smartTag'
+        ) {
           await visit(child, activeHref);
           continue;
         }
@@ -981,7 +1459,6 @@ export async function parseDocxHighFidelity(params: {
 
         const bold = rProps.bold ?? rStyle?.bold ?? paraStyle?.bold ?? false;
         const italic = rProps.italic ?? rStyle?.italic ?? paraStyle?.italic ?? false;
-        const underline = rProps.underline ?? rStyle?.underline ?? paraStyle?.underline ?? Boolean(activeHref);
         const strike = rProps.strike ?? rStyle?.strike ?? paraStyle?.strike ?? false;
 
         const vertAlign = findChild(rPr, 'vertAlign')?.attrs.val;
@@ -991,9 +1468,6 @@ export async function parseDocxHighFidelity(params: {
         const hlName = findChild(rPr, 'highlight')?.attrs.val;
         const shdFill = resolveShadingColor(findChild(rPr, 'shd'));
         const backgroundColor = (hlName ? WORD_HIGHLIGHT_HEX[hlName] : undefined) ?? shdFill;
-
-        const color =
-          rProps.color ?? rStyle?.color ?? paraStyle?.color ?? (activeHref ? '#2563EB' : undefined);
 
         const fontSizePt = rProps.fontSizePt ?? rStyle?.fontSizePt ?? paraStyle?.fontSizePt;
         const fontSize =
@@ -1005,6 +1479,11 @@ export async function parseDocxHighFidelity(params: {
         let text = '';
         const pushTextBuffer = () => {
           if (!text) return;
+          const effHref = activeHref ?? currentFieldHref();
+          const underline =
+            rProps.underline ?? rStyle?.underline ?? paraStyle?.underline ?? Boolean(effHref);
+          const color =
+            rProps.color ?? rStyle?.color ?? paraStyle?.color ?? (effHref ? '#2563EB' : undefined);
           runs.push({
             text,
             bold: bold || undefined,
@@ -1017,113 +1496,59 @@ export async function parseDocxHighFidelity(params: {
             backgroundColor,
             fontSize,
             fontFamily: fontFamily && fontFamily !== defaultRunFontFamily ? fontFamily : undefined,
-            href: activeHref,
+            href: effHref,
           });
           text = '';
         };
 
-        for (const rc of child.children) {
-          if (rc.local === 't') {
-            text += rc.text;
-          } else if (rc.local === 'tab') {
-            text += '    ';
-          } else if (rc.local === 'footnoteReference') {
-            const fnId = rc.attrs.id;
-            if (fnId && footnotesMap.has(fnId)) {
-              if (!seenFootnoteIds.has(fnId)) {
-                seenFootnoteIds.add(fnId);
-                referencedFootnotes.push({
-                  id: fnId,
-                  num: referencedFootnotes.length + 1,
-                  text: footnotesMap.get(fnId)!,
-                });
-              }
-              const fnNum = referencedFootnotes.find((f) => f.id === fnId)?.num ?? Number(fnId);
-              pushTextBuffer();
-              runs.push({ text: `[${fnNum}]`, superscript: true, color: '#2563EB' });
-            }
-          } else if (rc.local === 'br') {
-            if (rc.attrs.type === 'page') {
-              hasPageBreakAfter = true;
-            } else {
-              pushTextBuffer();
-              runs.push({ text: '', hardBreak: true });
-            }
-          } else if (rc.local === 'cr') {
-            pushTextBuffer();
+        await visitRunChildren(
+          child.children,
+          (str) => {
+            text += str;
+          },
+          () => {
             runs.push({ text: '', hardBreak: true });
-          } else if (rc.local === 'lastRenderedPageBreak') {
-            if (runs.length === 0 && text.length === 0) hasPageBreakBefore = true;
-            else hasPageBreakAfter = true;
-          } else if (rc.local === 'drawing' || rc.local === 'pict') {
-            const txbx = findFirstDesc(rc, 'txbxContent');
-            if (txbx) {
-              const collectTxbx = (n: XmlNode): string =>
-                n.local === 't' ? n.text : n.children.map(collectTxbx).join('');
-              const boxText = findChildren(txbx, 'p')
-                .map((p) => collectTxbx(p).trim())
-                .filter(Boolean)
-                .join('\n')
-                .trim();
-              if (boxText) {
-                const spPr = findFirstDesc(rc, 'spPr');
-                const bgColor =
-                  normalizeHex(findChild(findChild(spPr, 'solidFill'), 'srgbClr')?.attrs.val) ?? '#FEF3C7';
-                const borderColor =
-                  normalizeHex(findChild(findChild(findChild(spPr, 'ln'), 'solidFill'), 'srgbClr')?.attrs.val) ??
-                  '#D97706';
-                textBoxes.push({ text: boxText, bgColor, borderColor });
-              }
-            }
-            const blip = findFirstDesc(rc, 'blip');
-            const imgData = findFirstDesc(rc, 'imagedata');
-            const embedId =
-              blip?.attrs['r:embed'] ??
-              blip?.attrs.embed ??
-              imgData?.attrs['r:id'] ??
-              imgData?.attrs.id;
-            const url = await resolveWordImageUrl(embedId);
-            if (url) {
-              const extent = findFirstDesc(rc, 'extent');
-              const cx = extent?.attrs.cx ? Math.round(Number(extent.attrs.cx) / 9525) : undefined;
-              const cy = extent?.attrs.cy ? Math.round(Number(extent.attrs.cy) / 9525) : undefined;
-              images.push({
-                src: url,
-                width: cx && cx > 10 ? Math.min(680, cx) : undefined,
-                height: cy && cy > 10 ? cy : undefined,
-              });
-            }
-          }
-        }
+          },
+          (r) => {
+            runs.push(r);
+          },
+          pushTextBuffer,
+        );
 
         pushTextBuffer();
       }
     };
 
     await visit(pNode);
-    return { runs, images, textBoxes, hasPageBreakBefore, hasPageBreakAfter };
+
+    // If the last segment is empty because of a trailing <w:br w:type="page"/>, mark hasPageBreakAfter
+    if (segments.length > 1 && segments[segments.length - 1].length === 0) {
+      hasPageBreakAfter = true;
+      segments.pop();
+    }
+
+    return {
+      runs: segments[0],
+      segmentsAfterPageBreak: segments.slice(1),
+      images,
+      textBoxes,
+      hasPageBreakBefore,
+      hasPageBreakAfter,
+    };
   };
 
   // 7. Walk body children
   const elements: Y.XmlElement[] = [];
   let tableCount = 0;
 
-  if (headerTexts.length > 0) {
-    elements.push(
-      makeRichParagraph([{ text: headerTexts[0], color: '#64748B', fontSize: '12px' }], {
-        textAlign: 'right',
-        marginBottom: 12,
-        borderBottom: '1px solid #E2E8F0',
-      }),
-    );
-  }
-
   interface PendingListItem {
     runs: RichInlineRun[];
     attrs: ParagraphStyleAttrs;
     level: number;
+    numId: string;
     ordered: boolean;
     listStyle?: string;
+    start?: number;
   }
   let pendingListItems: PendingListItem[] = [];
 
@@ -1140,14 +1565,31 @@ export async function parseDocxHighFidelity(params: {
       while (i < items.length) {
         const cur = items[i];
         if (cur.level < baseLevel) break;
+        // If items start deeper than baseLevel (e.g. jump 0 -> 2 -> 1), recurse at cur.level instead of dropping!
+        if (cur.level > baseLevel) {
+          const nested = buildNestedLists(items, i, cur.level);
+          nodes.push(...nested.nodes);
+          i = nested.nextIdx;
+          continue;
+        }
         const groupOrdered = cur.ordered;
         const groupListStyle = cur.listStyle;
+        const groupNumId = cur.numId;
+        const groupStart = cur.start;
         const listEl = new Y.XmlElement(groupOrdered ? 'orderedList' : 'bulletList');
         if (groupOrdered && groupListStyle && groupListStyle !== 'decimal') {
           listEl.setAttribute('listStyleType', groupListStyle);
         }
+        if (groupOrdered && groupStart && groupStart > 1) {
+          listEl.setAttribute('start', groupStart as unknown as string);
+        }
         const liNodes: Y.XmlElement[] = [];
-        while (i < items.length && items[i].level === baseLevel && items[i].ordered === groupOrdered) {
+        while (
+          i < items.length &&
+          items[i].level === baseLevel &&
+          items[i].ordered === groupOrdered &&
+          items[i].numId === groupNumId
+        ) {
           const item = items[i];
           const li = new Y.XmlElement('listItem');
           const liChildren: Y.XmlElement[] = [makeRichParagraph(item.runs, item.attrs)];
@@ -1164,6 +1606,7 @@ export async function parseDocxHighFidelity(params: {
           listEl.insert(0, liNodes);
           nodes.push(listEl);
         } else {
+          // Guard against non-progressing loops
           i++;
         }
       }
@@ -1197,26 +1640,62 @@ export async function parseDocxHighFidelity(params: {
     };
   };
 
+  // Helper to unwrap w:sdt / w:sdtContent / w:ins / w:moveTo inside tables/rows/cells
+  const unwrapContainerChildren = (node: XmlNode, targetLocal: string): XmlNode[] => {
+    const out: XmlNode[] = [];
+    const walk = (container: XmlNode) => {
+      for (const ch of container.children) {
+        if (ch.local === 'del' || ch.local === 'moveFrom') continue;
+        if (ch.local === targetLocal) {
+          out.push(ch);
+        } else if (
+          ch.local === 'sdt' ||
+          ch.local === 'sdtContent' ||
+          ch.local === 'ins' ||
+          ch.local === 'moveTo' ||
+          ch.local === 'smartTag'
+        ) {
+          walk(ch);
+        } else if (ch.local === 'AlternateContent') {
+          const picked = pickAlternateContentBranch(ch);
+          if (picked) walk(picked);
+        }
+      }
+    };
+    walk(node);
+    return out;
+  };
+
   const buildTableElement = async (tblNode: XmlNode): Promise<Y.XmlElement | null> => {
     tableCount++;
-    const trNodes = findChildren(tblNode, 'tr');
+    const trNodes = unwrapContainerChildren(tblNode, 'tr');
     if (trNodes.length === 0) return null;
 
-    // Parse <w:tblGrid><w:gridCol w:w="..."/> for accurate column widths
+    // Parse <w:tblGrid><w:gridCol w:w="..."/> and proportionally scale to usable A4 width so wide tables never overflow
     const tblGrid = findChild(tblNode, 'tblGrid');
-    const gridColsPx = findChildren(tblGrid, 'gridCol').map((gc) => {
+    const rawGridColsPx = findChildren(tblGrid, 'gridCol').map((gc) => {
       const wTwips = Number(gc.attrs.w ?? 0);
       return Number.isFinite(wTwips) && wTwips > 0 ? Math.max(36, Math.round(twipsToPx(wTwips))) : 0;
     });
+    const gridSum = rawGridColsPx.reduce((a, b) => a + b, 0);
+    const gridScale = gridSum > usablePageWidthPx ? usablePageWidthPx / gridSum : 1;
+    const gridColsPx = rawGridColsPx.map((w) =>
+      w > 0 ? Math.max(32, Math.round(w * gridScale)) : 0,
+    );
 
     const tblPr = findChild(tblNode, 'tblPr');
+    const tblStyleId = findChild(tblPr, 'tblStyle')?.attrs.val;
+    const tblStyleDef = tblStyleId ? tableStylesMap.get(tblStyleId) : undefined;
     const tblBorders = findChild(tblPr, 'tblBorders');
-    const tblTopCss = parseWordBorderCss(findChild(tblBorders, 'top'), true);
-    const tblBottomCss = parseWordBorderCss(findChild(tblBorders, 'bottom'), true);
-    const tblLeftCss = parseWordBorderCss(findChild(tblBorders, 'left'), true);
-    const tblRightCss = parseWordBorderCss(findChild(tblBorders, 'right'), true);
-    const tblInsideHCss = parseWordBorderCss(findChild(tblBorders, 'insideH'), true);
-    const tblInsideVCss = parseWordBorderCss(findChild(tblBorders, 'insideV'), true);
+    const tblTopCss = parseWordBorderCss(findChild(tblBorders, 'top'), true) ?? tblStyleDef?.tblBorders?.top;
+    const tblBottomCss =
+      parseWordBorderCss(findChild(tblBorders, 'bottom'), true) ?? tblStyleDef?.tblBorders?.bottom;
+    const tblLeftCss = parseWordBorderCss(findChild(tblBorders, 'left'), true) ?? tblStyleDef?.tblBorders?.left;
+    const tblRightCss = parseWordBorderCss(findChild(tblBorders, 'right'), true) ?? tblStyleDef?.tblBorders?.right;
+    const tblInsideHCss =
+      parseWordBorderCss(findChild(tblBorders, 'insideH'), true) ?? tblStyleDef?.tblBorders?.insideH;
+    const tblInsideVCss =
+      parseWordBorderCss(findChild(tblBorders, 'insideV'), true) ?? tblStyleDef?.tblBorders?.insideV;
 
     const tblLook = findChild(tblPr, 'tblLook');
     const lookFirstRowDisabled =
@@ -1246,7 +1725,7 @@ export async function parseDocxHighFidelity(params: {
       const tr = trNodes[rIdx];
       const trPr = findChild(tr, 'trPr');
       const explicitTblHeader = Boolean(findChild(trPr, 'tblHeader'));
-      const tcNodes = findChildren(tr, 'tc');
+      const tcNodes = unwrapContainerChildren(tr, 'tc');
       const cells: CellSpec[] = [];
       let colCursor = 0;
 
@@ -1258,9 +1737,12 @@ export async function parseDocxHighFidelity(params: {
         const vMergeNode = findChild(tcPr, 'vMerge');
         const vMergeStart = Boolean(vMergeNode && vMergeNode.attrs.val === 'restart');
         const vMergeContinue = Boolean(vMergeNode && vMergeNode.attrs.val !== 'restart');
-        const bgColor = resolveShadingColor(findChild(tcPr, 'shd'));
+        let bgColor = resolveShadingColor(findChild(tcPr, 'shd'));
+        if (!bgColor && rIdx === 0 && !lookFirstRowDisabled && tblStyleDef?.firstRowBg) {
+          bgColor = tblStyleDef.firstRowBg;
+        }
 
-        // Column widths from <w:tblGrid> or <w:tcW w:type="dxa">
+        // Column widths from <w:tblGrid> or <w:tcW w:type="dxa" | "pct">
         let colwidth: number[] | undefined;
         const sliceFromGrid = gridColsPx.slice(colCursor, colCursor + colspan);
         if (sliceFromGrid.length === colspan && sliceFromGrid.every((w) => w > 0)) {
@@ -1270,7 +1752,13 @@ export async function parseDocxHighFidelity(params: {
           const tcWType = (tcW?.attrs.type ?? 'dxa').toLowerCase();
           const tcWVal = Number(tcW?.attrs.w ?? 0);
           if (tcWType === 'dxa' && Number.isFinite(tcWVal) && tcWVal > 0) {
-            const perCol = Math.max(36, Math.round(twipsToPx(tcWVal) / colspan));
+            const scaledTotal = Math.min(usablePageWidthPx, Math.round(twipsToPx(tcWVal) * gridScale));
+            const perCol = Math.max(32, Math.round(scaledTotal / colspan));
+            colwidth = Array.from({ length: colspan }, () => perCol);
+          } else if (tcWType === 'pct' && Number.isFinite(tcWVal) && tcWVal > 0) {
+            // OOXML pct is in fiftieths of a percent (5000 = 100%)
+            const pct = Math.min(1, tcWVal / 5000);
+            const perCol = Math.max(32, Math.round((usablePageWidthPx * pct) / colspan));
             colwidth = Array.from({ length: colspan }, () => perCol);
           }
         }
@@ -1294,26 +1782,59 @@ export async function parseDocxHighFidelity(params: {
 
         const cellBlocks: Y.XmlElement[] = [];
         let hasBoldText = false;
-        for (const tcChild of tc.children) {
-          if (tcChild.local === 'p') {
-            const cpPr = findChild(tcChild, 'pPr');
-            const cStyle = resolveStyle(findChild(cpPr, 'pStyle')?.attrs.val);
-            const cAttrs = buildParagraphAttrs(cpPr, cStyle);
-            const ext = await extractParagraphContent(tcChild, cStyle);
-            if (ext.runs.some((r) => r.bold)) hasBoldText = true;
-            for (const img of ext.images) {
-              cellBlocks.push(
-                makeDocImageNode({ src: img.src, width: img.width ? Math.min(280, img.width) : undefined }),
-              );
+        const walkCellChildren = async (container: XmlNode) => {
+          for (const tcChild of container.children) {
+            if (tcChild.local === 'del' || tcChild.local === 'moveFrom') continue;
+            if (
+              tcChild.local === 'sdt' ||
+              tcChild.local === 'sdtContent' ||
+              tcChild.local === 'ins' ||
+              tcChild.local === 'moveTo'
+            ) {
+              await walkCellChildren(tcChild);
+              continue;
             }
-            if (ext.runs.length > 0 || cellBlocks.length === 0) {
-              cellBlocks.push(makeRichParagraph(ext.runs, cAttrs));
+            if (tcChild.local === 'AlternateContent') {
+              const picked = pickAlternateContentBranch(tcChild);
+              if (picked) await walkCellChildren(picked);
+              continue;
             }
-          } else if (tcChild.local === 'tbl') {
-            const nestedTbl = await buildTableElement(tcChild);
-            if (nestedTbl) cellBlocks.push(nestedTbl);
+            if (tcChild.local === 'p') {
+              const cpPr = findChild(tcChild, 'pPr');
+              const cStyle = resolveStyle(findChild(cpPr, 'pStyle')?.attrs.val);
+              const cAttrs = buildParagraphAttrs(cpPr, cStyle);
+              const ext = await extractParagraphContent(tcChild, cStyle);
+              if (ext.runs.some((r) => r.bold)) hasBoldText = true;
+              for (const img of ext.images) {
+                cellBlocks.push(
+                  makeDocImageNode({ src: img.src, width: img.width ? Math.min(280, img.width) : undefined }),
+                );
+              }
+              const cellPlain = ext.runs.map((r) => r.text).join('').trim();
+              const cellOutlineRaw = findChild(cpPr, 'outlineLvl')?.attrs.val;
+              const cellOutline =
+                cellOutlineRaw !== undefined && Number.isFinite(Number(cellOutlineRaw))
+                  ? Number(cellOutlineRaw) >= 9
+                    ? null
+                    : Math.min(6, Math.max(1, Number(cellOutlineRaw) + 1))
+                  : undefined;
+              const cellHeadingLvl =
+                cellOutline === null ? undefined : (cellOutline ?? (cStyle?.outlineLevel ?? undefined));
+              if (cellPlain && cellHeadingLvl) {
+                cellBlocks.push(makeRichHeading(cellHeadingLvl, ext.runs, cAttrs));
+              } else if (ext.runs.length > 0 || (ext.images.length === 0 && ext.textBoxes.length === 0)) {
+                cellBlocks.push(makeRichParagraph(ext.runs, cAttrs));
+              }
+              for (const tb of ext.textBoxes) {
+                cellBlocks.push(...tb.blocks);
+              }
+            } else if (tcChild.local === 'tbl') {
+              const nestedTbl = await buildTableElement(tcChild);
+              if (nestedTbl) cellBlocks.push(nestedTbl);
+            }
           }
-        }
+        };
+        await walkCellChildren(tc);
         if (cellBlocks.length === 0) cellBlocks.push(makeRichParagraph([]));
 
         cells.push({
@@ -1337,7 +1858,7 @@ export async function parseDocxHighFidelity(params: {
         colCursor += colspan;
       }
 
-      // Mark row 0 as header only when explicitly marked OR multi-row data table with header styling / non-borderless layout
+      // Mark row 0 as header when explicitly marked OR multi-row table with header styling cues
       if (rIdx === 0 && !explicitTblHeader && !lookFirstRowDisabled && trNodes.length > 1) {
         const allBorderless =
           tblTopCss === 'none' &&
@@ -1346,8 +1867,10 @@ export async function parseDocxHighFidelity(params: {
           tblRightCss === 'none' &&
           tblInsideHCss === 'none' &&
           tblInsideVCss === 'none';
-        const row0HasHeaderCue = cells.some((c) => Boolean(c.bgColor) || c.hasBoldText);
-        if (!allBorderless || row0HasHeaderCue) {
+        const row0HasHeaderCue =
+          cells.some((c) => Boolean(c.bgColor) || c.hasBoldText) ||
+          Boolean(tblStyleDef?.firstRowBg || tblStyleDef?.firstRowBold);
+        if (!allBorderless && row0HasHeaderCue) {
           for (const c of cells) c.isHeader = true;
         }
       }
@@ -1355,28 +1878,38 @@ export async function parseDocxHighFidelity(params: {
       rowSpecs.push(cells);
     }
 
-    // Compute exact rowspan for vertical merges
+    // Track which rows actually survive (not 100% hidden vMergeContinue) so rowspan never desyncs TableMap
+    const rowVisibleMask = rowSpecs.map((cells) => cells.some((c) => !c.hidden));
+
+    // Compute exact rowspan & bottom border from the bottom-most merged cell
     for (let r = 0; r < rowSpecs.length; r++) {
       for (const cell of rowSpecs[r]) {
         if (!cell.vMergeStart || cell.hidden) continue;
-        let span = 1;
-        while (r + span < rowSpecs.length) {
-          const below = rowSpecs[r + span].find((c) => c.colStart === cell.colStart);
+        let rawSpan = 1;
+        let visibleSpan = 1;
+        let lastMergedCell: CellSpec = cell;
+        while (r + rawSpan < rowSpecs.length) {
+          const below = rowSpecs[r + rawSpan].find((c) => c.colStart === cell.colStart);
           if (below && below.vMergeContinue) {
-            span++;
+            lastMergedCell = below;
+            if (rowVisibleMask[r + rawSpan]) visibleSpan++;
+            rawSpan++;
           } else {
             break;
           }
         }
-        cell.rowspan = span;
+        cell.rowspan = visibleSpan;
+        if (lastMergedCell !== cell && lastMergedCell.borderBottom) {
+          cell.borderBottom = lastMergedCell.borderBottom;
+        }
       }
     }
 
     const table = new Y.XmlElement('table');
     const rowEls: Y.XmlElement[] = [];
-    for (const cells of rowSpecs) {
-      const visible = cells.filter((c) => !c.hidden);
-      if (visible.length === 0) continue;
+    for (let r = 0; r < rowSpecs.length; r++) {
+      if (!rowVisibleMask[r]) continue;
+      const visible = rowSpecs[r].filter((c) => !c.hidden);
       const trEl = new Y.XmlElement('tableRow');
       const tdEls = visible.map((c) => {
         const td = new Y.XmlElement(c.isHeader ? 'tableHeader' : 'tableCell');
@@ -1401,12 +1934,31 @@ export async function parseDocxHighFidelity(params: {
   };
 
   const processBlockNode = async (child: XmlNode) => {
+    if (child.local === 'del' || child.local === 'moveFrom') return;
+
+    if (child.local === 'AlternateContent') {
+      const picked = pickAlternateContentBranch(child);
+      if (picked) {
+        for (const inner of picked.children) {
+          await processBlockNode(inner);
+        }
+      }
+      return;
+    }
+
     if (child.local === 'sdt') {
       const content = findChild(child, 'sdtContent');
       if (content) {
         for (const inner of content.children) {
           await processBlockNode(inner);
         }
+      }
+      return;
+    }
+
+    if (child.local === 'ins' || child.local === 'moveTo' || child.local === 'smartTag') {
+      for (const inner of child.children) {
+        await processBlockNode(inner);
       }
       return;
     }
@@ -1422,12 +1974,22 @@ export async function parseDocxHighFidelity(params: {
         effectiveNumIlvlRaw !== undefined && Number.isFinite(Number(effectiveNumIlvlRaw))
           ? Number(effectiveNumIlvlRaw)
           : (paraStyle?.numIlvl ?? 0);
-      const hasListNum = Boolean(effectiveNumId && effectiveNumId !== '0');
+      const level =
+        Number.isFinite(effectiveNumIlvl) && effectiveNumIlvl >= 0 ? Math.min(6, effectiveNumIlvl) : 0;
+      const lvlMap = effectiveNumId ? numLevelMap.get(effectiveNumId) : undefined;
+      const lvlInfo = lvlMap?.get(level) ?? lvlMap?.get(0);
+      const hasListNum = Boolean(effectiveNumId && effectiveNumId !== '0' && !lvlInfo?.isNone);
 
       const pAttrs = buildParagraphAttrs(pPr, paraStyle);
       const extracted = await extractParagraphContent(child, paraStyle);
-      if (findChild(pPr, 'sectPr')) {
-        extracted.hasPageBreakAfter = true;
+
+      // Only emit page break for section breaks that are NOT continuous
+      const inlineSectPr = findChild(pPr, 'sectPr');
+      if (inlineSectPr) {
+        const sectType = (findChild(inlineSectPr, 'type')?.attrs.val ?? 'nextPage').toLowerCase();
+        if (sectType !== 'continuous') {
+          extracted.hasPageBreakAfter = true;
+        }
       }
 
       if (extracted.hasPageBreakBefore && elements.length > 0) {
@@ -1437,11 +1999,15 @@ export async function parseDocxHighFidelity(params: {
 
       const plainText = extracted.runs.map((r) => r.text).join('').trim();
       const outlineVal = findChild(pPr, 'outlineLvl')?.attrs.val;
-      const explicitOutline =
-        outlineVal !== undefined && Number.isFinite(Number(outlineVal))
-          ? Math.min(6, Math.max(1, Number(outlineVal) + 1))
-          : undefined;
-      const headingLevel = explicitOutline ?? paraStyle?.outlineLevel;
+      let explicitOutline: number | null | undefined;
+      if (outlineVal !== undefined && Number.isFinite(Number(outlineVal))) {
+        const n = Number(outlineVal);
+        explicitOutline = n >= 9 ? null : Math.min(6, Math.max(1, n + 1));
+      }
+      const headingLevel =
+        explicitOutline === null
+          ? undefined
+          : (explicitOutline ?? (paraStyle?.outlineLevel ?? undefined));
 
       if (extracted.images.length > 0) {
         flushList();
@@ -1458,19 +2024,20 @@ export async function parseDocxHighFidelity(params: {
       }
 
       if (plainText) {
-        if (headingLevel && !hasListNum) {
+        // Always preserve headings (even auto-numbered headings like "1.1 架构设计") as heading nodes!
+        if (headingLevel) {
           flushList();
           elements.push(makeRichHeading(headingLevel, extracted.runs, pAttrs));
         } else if (hasListNum && effectiveNumId) {
-          const level = Number.isFinite(effectiveNumIlvl) && effectiveNumIlvl >= 0 ? Math.min(6, effectiveNumIlvl) : 0;
-          const lvlMap = numLevelMap.get(effectiveNumId);
-          const lvlInfo = lvlMap?.get(level) ?? lvlMap?.get(0) ?? { ordered: false };
+          const resolvedLvl = lvlInfo ?? { ordered: false };
           pendingListItems.push({
             runs: extracted.runs,
             attrs: pAttrs,
             level,
-            ordered: lvlInfo.ordered,
-            listStyle: lvlInfo.listStyle,
+            numId: effectiveNumId,
+            ordered: resolvedLvl.ordered,
+            listStyle: resolvedLvl.listStyle,
+            start: resolvedLvl.start,
           });
         } else {
           flushList();
@@ -1479,6 +2046,7 @@ export async function parseDocxHighFidelity(params: {
       } else if (
         extracted.images.length === 0 &&
         extracted.textBoxes.length === 0 &&
+        extracted.segmentsAfterPageBreak.length === 0 &&
         !extracted.hasPageBreakAfter &&
         !extracted.hasPageBreakBefore
       ) {
@@ -1487,17 +2055,21 @@ export async function parseDocxHighFidelity(params: {
         }
       }
 
+      // Emit split segments created by mid-paragraph <w:br w:type="page"/>
+      for (const segRuns of extracted.segmentsAfterPageBreak) {
+        flushList();
+        elements.push(makePageBreakNode());
+        if (segRuns.length > 0) {
+          elements.push(makeRichParagraph(segRuns, pAttrs));
+        }
+      }
+
       if (extracted.textBoxes.length > 0) {
         flushList();
         for (const tb of extracted.textBoxes) {
-          elements.push(
-            makeRichParagraph([{ text: tb.text, bold: true, color: '#78350F' }], {
-              backgroundColor: tb.bgColor,
-              borderColor: tb.borderColor,
-              marginTop: 8,
-              marginBottom: 8,
-            }),
-          );
+          for (const blk of tb.blocks) {
+            elements.push(blk);
+          }
         }
       }
 
@@ -1520,7 +2092,7 @@ export async function parseDocxHighFidelity(params: {
   }
   flushList();
 
-  // Append referenced footnotes & document footers cleanly at bottom
+  // Append referenced footnotes cleanly at bottom (headers/footers live solely in docPageSetup to avoid duplicate display/export)
   if (referencedFootnotes.length > 0) {
     for (let fi = 0; fi < referencedFootnotes.length; fi++) {
       const fn = referencedFootnotes[fi];
@@ -1532,17 +2104,34 @@ export async function parseDocxHighFidelity(params: {
       );
     }
   }
-  if (footerTexts.length > 0) {
-    elements.push(
-      makeRichParagraph([{ text: footerTexts[0], color: '#64748B', fontSize: '12px' }], {
-        textAlign: 'center',
-        marginTop: 16,
-      }),
-    );
-  }
 
   if (elements.length === 0) {
     elements.push(makeRichParagraph([]));
+  }
+
+  if (skippedUnsupportedMediaCount > 0) {
+    runtimeWarnings.push({
+      code: 'DOCX_UNSUPPORTED_IMAGE_EMF_WMF',
+      feature: 'EMF / WMF / TIFF 矢量图像',
+      count: skippedUnsupportedMediaCount,
+      message: `原文档包含 ${skippedUnsupportedMediaCount} 张浏览器不支持原生显示的 EMF/WMF/TIFF 图片，已跳过显示（可下载原件查看）。`,
+    });
+  }
+  if (externalLinkedImageCount > 0) {
+    runtimeWarnings.push({
+      code: 'DOCX_EXTERNAL_LINKED_IMAGES',
+      feature: '外链图片资源',
+      count: externalLinkedImageCount,
+      message: `原文档包含 ${externalLinkedImageCount} 张外部路径引用图片，未内嵌于 .docx 包中。`,
+    });
+  }
+  if (flattenedTextboxCount > 0) {
+    runtimeWarnings.push({
+      code: 'DOCX_TEXTBOX_FLATTENED',
+      feature: '浮动文本框',
+      count: flattenedTextboxCount,
+      message: `原文档包含 ${flattenedTextboxCount} 处浮动文本框，已提取文本与结构并按流式区块呈现。`,
+    });
   }
 
   // Single batched Y.Doc transaction for all assets + pageSetup metadata
@@ -1566,5 +2155,6 @@ export async function parseDocxHighFidelity(params: {
     blockCount: elements.length,
     imageCount,
     tableCount,
+    warnings: runtimeWarnings,
   };
 }

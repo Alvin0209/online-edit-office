@@ -701,11 +701,16 @@ export class UniverYjsModel {
       const rowOrder = sheet.get('rowOrder') as Y.Array<string>;
       const actualCount = Math.min(count, Math.max(0, rowOrder.length - index));
       if (actualCount <= 0) return;
+      const oldOrder = rowOrder.toArray();
+      const oldIdxMap = new Map<string, number>();
+      oldOrder.forEach((id, i) => oldIdxMap.set(id, i));
+
       const removedIds = new Set<string>();
       for (let i = 0; i < actualCount; i++) {
-        removedIds.add(rowOrder.get(index + i));
+        removedIds.add(oldOrder[index + i]);
       }
       rowOrder.delete(index, actualCount);
+      const newOrder = rowOrder.toArray();
 
       const cells = sheet.get('cells') as Y.Map<SheetCellData>;
       for (const key of Array.from(cells.keys()) as string[]) {
@@ -721,11 +726,37 @@ export class UniverYjsModel {
       }
 
       const merges = sheet.get('mergeData') as Y.Map<Record<string, string>> | undefined;
-      merges?.forEach((merge, key) => {
-        if (removedIds.has(merge.startRowId) || removedIds.has(merge.endRowId)) {
-          merges.delete(key);
-        }
-      });
+      if (merges) {
+        const delStart = index;
+        const delEnd = index + actualCount - 1;
+        merges.forEach((merge, key) => {
+          const sr = oldIdxMap.get(merge.startRowId);
+          const er = oldIdxMap.get(merge.endRowId);
+          if (sr === undefined || er === undefined) {
+            merges.delete(key);
+            return;
+          }
+          const minR = Math.min(sr, er);
+          const maxR = Math.max(sr, er);
+          if (maxR < delStart || minR > delEnd) return;
+          if (minR >= delStart && maxR <= delEnd) {
+            merges.delete(key);
+            return;
+          }
+          // Shrink overlapping multi-row merge cleanly instead of deleting the entire merge
+          const newStartIdx = minR >= delStart ? delStart : minR;
+          const removedOverlap = Math.min(maxR, delEnd) - Math.max(minR, delStart) + 1;
+          const newSpan = maxR - minR + 1 - removedOverlap;
+          const newEndIdx = newStartIdx + newSpan - 1;
+          const nextStartId = newOrder[newStartIdx];
+          const nextEndId = newOrder[newEndIdx];
+          if (!nextStartId || !nextEndId || (nextStartId === nextEndId && merge.startColId === merge.endColId)) {
+            merges.delete(key);
+          } else {
+            merges.set(key, { ...merge, startRowId: nextStartId, endRowId: nextEndId });
+          }
+        });
+      }
     }, origin);
   }
 
@@ -751,11 +782,16 @@ export class UniverYjsModel {
       const colOrder = sheet.get('colOrder') as Y.Array<string>;
       const actualCount = Math.min(count, Math.max(0, colOrder.length - index));
       if (actualCount <= 0) return;
+      const oldOrder = colOrder.toArray();
+      const oldIdxMap = new Map<string, number>();
+      oldOrder.forEach((id, i) => oldIdxMap.set(id, i));
+
       const removedIds = new Set<string>();
       for (let i = 0; i < actualCount; i++) {
-        removedIds.add(colOrder.get(index + i));
+        removedIds.add(oldOrder[index + i]);
       }
       colOrder.delete(index, actualCount);
+      const newOrder = colOrder.toArray();
 
       const cells = sheet.get('cells') as Y.Map<SheetCellData>;
       for (const key of Array.from(cells.keys()) as string[]) {
@@ -769,11 +805,37 @@ export class UniverYjsModel {
       }
 
       const merges = sheet.get('mergeData') as Y.Map<Record<string, string>> | undefined;
-      merges?.forEach((merge, key) => {
-        if (removedIds.has(merge.startColId) || removedIds.has(merge.endColId)) {
-          merges.delete(key);
-        }
-      });
+      if (merges) {
+        const delStart = index;
+        const delEnd = index + actualCount - 1;
+        merges.forEach((merge, key) => {
+          const sc = oldIdxMap.get(merge.startColId);
+          const ec = oldIdxMap.get(merge.endColId);
+          if (sc === undefined || ec === undefined) {
+            merges.delete(key);
+            return;
+          }
+          const minC = Math.min(sc, ec);
+          const maxC = Math.max(sc, ec);
+          if (maxC < delStart || minC > delEnd) return;
+          if (minC >= delStart && maxC <= delEnd) {
+            merges.delete(key);
+            return;
+          }
+          // Shrink overlapping multi-column merge cleanly instead of deleting the entire merge
+          const newStartIdx = minC >= delStart ? delStart : minC;
+          const removedOverlap = Math.min(maxC, delEnd) - Math.max(minC, delStart) + 1;
+          const newSpan = maxC - minC + 1 - removedOverlap;
+          const newEndIdx = newStartIdx + newSpan - 1;
+          const nextStartId = newOrder[newStartIdx];
+          const nextEndId = newOrder[newEndIdx];
+          if (!nextStartId || !nextEndId || (nextStartId === nextEndId && merge.startRowId === merge.endRowId)) {
+            merges.delete(key);
+          } else {
+            merges.set(key, { ...merge, startColId: nextStartId, endColId: nextEndId });
+          }
+        });
+      }
     }, origin);
   }
 

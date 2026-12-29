@@ -1,4 +1,4 @@
-import { memo, useId, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   type SlideChartData,
   type SlideElementData,
@@ -1365,11 +1365,24 @@ function SlideChartRenderer({
       ) : (
         <>
           {series.map((ser, sIdx) => {
-            const pts = categories.map((_, cIdx) => ({
-              x: padLeft + (cIdx + 0.5) * slotW,
-              y: yOf(ser.values[cIdx] ?? 0),
-              v: ser.values[cIdx] ?? 0,
-            }));
+            const pts = categories.map((_, cIdx) => {
+              const rawVal = ser.values[cIdx] ?? 0;
+              let plottedVal = rawVal;
+              if (isPercentStacked) {
+                let acc = 0;
+                for (let k = 0; k <= sIdx; k++) acc += Math.abs(series[k].values[cIdx] ?? 0);
+                plottedVal = (acc / (catTotals[cIdx] || 1)) * 100;
+              } else if (isStacked) {
+                let acc = 0;
+                for (let k = 0; k <= sIdx; k++) acc += series[k].values[cIdx] ?? 0;
+                plottedVal = acc;
+              }
+              return {
+                x: padLeft + (cIdx + 0.5) * slotW,
+                y: yOf(plottedVal),
+                v: rawVal,
+              };
+            });
             const linePath = pts.map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt.x} ${pt.y}`).join(' ');
             const color = ser.color ?? CHART_PALETTE[sIdx % CHART_PALETTE.length];
             return (
@@ -1603,24 +1616,45 @@ function AutoFitRichText({
   onJumpToSlide?: (slideIndex: number) => void;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
+  const contentKey = useMemo(
+    () =>
+      `${enabled ? '1' : '0'}:${Math.round(availableHeight)}:${paragraphs
+        .map((p) => p.runs.map((r) => `${r.text}:${r.fontSize ?? ''}`).join('|'))
+        .join('\n')}`,
+    [enabled, availableHeight, paragraphs],
+  );
   const [fitScale, setFitScale] = useState(1);
+  const lastKeyRef = useRef<string>(contentKey);
+  const stepCountRef = useRef<number>(0);
 
   useLayoutEffect(() => {
     if (thumbnailMode || !enabled || availableHeight <= 8) {
+      stepCountRef.current = 0;
+      lastKeyRef.current = contentKey;
       if (fitScale !== 1) setFitScale(1);
       return;
     }
+    if (lastKeyRef.current !== contentKey) {
+      lastKeyRef.current = contentKey;
+      stepCountRef.current = 0;
+      if (fitScale !== 1) {
+        setFitScale(1);
+        return;
+      }
+    }
     const node = ref.current;
-    if (!node) return;
+    if (!node || stepCountRef.current >= 8) return;
     const measuredH = node.scrollHeight;
+    // Strictly monotonic shrink (never bounce back to 1 inside measurement!) to prevent React infinite loop crashes
     if (measuredH > availableHeight + 2 && fitScale > 0.55) {
       const ratio = Math.sqrt(availableHeight / measuredH);
       const next = Math.max(0.55, Math.min(fitScale - 0.03, Math.round(fitScale * ratio * 100) / 100));
-      if (next < fitScale) setFitScale(next);
-    } else if (fitScale < 1 && measuredH < availableHeight * 0.84) {
-      setFitScale(1);
+      if (next < fitScale) {
+        stepCountRef.current += 1;
+        setFitScale(next);
+      }
     }
-  }, [thumbnailMode, enabled, availableHeight, paragraphs, fitScale]);
+  }, [thumbnailMode, enabled, availableHeight, contentKey, fitScale]);
 
   return (
     <div
@@ -2375,6 +2409,9 @@ const SlideElementView = memo(function SlideElementView({
             </defs>
           )}
           {evaluatedPreset.paths.map((p, idx) => {
+            const gradBaseHex =
+              !el.bgColor && el.bgGradient ? el.bgGradient.match(/#[0-9a-fA-F]{6}\b/)?.[0] : undefined;
+            const shadeBase = el.bgColor ?? gradBaseHex;
             const pathFill =
               p.fillMode === 'none'
                 ? 'none'
@@ -2382,7 +2419,7 @@ const SlideElementView = memo(function SlideElementView({
                   ? `url(#${svgImgPatternId})`
                   : svgGradient && p.fillMode === 'norm'
                     ? `url(#${svgGradId})`
-                    : applyDrawingMlFillShade(el.bgColor, p.fillMode);
+                    : applyDrawingMlFillShade(shadeBase, p.fillMode);
             return (
               <path
                 key={idx}
@@ -2423,7 +2460,7 @@ const SlideElementView = memo(function SlideElementView({
           className="slide-polygon-bg"
           viewBox={`0 0 ${el.customSvgViewBox[0]} ${el.customSvgViewBox[1]}`}
           preserveAspectRatio="none"
-          style={{ filter: svgFilterShadow }}
+          style={{ overflow: 'visible', filter: svgFilterShadow }}
         >
           {svgGradient && <defs>{renderSvgGradientDef(svgGradId, svgGradient)}</defs>}
           <path
@@ -2437,53 +2474,66 @@ const SlideElementView = memo(function SlideElementView({
         </svg>
       )}
 
-      {isEditing ? (
-        <SlideRichTextEditor
-          el={richDraft ? { ...el, content: richDraft.content, paragraphs: richDraft.paragraphs } : el}
-          scale={scale}
-          onRichChange={(content, paragraphs) => {
-            if (onRichTextChange) {
-              onRichTextChange(slideId, el, content, paragraphs);
-            } else {
-              onTextChange?.(slideId, el, content);
-            }
-          }}
-          onEndEdit={() => onEndEdit?.()}
-        />
-      ) : useRichParagraphs ? (
-        <AutoFitRichText
-          paragraphs={displayParagraphs!}
-          fallbackColor={el.textColor ?? '#0F172A'}
-          fallbackFontSize={el.fontSize ?? 14}
-          availableHeight={availableTextHeight}
-          enabled={el.autoFit === 'normal'}
-          thumbnailMode={thumbnailMode}
-          noWrap={el.noWrap}
-          textOrientation={el.textOrientation}
-          textShadow={el.textShadow}
-          presentMode={presentMode}
-          onJumpToSlide={onJumpToSlide}
-        />
-      ) : displayText ? (
-        <div
-          className="slide-rich-text"
-          style={{
-            color: el.textColor ?? '#0F172A',
-            fontSize: `${el.fontSize ?? 16}px`,
-            fontWeight: el.bold ? 700 : 400,
-            fontStyle: el.italic ? 'italic' : 'normal',
-            textAlign: el.align ?? 'left',
-            fontFamily: cssFontFamily(el.fontFamily),
-            textShadow: el.textShadow,
-            lineHeight: 1.22,
-            whiteSpace: el.noWrap ? 'nowrap' : 'pre-wrap',
-            writingMode: el.textOrientation === 'horizontal' ? undefined : el.textOrientation,
-            textOrientation: el.textOrientation === 'horizontal' ? undefined : 'mixed',
-          }}
-        >
-          {displayText}
-        </div>
-      ) : null}
+      {(() => {
+        // Per ECMA-376, flipH/flipV mirrors ONLY shape geometry, NEVER text glyphs!
+        const counterFlip =
+          el.flipH || el.flipV
+            ? [el.flipH ? 'scaleX(-1)' : '', el.flipV ? 'scaleY(-1)' : ''].filter(Boolean).join(' ')
+            : undefined;
+        const textBody = isEditing ? (
+          <SlideRichTextEditor
+            el={richDraft ? { ...el, content: richDraft.content, paragraphs: richDraft.paragraphs } : el}
+            scale={scale}
+            onRichChange={(content, paragraphs) => {
+              if (onRichTextChange) {
+                onRichTextChange(slideId, el, content, paragraphs);
+              } else {
+                onTextChange?.(slideId, el, content);
+              }
+            }}
+            onEndEdit={() => onEndEdit?.()}
+          />
+        ) : useRichParagraphs ? (
+          <AutoFitRichText
+            paragraphs={displayParagraphs!}
+            fallbackColor={el.textColor ?? '#0F172A'}
+            fallbackFontSize={el.fontSize ?? 14}
+            availableHeight={availableTextHeight}
+            enabled={el.autoFit === 'normal'}
+            thumbnailMode={thumbnailMode}
+            noWrap={el.noWrap}
+            textOrientation={el.textOrientation}
+            textShadow={el.textShadow}
+            presentMode={presentMode}
+            onJumpToSlide={onJumpToSlide}
+          />
+        ) : displayText ? (
+          <div
+            className="slide-rich-text"
+            style={{
+              color: el.textColor ?? '#0F172A',
+              fontSize: `${el.fontSize ?? 16}px`,
+              fontWeight: el.bold ? 700 : 400,
+              fontStyle: el.italic ? 'italic' : 'normal',
+              textAlign: el.align ?? 'left',
+              fontFamily: cssFontFamily(el.fontFamily),
+              textShadow: el.textShadow,
+              lineHeight: 1.22,
+              whiteSpace: el.noWrap ? 'nowrap' : 'pre-wrap',
+              writingMode: el.textOrientation === 'horizontal' ? undefined : el.textOrientation,
+              textOrientation: el.textOrientation === 'horizontal' ? undefined : 'mixed',
+            }}
+          >
+            {displayText}
+          </div>
+        ) : null;
+        if (!textBody) return null;
+        return counterFlip ? (
+          <div style={{ transform: counterFlip, width: '100%' }}>{textBody}</div>
+        ) : (
+          textBody
+        );
+      })()}
 
       {renderHandles()}
     </div>
@@ -2533,6 +2583,8 @@ function SlideSurfaceImpl({
       : page.backgroundGradient,
     backgroundSize: page.backgroundImageUrl ? '100% 100%' : 'cover',
     backgroundPosition: 'center',
+    color: '#0F172A',
+    colorScheme: 'light',
     fontFamily: FONT_FALLBACK,
     '--slide-scale': String(scale),
   } as React.CSSProperties;

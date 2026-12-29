@@ -58,6 +58,7 @@ import {
   type WordSelectionTarget,
 } from '../aiSelection';
 import type { PrintDocumentSource } from '../print/printEngine';
+import { ErrorBoundary } from './ErrorBoundary';
 import {
   DOC_TYPE_LABELS,
   DOC_TYPE_SHORT_LABELS,
@@ -203,6 +204,7 @@ function CollaborativeWorkspaceImpl({
   const [pendingAnchorText, setPendingAnchorText] = useState<string | null>(null);
   const [importWarnings, setImportWarnings] = useState<ImportWarning[]>([]);
   const [warningsDismissed, setWarningsDismissed] = useState(false);
+  const [warningsExpanded, setWarningsExpanded] = useState(false);
   const [sourceFileName, setSourceFileName] = useState<string | null>(null);
 
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
@@ -368,6 +370,12 @@ function CollaborativeWorkspaceImpl({
   useEffect(() => {
     if (activeDrawer !== 'smart' || !isActiveView) setActiveAiSelection(null);
   }, [activeDrawer, isActiveView]);
+
+  // Reset warning banner dismiss/expand state whenever switching documents or epochs
+  useEffect(() => {
+    setWarningsDismissed(false);
+    setWarningsExpanded(false);
+  }, [docMeta.id, docMeta.docEpoch, ydoc]);
 
   // Observe importWarnings & sourceFileName from Y.Doc meta so users see honest OOXML compatibility notices
   useEffect(() => {
@@ -1279,11 +1287,38 @@ function CollaborativeWorkspaceImpl({
       )}
 
       {!warningsDismissed && importWarnings.length > 0 && (
-        <div className="import-warning-banner" role="status">
-          <AlertTriangle size={15} />
+        <div className={`import-warning-banner ${warningsExpanded ? 'is-expanded' : ''}`} role="status">
+          <AlertTriangle size={15} className="import-warning-icon" />
           <div className="import-warning-text">
-            <strong>导入兼容性提示：</strong>
-            <span>{importWarnings.map((w) => w.message).join('；')}</span>
+            <strong>导入兼容性提示（{importWarnings.length} 项）：</strong>
+            {warningsExpanded || importWarnings.length === 1 ? (
+              <ul className="import-warning-list">
+                {importWarnings.map((w, idx) => (
+                  <li key={`${w.code || 'warn'}-${idx}`}>{w.message}</li>
+                ))}
+              </ul>
+            ) : (
+              <span>
+                {importWarnings[0].message}
+                {' '}
+                <button
+                  type="button"
+                  className="import-warning-toggle"
+                  onClick={() => setWarningsExpanded(true)}
+                >
+                  展开全部 {importWarnings.length} 条
+                </button>
+              </span>
+            )}
+            {warningsExpanded && importWarnings.length > 1 && (
+              <button
+                type="button"
+                className="import-warning-toggle"
+                onClick={() => setWarningsExpanded(false)}
+              >
+                收起提示
+              </button>
+            )}
           </div>
           {docMeta.baseAssetId && (
             <button
@@ -1314,8 +1349,13 @@ function CollaborativeWorkspaceImpl({
         </div>
       )}
 
-      {/* 主编辑区（四引擎按需懒加载 + React.memo 隔离） + 右侧抽屉 */}
+      {/* 主编辑区（四引擎按需懒加载 + 作用域 ErrorBoundary + React.memo 隔离） + 右侧抽屉 */}
       <div className="editor-workspace-body">
+        <ErrorBoundary
+          key={`editor-eb-${docMeta.id}-${docMeta.docEpoch}`}
+          inline
+          title={`${DOC_TYPE_LABELS[docMeta.docType]}渲染遇到异常`}
+        >
         <Suspense
           fallback={
             <div className="editor-skeleton-stage">
@@ -1342,6 +1382,7 @@ function CollaborativeWorkspaceImpl({
               userId={user.id}
               userName={user.name}
               userColor={user.avatarColor}
+              isActiveView={isActiveView}
               onDocReplaced={(msg) => onEpochReloadRequired(msg)}
               onRegisterPrintProvider={handleRegisterPrintProvider}
               onOpenPrintPreview={handleOpenPrintPreview}
@@ -1362,6 +1403,7 @@ function CollaborativeWorkspaceImpl({
               userName={user.name}
               userColor={user.avatarColor}
               dataReady={synced}
+              isActiveView={isActiveView}
               onOpenTemplates={onOpenExcelTemplates}
               onSheetReplaced={(msg) => onEpochReloadRequired(msg)}
               onSelectionChange={setActiveSheetSelection}
@@ -1382,6 +1424,7 @@ function CollaborativeWorkspaceImpl({
               userId={user.id}
               userName={user.name}
               userColor={user.avatarColor}
+              isActiveView={isActiveView}
               onPptReplaced={(msg) => onEpochReloadRequired(msg)}
               onRegisterPrintProvider={handleRegisterPrintProvider}
               onOpenPrintPreview={handleOpenPrintPreview}
@@ -1402,6 +1445,7 @@ function CollaborativeWorkspaceImpl({
               userId={user.id}
               userName={user.name}
               userColor={user.avatarColor}
+              isActiveView={isActiveView}
               onPdfReplaced={handlePdfReplaced}
               onOpenAiSelection={!IS_DEMO_MODE && canComment ? handleAiSelection : undefined}
               onRegisterPrintProvider={handleRegisterPrintProvider}
@@ -1410,6 +1454,7 @@ function CollaborativeWorkspaceImpl({
             />
           )}
         </Suspense>
+        </ErrorBoundary>
 
         {activeDrawer !== 'smart' && (
           <div className="ai-launcher-anchor">
@@ -1435,6 +1480,12 @@ function CollaborativeWorkspaceImpl({
         )}
 
         {activeDrawer === 'smart' && (
+          <ErrorBoundary
+            key={`ai-eb-${docMeta.id}`}
+            inline
+            title="AI 助手面板遇到异常"
+            onReset={() => setActiveDrawer(null)}
+          >
           <Suspense fallback={<div className="ai-launcher-anchor"><span className="ai-launcher" role="status">正在加载 AI 助手…</span></div>}>
             <SmartTransformDrawer
               ydoc={ydoc}
@@ -1467,6 +1518,7 @@ function CollaborativeWorkspaceImpl({
               }}
             />
           </Suspense>
+          </ErrorBoundary>
         )}
 
         {(activeDrawer === 'history' || activeDrawer === 'comments') && (

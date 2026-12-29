@@ -398,9 +398,49 @@ body {
   border: 1px solid transparent;
   border-radius: 6px;
   padding: 4px 8px;
-  min-width: 190px;
+  min-width: 140px;
+  max-width: 260px;
   color: var(--text);
   background: transparent;
+}
+
+@media (max-width: 1320px) {
+  .doc-title-input {
+    min-width: 96px;
+    max-width: 168px;
+  }
+  .peer-stack .peer-avatar:nth-child(n + 3) {
+    display: none;
+  }
+  .org-header-pill {
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.doc-opening-bar {
+  position: relative;
+  height: 2.5px;
+  width: 100%;
+  flex-shrink: 0;
+  overflow: hidden;
+  background: rgba(37, 99, 235, 0.14);
+}
+
+.doc-opening-bar::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 42%;
+  background: linear-gradient(90deg, transparent 0%, #2563eb 50%, transparent 100%);
+  animation: docOpeningSlide 1.1s ease-in-out infinite;
+}
+
+@keyframes docOpeningSlide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(260%); }
 }
 
 .doc-title-input:focus {
@@ -5329,6 +5369,13 @@ textarea:focus-visible,
   color: var(--text);
 }
 
+.fatal-error-screen.inline-error-screen {
+  min-height: 260px;
+  flex: 1;
+  width: 100%;
+  height: 100%;
+}
+
 .fatal-error-card {
   width: min(480px, 100%);
   background: var(--surface);
@@ -5434,7 +5481,7 @@ textarea:focus-visible,
    ============================================================================ */
 .import-warning-banner {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 10px;
   padding: 8px 14px;
   background: #fffbeb;
@@ -5443,10 +5490,41 @@ textarea:focus-visible,
   font-size: 12.5px;
   flex-shrink: 0;
 }
+.import-warning-icon {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
 .import-warning-text {
   flex: 1;
   min-width: 0;
   line-height: 1.45;
+}
+.import-warning-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.import-warning-toggle {
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-decoration: underline;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0 4px;
+}
+.batch-state-pill.state-warning {
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+  border: 1px solid rgba(245, 158, 11, 0.32);
+}
+[data-theme="dark"] .batch-state-pill.state-warning {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
+  border-color: rgba(251, 191, 36, 0.35);
 }
 .error-banner {
   display: flex;

@@ -34,13 +34,43 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
   }, [x, y, items]);
 
   useEffect(() => {
+    const getEnabledButtons = (): HTMLButtonElement[] => {
+      if (!menuRef.current) return [];
+      return Array.from(
+        menuRef.current.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)'),
+      );
+    };
+
+    const first = getEnabledButtons()[0];
+    first?.focus({ preventScroll: true });
+
     const onDown = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         onClose();
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      const buttons = getEnabledButtons();
+      if (buttons.length === 0) return;
+      const curIdx = buttons.findIndex((btn) => btn === document.activeElement);
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        buttons[(curIdx + 1 + buttons.length) % buttons.length]?.focus();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        buttons[(curIdx - 1 + buttons.length) % buttons.length]?.focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        buttons[0]?.focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        buttons[buttons.length - 1]?.focus();
+      }
     };
     const onScroll = () => onClose();
     window.addEventListener('mousedown', onDown);
@@ -56,15 +86,17 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
   return (
     <div
       ref={menuRef}
+      role="menu"
       className="context-menu-popover"
       style={{ left: pos.left, top: pos.top }}
       onContextMenu={(e) => e.preventDefault()}
     >
       {items.map((item) => (
-        <div key={item.id}>
-          {item.dividerBefore && <div className="context-menu-divider" />}
+        <div key={item.id} role="none">
+          {item.dividerBefore && <div className="context-menu-divider" role="separator" />}
           <button
             type="button"
+            role="menuitem"
             disabled={item.disabled}
             className={`context-menu-item ${item.danger ? 'danger' : ''}`}
             onClick={() => {

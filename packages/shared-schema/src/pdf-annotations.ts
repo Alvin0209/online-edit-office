@@ -161,15 +161,19 @@ export function computeInkBoundingRect(
 /**
  * Merges multiple line rects of a single Highlight / Underline / StrikeOut markup
  * into one combined `/Rect` and a flat `8 * N` `/QuadPoints` array.
+ * Honors intrinsic page `/Rotate` (0 / 90 / 180 / 270) so Underline/StrikeOut
+ * render along the rotated text baseline instead of perpendicular across letters.
  */
 export function mergeMarkupRectsToQuadPoints(
   rects: PdfPointRect[],
+  intrinsicRot = 0,
 ): { rect: PdfPointRect; quadPoints: number[] } | null {
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
   const quadPoints: number[] = [];
+  const rot = ((Math.round(intrinsicRot / 90) * 90) % 360 + 360) % 360;
 
   for (let i = 0; i < rects.length; i++) {
     const r = rects[i];
@@ -193,8 +197,16 @@ export function mergeMarkupRectsToQuadPoints(
     if (x2 > maxX) maxX = x2;
     if (y2 > maxY) maxY = y2;
 
-    // PDF spec QuadPoints order: TopLeft, TopRight, BottomLeft, BottomRight
-    quadPoints.push(x1, y2, x2, y2, x1, y1, x2, y1);
+    // PDF spec QuadPoints order: visual TopLeft, TopRight, BottomLeft, BottomRight
+    if (rot === 90) {
+      quadPoints.push(x1, y1, x1, y2, x2, y1, x2, y2);
+    } else if (rot === 180) {
+      quadPoints.push(x2, y1, x1, y1, x2, y2, x1, y2);
+    } else if (rot === 270) {
+      quadPoints.push(x2, y2, x2, y1, x1, y2, x1, y1);
+    } else {
+      quadPoints.push(x1, y2, x2, y2, x1, y1, x2, y1);
+    }
   }
 
   if (quadPoints.length === 0) return null;

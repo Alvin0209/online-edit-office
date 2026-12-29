@@ -348,7 +348,10 @@ export const ParagraphLayoutExt = Extension.create({
             renderHTML: (attrs) => {
               if (!attrs.backgroundColor) return {};
               const styles = [`background-color: ${attrs.backgroundColor}`, 'border-radius: 6px'];
-              if (!attrs.borderColor) styles.push('padding: 4px 10px');
+              if (!attrs.borderColor) {
+                const leftPad = attrs.indent ? Number(attrs.indent) + 10 : 10;
+                styles.push(`padding-top: 4px; padding-right: 10px; padding-bottom: 4px; padding-left: ${leftPad}px`);
+              }
               return { style: styles.join('; ') };
             },
           },
@@ -369,13 +372,14 @@ export const ParagraphLayoutExt = Extension.create({
               const h = el as HTMLElement;
               return h.getAttribute('data-border-color') || h.style.borderColor || null;
             },
-            renderHTML: (attrs) =>
-              attrs.borderColor
-                ? {
-                    'data-border-color': attrs.borderColor,
-                    style: `border: 1.5px solid ${attrs.borderColor}; padding: 8px 12px; border-radius: 8px`,
-                  }
-                : {},
+            renderHTML: (attrs) => {
+              if (!attrs.borderColor) return {};
+              const leftPad = attrs.indent ? Number(attrs.indent) + 12 : 12;
+              return {
+                'data-border-color': attrs.borderColor,
+                style: `border: 1.5px solid ${attrs.borderColor}; padding-top: 8px; padding-right: 12px; padding-bottom: 8px; padding-left: ${leftPad}px; border-radius: 8px`,
+              };
+            },
           },
         },
       },

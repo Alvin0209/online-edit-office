@@ -66,7 +66,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { exportSlidesToPptxBlob } from '../exporters/pptxExporter';
-import { fileToBase64, stripExtension } from '../fileUploadUtils';
+import { UPLOAD_CONFIG_BY_TYPE, fileToBase64, stripExtension, validateUploadFile } from '../fileUploadUtils';
 import type { PrintDocumentSource } from '../print/printEngine';
 import { type ResizeHandleDir, SlideSurface, type TableMutateAction } from './SlideSurface';
 
@@ -85,6 +85,7 @@ interface SlideDeckPaneProps {
   onOpenPrintPreview?: (source: PrintDocumentSource) => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
   onOpenAiSelection?: (text: string, context: { slideIndex: number; elementId: string }) => void;
+  isActiveView?: boolean;
 }
 
 interface DeckTheme {
@@ -772,6 +773,7 @@ function SlideDeckPaneImpl({
   onOpenPrintPreview,
   onNotify,
   onOpenAiSelection,
+  isActiveView = true,
 }: SlideDeckPaneProps) {
   const model = useMemo(() => new SlidesYjsModel(ydoc), [ydoc]);
   const [slides, setSlides] = useState<SlidePageData[]>([]);
@@ -863,6 +865,7 @@ function SlideDeckPaneImpl({
   >(new Map());
   const activeResizeCleanupRef = useRef<(() => void) | null>(null);
   const activeRotateCleanupRef = useRef<(() => void) | null>(null);
+  const activeMarqueeCleanupRef = useRef<(() => void) | null>(null);
 
   const selectedElId = useMemo(() => {
     const first = selectedElIds.values().next();
@@ -970,6 +973,7 @@ function SlideDeckPaneImpl({
       window.removeEventListener('beforeunload', onGlobalFlush);
       activeResizeCleanupRef.current?.();
       activeRotateCleanupRef.current?.();
+      activeMarqueeCleanupRef.current?.();
       flushAllPendingText();
       slidesRoot.unobserveDeep(refresh);
       um.destroy();
@@ -1236,8 +1240,9 @@ function SlideDeckPaneImpl({
     [activeSlideId],
   );
 
-  // Full PowerPoint / Keynote keyboard shortcuts
+  // Full PowerPoint / Keynote keyboard shortcuts (strictly gated on isActiveView so hidden keep-alive PPT never intercepts File Drive keys!)
   useEffect(() => {
+    if (!isActiveView) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (document.querySelector('.modal-backdrop')) return;
       if (presenting) {
@@ -1532,6 +1537,7 @@ function SlideDeckPaneImpl({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    isActiveView,
     presenting,
     presentGridOpen,
     presentScreenMask,
@@ -1777,8 +1783,14 @@ function SlideDeckPaneImpl({
         setSnapGuides((prev) =>
           prev.x === cur.guideX && prev.y === cur.guideY ? prev : { x: cur.guideX, y: cur.guideY },
         );
-        setSpacingGuides(cur.spacing);
-        setLiveHud(cur.hud);
+        setSpacingGuides((prev) =>
+          prev.length === 0 && cur.spacing.length === 0 ? prev : cur.spacing,
+        );
+        setLiveHud((prev) =>
+          prev && cur.hud && prev.text === cur.hud.text && Math.abs(prev.x - cur.hud.x) < 2 && Math.abs(prev.y - cur.hud.y) < 2
+            ? prev
+            : cur.hud,
+        );
       });
     }
   }, []);
@@ -2098,6 +2110,7 @@ function SlideDeckPaneImpl({
       if (target.closest('.slide-el-node') || target.closest('.slide-rich-minibar')) return;
       const card = stageCardRef.current;
       if (!card) return;
+      activeMarqueeCleanupRef.current?.();
       const rect = card.getBoundingClientRect();
       const startX = (e.clientX - rect.left) / stageScale;
       const startY = (e.clientY - rect.top) / stageScale;
@@ -2118,11 +2131,16 @@ function SlideDeckPaneImpl({
         }
       };
 
-      const onUp = () => {
+      const cleanupMarquee = () => {
+        activeMarqueeCleanupRef.current = null;
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
-        window.removeEventListener('pointercancel', onUp);
+        window.removeEventListener('pointercancel', onCancel);
         setMarqueeBox(null);
+      };
+
+      const onUp = () => {
+        cleanupMarquee();
         if (moved) {
           suppressStageClickRef.current = true;
           window.setTimeout(() => {
@@ -2144,9 +2162,14 @@ function SlideDeckPaneImpl({
         }
       };
 
+      const onCancel = () => {
+        cleanupMarquee();
+      };
+
+      activeMarqueeCleanupRef.current = cleanupMarquee;
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
-      window.addEventListener('pointercancel', onUp);
+      window.addEventListener('pointercancel', onCancel);
     },
     [canEdit, presenting, activeSlide, stageScale, slideW, slideH],
   );
@@ -2332,6 +2355,27 @@ function SlideDeckPaneImpl({
         nextH = Math.round(el.h + rh);
       } else if (action === 'delRow' && nextRows.length > 1) {
         const delAt = rowIdx !== undefined && rowIdx < nextRows.length ? rowIdx : nextRows.length - 1;
+        // Guard & repair vertical rowSpans crossing the deleted row so the HTML table grid never corrupts
+        for (let r = 0; r < nextRows.length; r++) {
+          for (let c = 0; c < nextRows[r].length; c++) {
+            const cell = nextRows[r][c];
+            if (cell.rowSpan && cell.rowSpan > 1) {
+              if (r < delAt && r + cell.rowSpan > delAt) {
+                cell.rowSpan = cell.rowSpan - 1 > 1 ? cell.rowSpan - 1 : undefined;
+              } else if (r === delAt && delAt + 1 < nextRows.length) {
+                const below = nextRows[delAt + 1][c];
+                if (below) {
+                  below.hidden = undefined;
+                  below.text = cell.text;
+                  below.paragraphs = cell.paragraphs;
+                  below.bgColor = cell.bgColor ?? below.bgColor;
+                  below.colSpan = cell.colSpan;
+                  below.rowSpan = cell.rowSpan - 1 > 1 ? cell.rowSpan - 1 : undefined;
+                }
+              }
+            }
+          }
+        }
         const removedH = nextRowHeights[delAt] ?? 36;
         nextRows.splice(delAt, 1);
         nextRowHeights.splice(delAt, 1);
@@ -2357,6 +2401,27 @@ function SlideDeckPaneImpl({
         nextColWidths = Array.from({ length: nextRows[0].length }, () => newColW);
       } else if (action === 'delCol' && (nextRows[0]?.length ?? 0) > 1) {
         const delAt = colIdx !== undefined && colIdx < nextRows[0].length ? colIdx : nextRows[0].length - 1;
+        // Guard & repair horizontal colSpans crossing the deleted column
+        for (let r = 0; r < nextRows.length; r++) {
+          for (let c = 0; c < nextRows[r].length; c++) {
+            const cell = nextRows[r][c];
+            if (cell.colSpan && cell.colSpan > 1) {
+              if (c < delAt && c + cell.colSpan > delAt) {
+                cell.colSpan = cell.colSpan - 1 > 1 ? cell.colSpan - 1 : undefined;
+              } else if (c === delAt && delAt + 1 < nextRows[r].length) {
+                const right = nextRows[r][delAt + 1];
+                if (right) {
+                  right.hidden = undefined;
+                  right.text = cell.text;
+                  right.paragraphs = cell.paragraphs;
+                  right.bgColor = cell.bgColor ?? right.bgColor;
+                  right.rowSpan = cell.rowSpan;
+                  right.colSpan = cell.colSpan - 1 > 1 ? cell.colSpan - 1 : undefined;
+                }
+              }
+            }
+          }
+        }
         nextRows = nextRows.map((row) => row.filter((_, c) => c !== delAt));
         nextColWidths = nextColWidths.filter((_, c) => c !== delAt);
       } else if (action === 'toggleHeader' && nextRows.length > 0) {
@@ -2637,6 +2702,11 @@ function SlideDeckPaneImpl({
 
   const handleReplacePptFile = async (file: File) => {
     if (!canEdit) return;
+    const check = validateUploadFile(file, 'slide');
+    if (!check.ok) {
+      onNotify?.(check.error || '文件校验未通过', 'warning');
+      return;
+    }
     setImportingPpt(true);
     try {
       const base64 = await fileToBase64(file);
@@ -2647,7 +2717,11 @@ function SlideDeckPaneImpl({
         base64,
         stripExtension(file.name),
       );
-      onPptReplaced?.(`已高保真重新导入「${file.name}」（${res.importSummary}）`);
+      const warnSuffix =
+        res.importWarnings && res.importWarnings.length > 0
+          ? `（含 ${res.importWarnings.length} 项格式兼容提示）`
+          : '';
+      onPptReplaced?.(`已高保真重新导入「${file.name}」（${res.importSummary}）${warnSuffix}`);
     } catch (err) {
       onNotify?.(`导入 PPT 失败：${(err as Error).message}`, 'error');
     } finally {
@@ -3424,7 +3498,7 @@ function SlideDeckPaneImpl({
           <input
             ref={pptFileInputRef}
             type="file"
-            accept=".pptx"
+            accept={UPLOAD_CONFIG_BY_TYPE.slide.accept}
             style={{ display: 'none' }}
             onChange={(e) => {
               const f = e.target.files?.[0];
@@ -3478,7 +3552,11 @@ function SlideDeckPaneImpl({
         <div
           ref={thumbRailRef}
           className="slide-thumbnails"
-          onScroll={(e) => setThumbScrollTop(e.currentTarget.scrollTop)}
+          onScroll={(e) => {
+            const nextTop = e.currentTarget.scrollTop;
+            const quantized = Math.floor(nextTop / Math.max(1, thumbStride)) * thumbStride;
+            setThumbScrollTop((prev) => (prev === quantized ? prev : quantized));
+          }}
         >
           {virtualStart > 0 && (
             <div style={{ height: `${virtualStart * thumbStride}px`, flexShrink: 0 }} aria-hidden="true" />

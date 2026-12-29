@@ -830,6 +830,7 @@ export function StandalonePreviewPage() {
                 >
                   {resolved.previewType === 'doc' && (
                     <DocTipTapPane
+                      key={`preview-doc-${resolved.cacheId}`}
                       ydoc={officeModel.ydoc}
                       provider={officeModel.stubProvider}
                       docId={`preview-${resolved.cacheId}`}
@@ -843,6 +844,7 @@ export function StandalonePreviewPage() {
                   )}
                   {resolved.previewType === 'sheet' && (
                     <UniverSheetPane
+                      key={`preview-sheet-${resolved.cacheId}`}
                       ydoc={officeModel.ydoc}
                       docTitle={resolved.fileName}
                       role="viewer"
@@ -852,6 +854,7 @@ export function StandalonePreviewPage() {
                   )}
                   {resolved.previewType === 'slide' && (
                     <SlideDeckPane
+                      key={`preview-slide-${resolved.cacheId}`}
                       ydoc={officeModel.ydoc}
                       provider={officeModel.stubProvider}
                       docId={`preview-${resolved.cacheId}`}
@@ -865,6 +868,7 @@ export function StandalonePreviewPage() {
                   )}
                   {resolved.previewType === 'pdf' && (
                     <PdfAnnotatorPane
+                      key={`preview-pdf-${resolved.cacheId}`}
                       ydoc={officeModel.ydoc}
                       docId={`preview-${resolved.cacheId}`}
                       docTitle={resolved.fileName}

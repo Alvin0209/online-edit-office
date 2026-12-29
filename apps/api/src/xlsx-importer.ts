@@ -90,38 +90,72 @@ function findAllDesc(node: XmlNode | undefined, name: string, out: XmlNode[] = [
   return out;
 }
 
+function decodeOoxmlUnicodeEscapes(raw: string): string {
+  if (!raw || !raw.includes('_x')) return raw;
+  return raw.replace(/_x([0-9a-fA-F]{4})_/g, (_, hex: string) => {
+    const code = parseInt(hex, 16);
+    if (!Number.isFinite(code)) return _;
+    if (code === 0x000d) return '\r';
+    if (code === 0x000a) return '\n';
+    if (code === 0x0009) return '\t';
+    if (code >= 0x20) return String.fromCharCode(code);
+    return '';
+  });
+}
+
 function collectText(node: XmlNode | undefined): string {
   if (!node) return '';
+  if (node.name === 'rPh') return '';
   let out = node.text;
   for (const c of node.children) {
     out += collectText(c);
   }
-  return out;
+  return decodeOoxmlUnicodeEscapes(out);
+}
+
+function normalizeZipEntryPath(p: string): string {
+  let clean = p.replace(/\\/g, '/');
+  try {
+    clean = decodeURIComponent(clean);
+  } catch {
+    // keep raw if malformed percent-encoding
+  }
+  return clean.replace(/^\/+/, '');
 }
 
 async function readZipText(zip: JSZip, target: string): Promise<string | undefined> {
-  const normalized = target.replace(/^\/+/, '');
+  const normalized = normalizeZipEntryPath(target);
   const exact = zip.file(normalized);
   if (exact) return exact.async('text');
   const lower = normalized.toLowerCase();
-  const key = Object.keys(zip.files).find((k) => k.toLowerCase() === lower && !zip.files[k].dir);
+  const key = Object.keys(zip.files).find(
+    (k) => k.replace(/\\/g, '/').toLowerCase() === lower && !zip.files[k].dir,
+  );
   return key ? zip.file(key)!.async('text') : undefined;
 }
 
 async function readZipBuffer(zip: JSZip, target: string): Promise<Buffer | undefined> {
-  const normalized = target.replace(/^\/+/, '');
+  const normalized = normalizeZipEntryPath(target);
   const exact = zip.file(normalized);
   if (exact) return exact.async('nodebuffer');
   const lower = normalized.toLowerCase();
-  const key = Object.keys(zip.files).find((k) => k.toLowerCase() === lower && !zip.files[k].dir);
+  const key = Object.keys(zip.files).find(
+    (k) => k.replace(/\\/g, '/').toLowerCase() === lower && !zip.files[k].dir,
+  );
   return key ? zip.file(key)!.async('nodebuffer') : undefined;
 }
 
 function resolveZipRelPath(basePart: string, relTarget: string): string {
-  if (relTarget.startsWith('/')) return relTarget.replace(/^\/+/, '');
-  const parts = basePart.split('/');
+  let normTarget = relTarget.replace(/\\/g, '/');
+  try {
+    normTarget = decodeURIComponent(normTarget);
+  } catch {
+    // keep raw
+  }
+  if (normTarget.startsWith('/')) return normTarget.replace(/^\/+/, '');
+  const parts = basePart.replace(/\\/g, '/').split('/');
   parts.pop();
-  for (const seg of relTarget.split('/')) {
+  for (const seg of normTarget.split('/')) {
     if (!seg || seg === '.') continue;
     if (seg === '..') parts.pop();
     else parts.push(seg);
@@ -279,7 +313,11 @@ interface ThemePalette {
 function normalizeHex6(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   const c = raw.trim().replace(/^#/, '');
-  if (c.length === 8 && /^[0-9a-fA-F]{8}$/.test(c)) return c.slice(2).toUpperCase();
+  if (c.length === 8 && /^[0-9a-fA-F]{8}$/.test(c)) {
+    // 00xxxxxx (especially 00000000 emitted by WPS/POI for unset/transparent fill) must NOT become solid black!
+    if (c.slice(0, 2) === '00') return undefined;
+    return c.slice(2).toUpperCase();
+  }
   if (c.length === 6 && /^[0-9a-fA-F]{6}$/.test(c)) return c.toUpperCase();
   return undefined;
 }
@@ -478,6 +516,17 @@ const BUILTIN_NUM_FMTS: Record<number, string> = {
   20: 'h:mm',
   21: 'h:mm:ss',
   22: 'yyyy/mm/dd h:mm',
+  // East-Asian (CJK) built-in date/time formats used by Chinese Windows Excel & WPS
+  27: 'yyyy"年"m"月"',
+  28: 'm"月"d"日"',
+  29: 'm"月"d"日"',
+  30: 'm-d-yy',
+  31: 'yyyy"年"m"月"d"日"',
+  32: 'h"时"mm"分"',
+  33: 'h"时"mm"分"ss"秒"',
+  34: '上午/下午h"时"mm"分"',
+  35: '上午/下午h"时"mm"分"ss"秒"',
+  36: 'yyyy"年"m"月"',
   37: '#,##0 ;(#,##0)',
   38: '#,##0 ;[Red](#,##0)',
   39: '#,##0.00;(#,##0.00)',
@@ -491,6 +540,15 @@ const BUILTIN_NUM_FMTS: Record<number, string> = {
   47: 'mmss.0',
   48: '##0.0E+0',
   49: '@',
+  50: 'yyyy"年"m"月"',
+  51: 'm"月"d"日"',
+  52: 'yyyy"年"m"月"',
+  53: 'm"月"d"日"',
+  54: 'm"月"d"日"',
+  55: '上午/下午h"时"mm"分"',
+  56: '上午/下午h"时"mm"分"ss"秒"',
+  57: 'yyyy"年"m"月"',
+  58: 'm"月"d"日"',
 };
 
 function sanitizeNumFmt(code: string): string {
@@ -608,8 +666,12 @@ function parseFontNode(
     const uv = u.attrs.val;
     if (uv === 'none') {
       if (isDxf) out.ul = { s: 0 };
-    } else if (uv === 'double' || uv === 'doubleAccounting') {
-      out.ul = { s: 1, t: 2 };
+    } else if (uv === 'double') {
+      // @univerjs/core TextDecoration.DOUBLE = 10
+      out.ul = { s: 1, t: 10 };
+    } else if (uv === 'doubleAccounting') {
+      // @univerjs/core TextDecoration.DOUBLE_ACCOUNTING = 19
+      out.ul = { s: 1, t: 19 };
     } else {
       out.ul = { s: 1 };
     }
@@ -773,10 +835,9 @@ interface ParsedStyles {
 function looksLikeDateFormat(numFmtId: number, pattern: string | undefined): boolean {
   if (
     (numFmtId >= 14 && numFmtId <= 22) ||
+    (numFmtId >= 27 && numFmtId <= 36) ||
     (numFmtId >= 45 && numFmtId <= 47) ||
-    numFmtId === 27 ||
-    numFmtId === 30 ||
-    numFmtId === 36
+    (numFmtId >= 50 && numFmtId <= 58)
   ) {
     return true;
   }
@@ -912,7 +973,7 @@ function parseStylesXml(xml: string | undefined, theme: ThemePalette): ParsedSty
     if (flId >= 0 && fills[flId]) st.bg = { rgb: fills[flId]! };
     if (bId >= 0 && borders[bId]) st.bd = borders[bId];
     const fmt = numFmts.get(nfId);
-    if (fmt && fmt !== 'General' && fmt !== '@') st.n = { pattern: fmt };
+    if (fmt && fmt !== 'General') st.n = { pattern: fmt };
     const al = findChild(xf, 'alignment');
     if (al) st = mergeUniverStyle(st, parseAlignmentNode(al));
     return st;
@@ -941,20 +1002,34 @@ function parseStylesXml(xml: string | undefined, theme: ThemePalette): ParsedSty
       }
     }
     if (xf.attrs.fillId !== undefined && applyFill) {
-      const fl = fills[Number(xf.attrs.fillId)];
-      if (fl) {
-        st.bg = { rgb: fl };
-        hasExplicitFill = true;
+      const flId = Number(xf.attrs.fillId);
+      if (flId === 0) {
+        delete st.bg;
+      } else {
+        const fl = fills[flId];
+        if (fl) {
+          st.bg = { rgb: fl };
+          hasExplicitFill = true;
+        }
       }
     }
     if (xf.attrs.borderId !== undefined && applyBorder) {
-      const bd = borders[Number(xf.attrs.borderId)];
-      if (bd) st.bd = bd;
+      const bId = Number(xf.attrs.borderId);
+      if (bId === 0) {
+        delete st.bd;
+      } else {
+        const bd = borders[bId];
+        if (bd) st.bd = bd;
+      }
     }
     const nfId = Number(xf.attrs.numFmtId ?? 0);
     const fmt = numFmts.get(nfId);
-    if (applyNumFmt && nfId !== 0 && fmt && fmt !== 'General' && fmt !== '@') {
-      st.n = { pattern: fmt };
+    if (applyNumFmt) {
+      if (nfId === 0 || fmt === 'General') {
+        delete st.n;
+      } else if (fmt) {
+        st.n = { pattern: fmt };
+      }
     }
     const al = findChild(xf, 'alignment');
     if (al && applyAlign) {
@@ -984,7 +1059,7 @@ function parseStylesXml(xml: string | undefined, theme: ThemePalette): ParsedSty
     const nf = findChild(dxf, 'numFmt');
     if (nf?.attrs.formatCode) {
       const sanitized = sanitizeNumFmt(nf.attrs.formatCode);
-      if (sanitized !== 'General' && sanitized !== '@') st.n = { pattern: sanitized };
+      if (sanitized !== 'General') st.n = { pattern: sanitized };
     }
     const al = findChild(dxf, 'alignment');
     if (al) st = mergeUniverStyle(st, parseAlignmentNode(al));
@@ -1028,7 +1103,7 @@ function parseStylesXml(xml: string | undefined, theme: ThemePalette): ParsedSty
     customTableStyles,
     defaultFontName,
     defaultFontSize,
-    normalStyle: { ff: defaultFontName, fs: defaultFontSize, vt: 3 },
+    normalStyle: mergeUniverStyle({ ff: defaultFontName, fs: defaultFontSize, vt: 3 }, cellXfs[0]?.style ?? {}),
     mdw,
   };
 }
@@ -1436,19 +1511,97 @@ function shiftA1Formula(formula: string, dRow: number, dCol: number): string {
     }
     if (!inQuote && !inSingle) {
       const rest = formula.slice(i);
-      const m = rest.match(/^(\$?)([A-Z]{1,3})(\$?)(\d+)(?![A-Z0-9_(])/i);
       const prev = i > 0 ? formula[i - 1] : '';
-      if (m && !/[A-Za-z0-9_.]/.test(prev)) {
-        const colAbs = m[1] === '$';
-        const colIdx = colLettersToIndex(m[2].toUpperCase());
-        const rowAbs = m[3] === '$';
-        const rowNum = Number(m[4]);
-        if (colIdx <= 16_383 && rowNum >= 1 && rowNum <= 1_048_576) {
-          const newCol = colAbs ? colIdx : colIdx + dCol;
-          const newRow = rowAbs ? rowNum : rowNum + dRow;
-          if (newCol < 0 || newRow < 1) out += '#REF!';
-          else out += `${colAbs ? '$' : ''}${indexToColLetters(newCol)}${rowAbs ? '$' : ''}${newRow}`;
-          i += m[0].length;
+      if (!/[A-Za-z0-9_.]/.test(prev)) {
+        // 1. Standard A1 cell reference (negative lookahead includes `!` so sheet names like Q1!B2 NEVER shift!)
+        const m = rest.match(/^(\$?)([A-Z]{1,3})(\$?)(\d+)(?![A-Z0-9_(!])/i);
+        if (m) {
+          const colAbs = m[1] === '$';
+          const colIdx = colLettersToIndex(m[2].toUpperCase());
+          const rowAbs = m[3] === '$';
+          const rowNum = Number(m[4]);
+          if (colIdx <= 16_383 && rowNum >= 1 && rowNum <= 1_048_576) {
+            const newCol = colAbs ? colIdx : colIdx + dCol;
+            const newRow = rowAbs ? rowNum : rowNum + dRow;
+            if (newCol < 0 || newRow < 1) out += '#REF!';
+            else out += `${colAbs ? '$' : ''}${indexToColLetters(newCol)}${rowAbs ? '$' : ''}${newRow}`;
+            i += m[0].length;
+            continue;
+          }
+        }
+        // 2. Whole-column range reference (e.g., B:D or $B:D)
+        const colRange = rest.match(/^(\$?)([A-Z]{1,3}):(\$?)([A-Z]{1,3})(?![A-Z0-9_(!])/i);
+        if (colRange) {
+          const c1Abs = colRange[1] === '$';
+          const c1Idx = colLettersToIndex(colRange[2].toUpperCase());
+          const c2Abs = colRange[3] === '$';
+          const c2Idx = colLettersToIndex(colRange[4].toUpperCase());
+          if (c1Idx <= 16_383 && c2Idx <= 16_383) {
+            const n1 = c1Abs ? c1Idx : c1Idx + dCol;
+            const n2 = c2Abs ? c2Idx : c2Idx + dCol;
+            out +=
+              n1 < 0 || n2 < 0
+                ? '#REF!'
+                : `${c1Abs ? '$' : ''}${indexToColLetters(n1)}:${c2Abs ? '$' : ''}${indexToColLetters(n2)}`;
+            i += colRange[0].length;
+            continue;
+          }
+        }
+        // 3. Whole-row range reference (e.g., 2:5 or $2:5)
+        const rowRange = rest.match(/^(\$?)(\d+):(\$?)(\d+)(?![A-Z0-9_(!])/i);
+        if (rowRange) {
+          const r1Abs = rowRange[1] === '$';
+          const r1 = Number(rowRange[2]);
+          const r2Abs = rowRange[3] === '$';
+          const r2 = Number(rowRange[4]);
+          if (r1 >= 1 && r1 <= 1_048_576 && r2 >= 1 && r2 <= 1_048_576) {
+            const n1 = r1Abs ? r1 : r1 + dRow;
+            const n2 = r2Abs ? r2 : r2 + dRow;
+            out +=
+              n1 < 1 || n2 < 1
+                ? '#REF!'
+                : `${r1Abs ? '$' : ''}${n1}:${r2Abs ? '$' : ''}${n2}`;
+            i += rowRange[0].length;
+            continue;
+          }
+        }
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Strip Excel future-function prefixes (_xlfn., _xlws., _xlpm.) ONLY outside double-quoted string literals,
+ * and rewrite `_xlfn.SINGLE(` to implicit-intersection `@(` so Univer does not emit `#NAME?`.
+ */
+function normalizeExcelFormulaPrefixes(formula: string): string {
+  let out = '';
+  let inQuote = false;
+  let i = 0;
+  while (i < formula.length) {
+    const ch = formula[i];
+    if (ch === '"') {
+      inQuote = !inQuote;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (!inQuote) {
+      const rest = formula.slice(i);
+      const prev = i > 0 ? formula[i - 1] : '';
+      if (!/[A-Za-z0-9_.]/.test(prev)) {
+        const singleMatch = rest.match(/^_xlfn\.SINGLE\(/i);
+        if (singleMatch) {
+          out += '@(';
+          i += singleMatch[0].length;
+          continue;
+        }
+        const prefixMatch = rest.match(/^(?:_xlfn\._xlws\.|_xlfn\.|_xlws\.|_xlpm\.)/i);
+        if (prefixMatch) {
+          i += prefixMatch[0].length;
           continue;
         }
       }
@@ -1457,6 +1610,21 @@ function shiftA1Formula(formula: string, dRow: number, dCol: number): string {
     i++;
   }
   return out;
+}
+
+function isExternalWorkbookFormula(formula: string): boolean {
+  let inQuote = false;
+  for (let i = 0; i < formula.length; i++) {
+    const ch = formula[i];
+    if (ch === '"') {
+      inQuote = !inQuote;
+      continue;
+    }
+    if (!inQuote && ch === '[') {
+      if (/^\[\d+\][^\]!]+!/.test(formula.slice(i))) return true;
+    }
+  }
+  return false;
 }
 
 function unescapeStructCol(raw: string): string {
@@ -1471,8 +1639,7 @@ function translateStructuredReferences(
   tablesByLowerName: Map<string, ParsedTable>,
   sheetTables: ParsedTable[],
 ): string {
-  // Strip Excel future-function prefixes (_xlfn., _xlws., _xlpm.)
-  const cleaned = formula.replace(/\b(?:_xlfn\.|_xlws\.|_xlfn\._xlws\.)/gi, '');
+  const cleaned = normalizeExcelFormulaPrefixes(formula);
   if (!cleaned.includes('[')) return cleaned;
 
   const findImplicitTable = () =>
@@ -2666,7 +2833,7 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
 
   for (let i = 0; i < sheetNodes.length; i++) {
     const sn = sheetNodes[i];
-    const rId = sn.attrs.id ?? sn.attrs['r:id'] ?? '';
+    const rId = sn.attrs['r:id'] ?? sn.attrs.id ?? '';
     const rel = wbRels.get(rId);
     if (!rel || !rel.type.endsWith('/worksheet')) continue; // skip chartsheets/dialogsheets cleanly
     const sheetId = `sheet_${String(sheetEntries.length + 1).padStart(2, '0')}`;
@@ -2674,7 +2841,6 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
     const state = sn.attrs.state;
     const hidden = state === 'veryHidden' ? 2 : state === 'hidden' ? 1 : 0;
     const rels = await readRels(zip, rel.target);
-    const wsXml = await readZipText(zip, rel.target);
     const tables: ParsedTable[] = [];
     for (const sRel of rels.values()) {
       if (sRel.type.endsWith('/table')) {
@@ -2688,7 +2854,8 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
         }
       }
     }
-    sheetEntries.push({ index: i, sheetId, name, hidden, partPath: rel.target, rels, wsXml, tables });
+    // Load wsXml lazily per sheet inside the loop below to avoid holding all raw XML strings in RAM simultaneously
+    sheetEntries.push({ index: i, sheetId, name, hidden, partPath: rel.target, rels, tables });
     sheetNameToId.set(name.toLowerCase(), sheetId);
   }
 
@@ -2812,6 +2979,8 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
     rowCount: number;
     colCount: number;
     metaEntries: Array<[string, unknown]>;
+    rowData: Record<number, SheetRowData>;
+    columnData: Record<number, SheetColumnData>;
     cells: Array<{ r: number; c: number; cell: SheetCellData }>;
     merges: CellRange[];
   }
@@ -2821,13 +2990,16 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
     if (entry.hidden === 0 && !firstVisibleSheetId) firstVisibleSheetId = entry.sheetId;
     if (entry.index === activeTabIdx && entry.hidden === 0) activeSheetId = entry.sheetId;
 
-    if (!entry.wsXml) {
+    const wsXml = await readZipText(zip, entry.partPath);
+    if (!wsXml) {
       preparedSheets.push({
         sheetId: entry.sheetId,
         name: entry.name,
         rowCount: 100,
         colCount: 26,
         metaEntries: [['name', entry.name], ['hidden', entry.hidden]],
+        rowData: {},
+        columnData: {},
         cells: [],
         merges: [],
       });
@@ -2855,6 +3027,8 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
     //    consume minimal RAM and finish in a fraction of DOM-parse time!
     const rowData: Record<number, SheetRowData> = {};
     const sharedFormulas = new Map<string, { masterRow: number; masterCol: number; formula: string }>();
+    const pendingSharedSlaves: Array<{ r: number; c: number; si: string }> = [];
+    const arrayFormulaRanges: CellRange[] = [];
     const parsedCellMap = new Map<string, { r: number; c: number; cell: SheetCellData }>();
     const rowStyleByIdx = new Map<number, number>();
     let maxRow = 0;
@@ -2881,9 +3055,11 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
     let fBuf = '';
     let fType: string | undefined;
     let fSi: string | undefined;
+    let fRef: string | undefined;
     let inIs = false;
     let inIsR = false;
     let inIsT = false;
+    let inIsRPh = false;
     let isPlainBuf = '';
     let isRunBuf = '';
     let isRuns: RichRun[] = [];
@@ -2919,6 +3095,7 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       let formula: string | undefined;
       let isoDateFmt: string | undefined;
 
+      let deferredSharedSi: string | undefined;
       if (hasF) {
         let rawF = fBuf.trim();
         if (fType === 'shared' && fSi !== undefined) {
@@ -2928,40 +3105,54 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
             const master = sharedFormulas.get(fSi);
             if (master) {
               rawF = shiftA1Formula(master.formula, rIdx - master.masterRow, cIdx - master.masterCol);
+            } else {
+              // Out-of-order shared formula slave (WPS / Apache POI): resolve after sheetData finishes
+              deferredSharedSi = fSi;
             }
+          }
+        } else if (fType === 'array' && fRef) {
+          const ar = parseRangeRef(fRef);
+          if (ar && (ar.endRow > ar.startRow || ar.endCol > ar.startCol)) {
+            arrayFormulaRanges.push(ar);
           }
         }
         if (rawF) {
-          const rewritten = translateStructuredReferences(
-            rawF,
-            entry.sheetId,
-            rIdx,
-            cIdx,
-            allTablesByLowerName,
-            entry.tables,
-          );
-          formula = rewritten.startsWith('=') ? rewritten : `=${rewritten}`;
+          if (isExternalWorkbookFormula(rawF)) {
+            // Preserve cached value rather than storing broken `[1]Sheet!A1` external formula
+            formula = undefined;
+          } else {
+            const rewritten = translateStructuredReferences(
+              rawF,
+              entry.sheetId,
+              rIdx,
+              cIdx,
+              allTablesByLowerName,
+              entry.tables,
+            );
+            formula = rewritten.startsWith('=') ? rewritten : `=${rewritten}`;
+          }
         }
       }
 
       if (tAttr === 's' && hasV) {
         const ssItem = sharedStrings[Number(vBuf)];
         if (ssItem) {
-          v = ssItem.text;
-          richRuns = ssItem.runs;
+          v = decodeOoxmlUnicodeEscapes(ssItem.text);
+          richRuns = ssItem.runs?.map((rn) => ({ ...rn, text: decodeOoxmlUnicodeEscapes(rn.text) }));
           t = 1;
         }
       } else if (tAttr === 'inlineStr') {
         if (isHasRuns && isRuns.length > 0) {
-          const hasAnyRunStyle = isRuns.some((rn) => rn.ts && Object.keys(rn.ts).length > 0);
-          v = isRuns.map((rn) => rn.text).join('');
-          richRuns = hasAnyRunStyle ? isRuns : undefined;
+          const decodedRuns = isRuns.map((rn) => ({ ...rn, text: decodeOoxmlUnicodeEscapes(rn.text) }));
+          const hasAnyRunStyle = decodedRuns.some((rn) => rn.ts && Object.keys(rn.ts).length > 0);
+          v = decodedRuns.map((rn) => rn.text).join('');
+          richRuns = hasAnyRunStyle ? decodedRuns : undefined;
         } else {
-          v = isPlainBuf;
+          v = decodeOoxmlUnicodeEscapes(isPlainBuf);
         }
         t = 1;
       } else if (tAttr === 'str' && hasV) {
-        v = vBuf;
+        v = decodeOoxmlUnicodeEscapes(vBuf);
         t = 1;
       } else if (tAttr === 'b' && hasV) {
         v = vBuf === '1' || vBuf.toLowerCase() === 'true' ? 1 : 0;
@@ -2992,7 +3183,7 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
         }
       }
 
-      const hasContent = v !== undefined || formula !== undefined;
+      const hasContent = v !== undefined || formula !== undefined || deferredSharedSi !== undefined;
       let styleId: string | undefined;
       let effectiveStyleForRich: UniverStyle | undefined;
 
@@ -3056,6 +3247,9 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       if (styleId) cell.s = styleId;
 
       parsedCellMap.set(`${rIdx}:${cIdx}`, { r: rIdx, c: cIdx, cell });
+      if (deferredSharedSi !== undefined) {
+        pendingSharedSlaves.push({ r: rIdx, c: cIdx, si: deferredSharedSi });
+      }
       if (rIdx > maxRow) maxRow = rIdx;
       if (cIdx > maxCol) maxCol = cIdx;
     };
@@ -3093,11 +3287,16 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
         if (curRowIdx >= 0 && curRowIdx <= 200_000) {
           const rd: SheetRowData = {};
           const rawHt = tag.attributes.ht as string | undefined;
+          const rawCustomHeight = tag.attributes.customHeight as string | undefined;
+          const isExplicitCustomHeight = rawCustomHeight === '1' || rawCustomHeight === 'true';
           if (rawHt !== undefined) {
             const ht = Number(rawHt);
-            if (Number.isFinite(ht) && ht >= 0) {
+            if (Number.isFinite(ht) && ht === 0) {
+              rd.hd = 1;
+            } else if (Number.isFinite(ht) && ht > 0) {
               rd.h = Math.max(2, Math.min(800, Math.round((ht * 4) / 3)));
-              rd.ia = 0;
+              // Only lock ia: 0 when customHeight="1"; otherwise allow Univer auto-height for wrapped text!
+              rd.ia = isExplicitCustomHeight ? 0 : 1;
             }
           }
           const rawHidden = tag.attributes.hidden as string | undefined;
@@ -3132,9 +3331,11 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
         fBuf = '';
         fType = undefined;
         fSi = undefined;
+        fRef = undefined;
         inIs = false;
         inIsR = false;
         inIsT = false;
+        inIsRPh = false;
         isPlainBuf = '';
         isRunBuf = '';
         isRuns = [];
@@ -3150,19 +3351,22 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
         fBuf = '';
         fType = tag.attributes.t as string | undefined;
         fSi = tag.attributes.si as string | undefined;
+        fRef = tag.attributes.ref as string | undefined;
       } else if (inCell && name === 'is') {
         inIs = true;
-      } else if (inIs && name === 'r') {
+      } else if (inIs && name === 'rPh') {
+        inIsRPh = true;
+      } else if (inIs && !inIsRPh && name === 'r') {
         inIsR = true;
         isHasRuns = true;
         isRunBuf = '';
         isCurrentRPr = undefined;
-      } else if (inIsR && name === 'rPr') {
+      } else if (inIsR && !inIsRPh && name === 'rPr') {
         const node: XmlNode = { name: 'rPr', attrs: {}, children: [], text: '' };
         isCurrentRPr = node;
         isRPrStack = [node];
         isRPrDepth = 1;
-      } else if (inIs && name === 't') {
+      } else if (inIs && !inIsRPh && name === 't') {
         inIsT = true;
       }
     });
@@ -3211,8 +3415,9 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       }
       if (name === 'v') inV = false;
       else if (name === 'f') inF = false;
-      else if (inIs && name === 't') inIsT = false;
-      else if (inIsR && name === 'r') {
+      else if (inIs && name === 'rPh') inIsRPh = false;
+      else if (inIs && !inIsRPh && name === 't') inIsT = false;
+      else if (inIsR && !inIsRPh && name === 'r') {
         inIsR = false;
         isRuns.push({
           text: isRunBuf,
@@ -3220,8 +3425,10 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
         });
         isRunBuf = '';
         isCurrentRPr = undefined;
-      } else if (inIs && name === 'is') inIs = false;
-      else if (inCell && name === 'c' && sheetDataDepth === 3) {
+      } else if (inIs && name === 'is') {
+        inIs = false;
+        inIsRPh = false;
+      } else if (inCell && name === 'c' && sheetDataDepth === 3) {
         emitStreamedCell();
         inCell = false;
       } else if (name === 'row' && sheetDataDepth === 2) {
@@ -3236,7 +3443,47 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
     wsParser.on('error', () => {
       // Ignore minor non-fatal quirks in third-party ERP/WPS spreadsheets
     });
-    wsParser.write(entry.wsXml).close();
+    wsParser.write(wsXml).close();
+
+    // Post-sheetData pass 1: resolve out-of-order shared formula slaves whose master appeared later in XML
+    if (pendingSharedSlaves.length > 0) {
+      for (const slave of pendingSharedSlaves) {
+        const master = sharedFormulas.get(slave.si);
+        if (!master) continue;
+        const shifted = shiftA1Formula(master.formula, slave.r - master.masterRow, slave.c - master.masterCol);
+        if (!shifted || isExternalWorkbookFormula(shifted)) continue;
+        const rewritten = translateStructuredReferences(
+          shifted,
+          entry.sheetId,
+          slave.r,
+          slave.c,
+          allTablesByLowerName,
+          entry.tables,
+        );
+        const rec = parsedCellMap.get(`${slave.r}:${slave.c}`);
+        if (rec) {
+          rec.cell.f = rewritten.startsWith('=') ? rewritten : `=${rewritten}`;
+          delete rec.cell.p;
+        }
+      }
+    }
+
+    // Post-sheetData pass 2: prevent static cached spill cells inside array formula ranges from triggering #SPILL!
+    for (const ar of arrayFormulaRanges) {
+      const rEnd = Math.min(ar.endRow, ar.startRow + 2000);
+      const cEnd = Math.min(ar.endCol, ar.startCol + 200);
+      for (let r = ar.startRow; r <= rEnd; r++) {
+        for (let c = ar.startCol; c <= cEnd; c++) {
+          if (r === ar.startRow && c === ar.startCol) continue;
+          const spillRec = parsedCellMap.get(`${r}:${c}`);
+          if (spillRec && !spillRec.cell.f) {
+            delete spillRec.cell.v;
+            delete spillRec.cell.t;
+            delete spillRec.cell.p;
+          }
+        }
+      }
+    }
 
     const wsNode = findChild(wsRoot, 'worksheet') ?? wsRoot;
 
@@ -3266,13 +3513,15 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
     if (pane && (pane.attrs.state === 'frozen' || pane.attrs.state === 'frozenSplit')) {
       const xSplit = Math.max(0, Math.round(Number(pane.attrs.xSplit ?? 0)));
       const ySplit = Math.max(0, Math.round(Number(pane.attrs.ySplit ?? 0)));
-      const topLeft = pane.attrs.topLeftCell ? parseCellRef(pane.attrs.topLeftCell) : null;
+      const viewTopLeft = view?.attrs.topLeftCell ? parseCellRef(view.attrs.topLeftCell) : null;
       if (xSplit > 0 || ySplit > 0) {
+        // Univer computes top-left visible frozen cell as (startRow - ySplit, startColumn - xSplit).
+        // Never use scrolled pane@topLeftCell here, or rows 1..N vanish permanently above the freeze line!
         freeze = {
           xSplit,
           ySplit,
-          startRow: topLeft ? Math.max(ySplit, topLeft.row) : ySplit,
-          startColumn: topLeft ? Math.max(xSplit, topLeft.col) : xSplit,
+          startRow: (viewTopLeft?.row ?? 0) + ySplit,
+          startColumn: (viewTopLeft?.col ?? 0) + xSplit,
         };
       }
     }
@@ -3290,12 +3539,14 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       Math.min(120, Math.round(((Number.isFinite(rawDefRowH) && rawDefRowH > 0 ? rawDefRowH : 15) * 4) / 3)),
     );
 
-    // 4. Dimension & tables & merges
+    // 4. Dimension (bounded strictly so whole-column A1:J1048576 formatting NEVER allocates 1M Y.Array rows!)
     const dimRef = findChild(wsNode, 'dimension')?.attrs.ref;
     const dimRange = dimRef ? parseRangeRef(dimRef) : null;
     if (dimRange) {
-      if (dimRange.endRow > maxRow) maxRow = dimRange.endRow;
-      if (dimRange.endCol > maxCol) maxCol = dimRange.endCol;
+      const safeDimRow = Math.min(dimRange.endRow, Math.max(maxRow + 20, 100), 200_000);
+      const safeDimCol = Math.min(dimRange.endCol, Math.max(maxCol + 6, 26), 2_000);
+      if (safeDimRow > maxRow) maxRow = safeDimRow;
+      if (safeDimCol > maxCol) maxCol = safeDimCol;
     }
 
     const merges: CellRange[] = [];
@@ -3338,11 +3589,13 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
     for (const hl of findChildren(findChild(wsNode, 'hyperlinks'), 'hyperlink')) {
       const hr = hl.attrs.ref ? parseRangeRef(hl.attrs.ref) : null;
       if (!hr) continue;
-      const rId = hl.attrs.id ?? hl.attrs['r:id'];
+      const rId = hl.attrs['r:id'] ?? hl.attrs.id;
       const rel = rId ? entry.rels.get(rId) : undefined;
       let url = rel?.external ? rel.target : '';
       const location = hl.attrs.location;
-      if (!url && location) {
+      if (url && location && !url.includes('#')) {
+        url = `${url}#${location}`;
+      } else if (!url && location) {
         const bang = location.indexOf('!');
         if (bang >= 0) {
           const targetSheet = location.slice(0, bang).replace(/^'|'$/g, '').replace(/''/g, "'");
@@ -3403,13 +3656,53 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       }
     }
 
-    // 6. AutoFilter (worksheet-level or first table with explicit <autoFilter>)
+    // 6. AutoFilter (worksheet-level or first table with explicit <autoFilter>, including <filterColumn> criteria!)
     const wsAf = findChild(wsNode, 'autoFilter');
     let afRange = wsAf?.attrs.ref ? (parseRangeRef(wsAf.attrs.ref) ?? undefined) : undefined;
     if (!afRange) {
       afRange = entry.tables.find((t) => t.autoFilterRef)?.autoFilterRef;
     }
     if (afRange) {
+      const filterColumns: Array<Record<string, unknown>> = [];
+      if (wsAf) {
+        for (const fc of findChildren(wsAf, 'filterColumn')) {
+          const colId = Number(fc.attrs.colId);
+          if (!Number.isFinite(colId) || colId < 0) continue;
+          const filtersNode = findChild(fc, 'filters');
+          const customFiltersNode = findChild(fc, 'customFilters');
+          if (filtersNode) {
+            const vals = findChildren(filtersNode, 'filter')
+              .map((f) => f.attrs.val)
+              .filter((v): v is string => v !== undefined);
+            const blank = filtersNode.attrs.blank === '1' || filtersNode.attrs.blank === 'true';
+            if (vals.length > 0 || blank) {
+              filterColumns.push({
+                colId,
+                filters: {
+                  ...(vals.length > 0 ? { filters: vals } : {}),
+                  ...(blank ? { blank: true } : {}),
+                },
+              });
+            }
+          } else if (customFiltersNode) {
+            const cFilters = findChildren(customFiltersNode, 'customFilter')
+              .map((cf) => ({
+                val: cf.attrs.val ?? '',
+                ...(cf.attrs.operator ? { operator: cf.attrs.operator } : {}),
+              }))
+              .slice(0, 2);
+            if (cFilters.length > 0) {
+              filterColumns.push({
+                colId,
+                customFilters: {
+                  and: customFiltersNode.attrs.and === '1' ? 1 : undefined,
+                  customFilters: cFilters,
+                },
+              });
+            }
+          }
+        }
+      }
       filterResource[entry.sheetId] = {
         ref: {
           startRow: afRange.startRow,
@@ -3417,6 +3710,7 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
           startColumn: afRange.startCol,
           endColumn: afRange.endCol,
         },
+        ...(filterColumns.length > 0 ? { filterColumns } : {}),
       };
     }
 
@@ -3808,8 +4102,7 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       metaEntries.push(['rowHeader', { width: 46, hidden: 1 }]);
       metaEntries.push(['columnHeader', { height: 20, hidden: 1 }]);
     }
-    if (Object.keys(columnData).length > 0) metaEntries.push(['columnData', columnData]);
-    if (Object.keys(rowData).length > 0) metaEntries.push(['rowData', rowData]);
+    // Store rowData / columnData inside CRDT logical-ID rowMeta / colMeta below so row/col edits never drift!
     if (freeze) metaEntries.push(['freeze', freeze]);
     if (backgroundImage) metaEntries.push(['backgroundImage', backgroundImage]);
     if (printOptionsNode) metaEntries.push(['printOptions', { ...printOptionsNode.attrs }]);
@@ -3826,9 +4119,11 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
     preparedSheets.push({
       sheetId: entry.sheetId,
       name: entry.name,
-      rowCount: maxRow + 1,
-      colCount: maxCol + 1,
+      rowCount: Math.min(200_000, maxRow + 1),
+      colCount: Math.min(2_000, maxCol + 1),
       metaEntries,
+      rowData,
+      columnData,
       cells: cellsList,
       merges,
     });
@@ -3842,6 +4137,8 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
       rowCount: 100,
       colCount: 26,
       metaEntries: [['name', '工作表1']],
+      rowData: {},
+      columnData: {},
       cells: [],
       merges: [],
     });
@@ -3916,11 +4213,22 @@ export async function populateSheetYDocFromXlsxHighFidelity(params: {
         }
       });
 
+      const rowMeta = new Y.Map<SheetRowData>();
+      for (const [rKey, rVal] of Object.entries(ps.rowData)) {
+        const rId = rowIds[Number(rKey)];
+        if (rId && rVal && Object.keys(rVal).length > 0) rowMeta.set(rId, rVal);
+      }
+      const colMeta = new Y.Map<SheetColumnData>();
+      for (const [cKey, cVal] of Object.entries(ps.columnData)) {
+        const cId = colIds[Number(cKey)];
+        if (cId && cVal && Object.keys(cVal).length > 0) colMeta.set(cId, cVal);
+      }
+
       sheet.set('meta', meta);
       sheet.set('rowOrder', rowOrder);
       sheet.set('colOrder', colOrder);
-      sheet.set('rowMeta', new Y.Map());
-      sheet.set('colMeta', new Y.Map());
+      sheet.set('rowMeta', rowMeta);
+      sheet.set('colMeta', colMeta);
       sheet.set('cells', cells);
       sheet.set('mergeData', mergeMap);
       sheetsMap.set(ps.sheetId, sheet);

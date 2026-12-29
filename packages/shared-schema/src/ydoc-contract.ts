@@ -45,7 +45,7 @@ export function initializeUnifiedYDoc(doc: Y.Doc, opts: InitYDocOptions): void {
       const fragment = doc.getXmlFragment(YDOC_ROOTS.PROSEMIRROR);
       if (fragment.length === 0) {
         const heading = new Y.XmlElement('heading');
-        heading.setAttribute('level', '1');
+        heading.setAttribute('level', 1 as unknown as string);
         heading.insert(0, [new Y.XmlText(opts.title)]);
 
         const paragraph = new Y.XmlElement('paragraph');

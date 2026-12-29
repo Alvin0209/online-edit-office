@@ -194,7 +194,8 @@ export function App() {
   );
   const [demoResetKey, setDemoResetKey] = useState(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [driveLoading, setDriveLoading] = useState(true);
+  const [docOpening, setDocOpening] = useState(false);
   const [backendError, setBackendError] = useState<string | null>(null);
   const [folderAclTarget, setFolderAclTarget] = useState<OrgNodeDto | null>(null);
   const [docAclTarget, setDocAclTarget] = useState<{
@@ -256,19 +257,59 @@ export function App() {
   const driveStageRef = useRef<HTMLDivElement | null>(null);
   const workspaceStageRef = useRef<HTMLDivElement | null>(null);
 
-  const pushToast = useCallback((message: string, tone: ToastTone = 'info', durationMs = 3800) => {
-    const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
-    if (durationMs > 0) {
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, durationMs);
-    }
+  const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  useEffect(() => {
+    return () => {
+      for (const timer of toastTimersRef.current.values()) clearTimeout(timer);
+      toastTimersRef.current.clear();
+    };
   }, []);
 
   const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+    const t = toastTimersRef.current.get(id);
+    if (t) {
+      clearTimeout(t);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
+
+  const pushToast = useCallback(
+    (message: string, tone: ToastTone = 'info', durationMs = 3800) => {
+      const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      let activeId = id;
+      setToasts((prev) => {
+        const dup = prev.find((item) => item.message === message && item.tone === tone);
+        if (dup) {
+          activeId = dup.id;
+          return prev;
+        }
+        const trimmed = prev.slice(-3);
+        // Clean up timer for any evicted toast
+        for (const item of prev) {
+          if (!trimmed.includes(item)) {
+            const oldTimer = toastTimersRef.current.get(item.id);
+            if (oldTimer) {
+              clearTimeout(oldTimer);
+              toastTimersRef.current.delete(item.id);
+            }
+          }
+        }
+        return [...trimmed, { id, message, tone }];
+      });
+      const existingTimer = toastTimersRef.current.get(activeId);
+      if (existingTimer) clearTimeout(existingTimer);
+      if (durationMs > 0) {
+        const timer = setTimeout(() => {
+          toastTimersRef.current.delete(activeId);
+          setToasts((prev) => prev.filter((t) => t.id !== activeId));
+        }, durationMs);
+        toastTimersRef.current.set(activeId, timer);
+      }
+    },
+    [],
+  );
 
   const setGlobalBanner = useCallback(
     (msg: string | null) => {
@@ -584,6 +625,7 @@ export function App() {
         includeSubtree: targetSubtree,
       });
       setDocs(res.documents);
+      setDriveLoading(false);
       return res.documents;
     },
     [scope, filterTab, searchQuery, selectedOrg, includeSubtree],
@@ -607,16 +649,23 @@ export function App() {
   );
 
   const openSeqRef = useRef(0);
+  const inFlightOpenKeyRef = useRef<string | null>(null);
   const openDocument = useCallback(
     async (uid: string, docId: string, opts?: { skipHistory?: boolean; enterWorkspace?: boolean }) => {
+      const openKey = `${uid}:${docId}`;
+      if (inFlightOpenKeyRef.current === openKey) {
+        if (opts?.enterWorkspace) setViewMode('workspace');
+        return;
+      }
       if (selectedDocRef.current && selectedDocRef.current !== docId) {
         window.dispatchEvent(new CustomEvent('office:flush-pending'));
       }
       const seq = ++openSeqRef.current;
+      inFlightOpenKeyRef.current = openKey;
       if (opts?.enterWorkspace) {
         setViewMode('workspace');
       }
-      setLoading(true);
+      setDocOpening(true);
       try {
         const session = await api.openDoc(uid, docId);
         if (seq !== openSeqRef.current) return;
@@ -645,7 +694,8 @@ export function App() {
         }
       } finally {
         if (seq === openSeqRef.current) {
-          setLoading(false);
+          inFlightOpenKeyRef.current = null;
+          setDocOpening(false);
         }
       }
     },
@@ -838,6 +888,7 @@ export function App() {
   const handleCreateSubmit = async (payload: {
     title: string;
     docType: DocType;
+    file?: File;
     fileName?: string;
     fileBase64?: string;
     templateId?: string;
@@ -845,7 +896,13 @@ export function App() {
   }) => {
     setCreating(true);
     try {
-      const created = await api.createDoc(currentUserId, payload);
+      const created = payload.file
+        ? await api.importDocumentFile(currentUserId, payload.file, {
+            title: payload.title,
+            docType: payload.docType,
+            parentFolderId: payload.parentFolderId ?? null,
+          })
+        : await api.createDoc(currentUserId, payload);
       setCreateModalType(null);
       setCreateDefaultFolderOverride(undefined);
       setExcelTemplatesOpen(false);
@@ -857,10 +914,14 @@ export function App() {
       setSelectedOrg(nextOrg);
       await refreshSidebarAll(currentUserId, { scope: 'active', filter: 'all', q: '', org: nextOrg });
       await openDocument(currentUserId, created.id, { enterWorkspace: true });
+      const warnSuffix =
+        created.importWarnings && created.importWarnings.length > 0
+          ? `（含 ${created.importWarnings.length} 条兼容性提示）`
+          : '';
       setGlobalBanner(
         created.importSummary
-          ? `已创建${DOC_TYPE_LABELS[created.docType]}「${created.title}」（${created.importSummary}）`
-          : `已创建${DOC_TYPE_LABELS[created.docType]}「${created.title}」`,
+          ? `已创建${DOC_TYPE_LABELS[created.docType]}「${created.title}」（${created.importSummary}）${warnSuffix}`
+          : `已创建${DOC_TYPE_LABELS[created.docType]}「${created.title}」${warnSuffix}`,
       );
     } catch (err) {
       setGlobalBanner(`创建失败：${(err as Error).message}`);
@@ -1187,6 +1248,7 @@ export function App() {
   const handleBatchDeleteDocs = async (targetDocs: DocListItem[]) => {
     if (targetDocs.length === 0) return;
     let deletedCount = 0;
+    const failedTitles: string[] = [];
     for (const d of targetDocs) {
       try {
         await api.deleteDoc(currentUserId, d.id);
@@ -1195,13 +1257,21 @@ export function App() {
           setActiveSession(null);
           setSelectedDocId(null);
         }
-      } catch (err) {
-        pushToast(`删除「${d.title}」失败：${(err as Error).message}`, 'error');
+      } catch {
+        failedTitles.push(d.title);
       }
     }
     if (deletedCount > 0) {
       await refreshSidebarAll(currentUserId);
       pushToast(`已将 ${deletedCount} 份文档移入回收站`, 'warning');
+    }
+    if (failedTitles.length > 0) {
+      pushToast(
+        failedTitles.length === 1
+          ? `删除「${failedTitles[0]}」失败，请检查文档权限`
+          : `有 ${failedTitles.length} 份文档删除失败（如「${failedTitles[0]}」等），请检查权限`,
+        'error',
+      );
     }
   };
 
@@ -1511,7 +1581,7 @@ export function App() {
               activeEditorDocId={activeEditorDoc?.id ?? null}
               isDraggingInternalDoc={Boolean(draggingDocIds && draggingDocIds.length > 0)}
               onDraggingDocsChange={setDraggingDocIds}
-              loading={loading}
+              loading={driveLoading}
               backendError={backendError}
               onOpenDoc={(docId) =>
                 void openDocument(currentUserId, docId, { enterWorkspace: true })
@@ -1564,6 +1634,9 @@ export function App() {
             aria-hidden={viewMode !== 'workspace'}
           >
             <main className="main-stage">
+              {docOpening && activeSession && (
+                <div className="doc-opening-bar" role="progressbar" aria-label="正在切换文档" />
+              )}
               {backendError && !activeSession ? (
                 <div className="empty-stage backend-offline-stage" role="alert">
                   <div className="fatal-error-icon">
@@ -1590,7 +1663,7 @@ export function App() {
                     </a>
                   </div>
                 </div>
-              ) : loading && !activeSession ? (
+              ) : docOpening && !activeSession ? (
                 <div className="editor-skeleton-stage">
                   <div className="skeleton-bar skeleton-toolbar" />
                   <div className="skeleton-paper">

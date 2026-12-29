@@ -13,23 +13,23 @@ export const UPLOAD_CONFIG_BY_TYPE: Record<
   }
 > = {
   doc: {
-    accept: '.docx,.md,.markdown,.txt,.html,.htm',
-    exts: ['.docx', '.md', '.markdown', '.txt', '.html', '.htm'],
-    label: '上传本地 Word 文档（可选，支持 .docx / .md / .txt / .html）',
+    accept: '.docx,.docm,.dotx,.dotm,.md,.markdown,.txt,.html,.htm',
+    exts: ['.docx', '.docm', '.dotx', '.dotm', '.md', '.markdown', '.txt', '.html', '.htm'],
+    label: '上传本地 Word 文档（可选，支持 .docx / .docm / .dotx / .md / .txt / .html）',
     buttonText: '选择本地 Word 文件',
     emptyHint: '未选择文件（将创建默认协同 Word 文档，也可直接拖拽文件到此）',
   },
   sheet: {
-    accept: '.xlsx,.csv,.tsv',
-    exts: ['.xlsx', '.csv', '.tsv'],
-    label: '上传本地 Excel 表格（可选，支持 .xlsx / .csv / .tsv）',
+    accept: '.xlsx,.xlsm,.xltx,.xltm,.csv,.tsv',
+    exts: ['.xlsx', '.xlsm', '.xltx', '.xltm', '.csv', '.tsv'],
+    label: '上传本地 Excel 表格（可选，支持 .xlsx / .xlsm / .xltx / .csv / .tsv）',
     buttonText: '选择本地 Excel 文件',
     emptyHint: '未选择文件（将创建含示例公式的 Excel 表格，也可直接拖拽文件到此）',
   },
   slide: {
-    accept: '.pptx',
-    exts: ['.pptx'],
-    label: '上传本地 PPT 演示（可选，支持 .pptx）',
+    accept: '.pptx,.pptm,.potx,.potm',
+    exts: ['.pptx', '.pptm', '.potx', '.potm'],
+    label: '上传本地 PPT 演示（可选，支持 .pptx / .pptm / .potx）',
     buttonText: '选择本地 PPT 文件',
     emptyHint: '未选择文件（将创建双页协同示例 PPT，也可直接拖拽文件到此）',
   },
@@ -43,26 +43,56 @@ export const UPLOAD_CONFIG_BY_TYPE: Record<
 };
 
 export const ALL_SUPPORTED_ACCEPT =
-  '.docx,.md,.markdown,.txt,.html,.htm,.xlsx,.csv,.tsv,.pptx,.pdf,application/pdf';
+  '.docx,.docm,.dotx,.dotm,.md,.markdown,.txt,.html,.htm,.xlsx,.xlsm,.xltx,.xltm,.csv,.tsv,.pptx,.pptm,.potx,.potm,.pdf,application/pdf';
 
 const LEGACY_HINTS: Record<string, string> = {
   '.doc': '.docx',
   '.xls': '.xlsx',
   '.ppt': '.pptx',
+  '.wps': '.docx',
+  '.et': '.xlsx',
+  '.dps': '.pptx',
+  '.rtf': '.docx',
+  '.odt': '.docx',
+  '.ods': '.xlsx',
+  '.odp': '.pptx',
+  '.pages': '.docx',
+  '.numbers': '.xlsx',
+  '.key': '.pptx',
 };
 
 const EXT_TO_TYPE: Record<string, DocType> = {
   '.docx': 'doc',
+  '.docm': 'doc',
+  '.dotx': 'doc',
+  '.dotm': 'doc',
   '.md': 'doc',
   '.markdown': 'doc',
   '.txt': 'doc',
   '.html': 'doc',
   '.htm': 'doc',
   '.xlsx': 'sheet',
+  '.xlsm': 'sheet',
+  '.xltx': 'sheet',
+  '.xltm': 'sheet',
   '.csv': 'sheet',
   '.tsv': 'sheet',
   '.pptx': 'slide',
+  '.pptm': 'slide',
+  '.potx': 'slide',
+  '.potm': 'slide',
   '.pdf': 'pdf',
+};
+
+export type UploadValidationResult =
+  | { ok: true; docType: DocType }
+  | { ok: false; error: string };
+
+const DOC_TYPE_DISPLAY: Record<DocType, string> = {
+  doc: 'Word 文档（.docx/.docm/.dotx/.md/.txt/.html）',
+  sheet: 'Excel 表格（.xlsx/.xlsm/.xltx/.csv/.tsv）',
+  slide: 'PPT 演示（.pptx/.pptm/.potx）',
+  pdf: 'PDF 文档（.pdf）',
 };
 
 export function getExtension(fileName: string): string {
@@ -82,17 +112,43 @@ export function detectClientFileType(
   if (LEGACY_HINTS[ext]) {
     return {
       ok: false,
-      error: `暂不支持旧版 ${ext} 格式，请先另存为 ${LEGACY_HINTS[ext]} 后上传`,
+      error: `暂不支持 ${ext} 格式，请在 Word / WPS / Office 中另存为 ${LEGACY_HINTS[ext]} 后再上传`,
     };
   }
   const docType = EXT_TO_TYPE[ext];
   if (!docType) {
     return {
       ok: false,
-      error: `不支持的格式（${ext || '无后缀'}），仅支持 Word/Excel/PPT/PDF`,
+      error: `不支持的文件格式（${ext || '无后缀'}），支持 Word / Excel / PPT / PDF 及 CSV / Markdown / HTML`,
     };
   }
   return { ok: true, docType };
+}
+
+export function validateUploadFile(file: File, expectedType?: DocType): UploadValidationResult {
+  if (!file || !file.name) {
+    return { ok: false, error: '未检测到有效文件' };
+  }
+  if (file.size <= 0) {
+    return { ok: false, error: `文件「${file.name}」为空文件（0 字节），无法解析导入` };
+  }
+  if (file.size > MAX_UPLOAD_BYTES) {
+    return {
+      ok: false,
+      error: `文件「${file.name}」大小 ${formatFileSize(file.size)} 超过 ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))}MB 上限`,
+    };
+  }
+  const detected = detectClientFileType(file.name);
+  if (!detected.ok) {
+    return { ok: false, error: detected.error };
+  }
+  if (expectedType && detected.docType !== expectedType) {
+    return {
+      ok: false,
+      error: `文件类型不匹配：当前仅支持导入 ${DOC_TYPE_DISPLAY[expectedType]}`,
+    };
+  }
+  return { ok: true, docType: detected.docType };
 }
 
 export function formatFileSize(bytes: number): string {

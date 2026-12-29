@@ -68,7 +68,7 @@ import { api } from '../api';
 import { pdfSelectionAnchor, type PdfSelectionAnchor } from '../aiSelection';
 import type { PrintDocumentSource } from '../print/printEngine';
 import { IS_DEMO_MODE, loadDemoAssetBytes } from '../demo/localDemoBackend';
-import { fileToBase64 } from '../fileUploadUtils';
+import { fileToBase64, validateUploadFile } from '../fileUploadUtils';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -98,6 +98,8 @@ interface PdfAnnotatorPaneProps {
   onOpenPrintPreview?: (source: PrintDocumentSource) => void;
   onOpenAiSelection?: (text: string, anchor: PdfSelectionAnchor) => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
+  /** Keep-alive stage visibility flag: when false, global window shortcuts stay inactive. */
+  isActiveView?: boolean;
 }
 
 type ToolMode = 'select' | 'highlight' | 'ink' | 'note' | 'erase';
@@ -171,6 +173,7 @@ const EMPTY_ANNOTATIONS: PdfAnnotationData[] = [];
 const EMPTY_SEARCH_MATCHES: SearchMatch[] = [];
 
 const MAX_CANVAS_PIXELS = 16_777_216; // 4096 x 4096 GPU-safe cap
+const MAX_CANVAS_DIM = 8192; // Safe per-axis WebGL/2D canvas ceiling across Chromium/Safari
 const BITMAP_CACHE_MAX_PAGES = 16;
 const BITMAP_CACHE_MAX_PIXELS = 64_000_000;
 const MIN_SCALE = 0.35;
@@ -345,15 +348,17 @@ function computeHiDpiParams(
   const safeH = Math.max(1, Math.floor(cssH));
   const rawDpr = Math.min(window.devicePixelRatio || 1, maxDpr);
   const area = safeW * safeH;
-  const boundedDpr =
+  const areaLimitedDpr =
     area * rawDpr * rawDpr > MAX_CANVAS_PIXELS
-      ? Math.max(1, Math.sqrt(MAX_CANVAS_PIXELS / Math.max(1, area)))
+      ? Math.sqrt(MAX_CANVAS_PIXELS / Math.max(1, area))
       : rawDpr;
-  const dpr = Math.max(1, Number(boundedDpr.toFixed(3)));
+  const dimLimitedDpr = Math.min(MAX_CANVAS_DIM / safeW, MAX_CANVAS_DIM / safeH);
+  // Allow DPR < 1 for gigantic CAD/A0 engineering sheets so canvas allocation never exceeds GPU limits
+  const dpr = Math.max(0.15, Number(Math.min(areaLimitedDpr, dimLimitedDpr).toFixed(3)));
   return {
     dpr,
-    pixelW: Math.max(1, Math.floor(safeW * dpr)),
-    pixelH: Math.max(1, Math.floor(safeH * dpr)),
+    pixelW: Math.max(1, Math.min(MAX_CANVAS_DIM, Math.floor(safeW * dpr))),
+    pixelH: Math.max(1, Math.min(MAX_CANVAS_DIM, Math.floor(safeH * dpr))),
   };
 }
 
@@ -650,18 +655,19 @@ const PdfThumbItem = memo(function PdfThumbItem({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [visible, setVisible] = useState(pageNumber <= 6);
 
-  // Aspect-exact CSS thumbnail box dimensions
+  // Aspect-exact CSS thumbnail box dimensions (capped height <= 220px for ultra-tall scroll/receipt pages)
   const boxDims = useMemo(() => {
     const rotated = rotation % 180 !== 0;
     const natW = Math.max(1, rotated ? metric.height : metric.width);
     const natH = Math.max(1, rotated ? metric.width : metric.height);
     const ratio = natH / natW;
     if (ratio >= 1) {
-      const w = Math.min(128, Math.round(THUMB_MAX_DIM / Math.max(1, ratio * 0.82)));
-      return { width: Math.max(88, w), height: Math.max(64, Math.round(Math.max(88, w) * ratio)) };
+      const h = Math.min(220, Math.max(64, Math.round(Math.min(128, THUMB_MAX_DIM / Math.max(1, ratio * 0.82)) * ratio)));
+      const w = Math.max(48, Math.min(128, Math.round(h / ratio)));
+      return { width: w, height: h };
     }
     const w = 136;
-    return { width: w, height: Math.max(64, Math.round(w * ratio)) };
+    return { width: w, height: Math.max(48, Math.min(220, Math.round(w * ratio))) };
   }, [metric.width, metric.height, rotation]);
 
   useEffect(() => {
@@ -1163,6 +1169,8 @@ const PdfPageView = memo(function PdfPageView({
   );
   const [textSelMenu, setTextSelMenu] = useState<ReturnType<typeof readPdfTextSelection>>(null);
   const [textLayerReadyRev, setTextLayerReadyRev] = useState(0);
+  const [pageRenderError, setPageRenderError] = useState<string | null>(null);
+  const [pageRetryNonce, setPageRetryNonce] = useState(0);
 
   const textLayerInstanceRef = useRef<{
     tl: pdfjsLib.TextLayer;
@@ -1220,6 +1228,10 @@ const PdfPageView = memo(function PdfPageView({
   // Cleanup on full unmount
   useEffect(() => {
     return () => {
+      if (drawStateRef.current?.rafId !== null && drawStateRef.current?.rafId !== undefined) {
+        cancelAnimationFrame(drawStateRef.current.rafId);
+      }
+      drawStateRef.current = null;
       if (textLayerInstanceRef.current) {
         textLayerInstanceRef.current.tl.cancel();
         textLayerInstanceRef.current = null;
@@ -1235,6 +1247,7 @@ const PdfPageView = memo(function PdfPageView({
   // Double-Buffered HiDPI Canvas + Parallel Streaming TextLayer + Native Links
   useEffect(() => {
     if (!inWindow) return;
+    setPageRenderError(null);
     const ac = new AbortController();
     let renderTask: pdfjsLib.RenderTask | null = null;
     let startedNewTextLayer: pdfjsLib.TextLayer | null = null;
@@ -1425,6 +1438,7 @@ const PdfPageView = memo(function PdfPageView({
               const visCtx = visCanvas.getContext('2d', { alpha: false });
               visCtx?.drawImage(offscreen, 0, 0);
             }
+            setPageRenderError(null);
 
             // Store reusable ImageBitmap in document-scoped LRU cache
             if (typeof createImageBitmap === 'function') {
@@ -1442,13 +1456,21 @@ const PdfPageView = memo(function PdfPageView({
                 }
               } catch {}
             }
+          } catch (renderErr: any) {
+            if (!ac.signal.aborted && renderErr?.name !== 'RenderingCancelledException') {
+              setPageRenderError(renderErr?.message || `第 ${pageNumber} 页渲染失败`);
+            }
           } finally {
             offscreen.width = 0;
             offscreen.height = 0;
           }
         });
       })
-      .catch(() => {});
+      .catch((pageErr: any) => {
+        if (!ac.signal.aborted) {
+          setPageRenderError(pageErr?.message || `第 ${pageNumber} 页加载失败`);
+        }
+      });
 
     return () => {
       ac.abort();
@@ -1470,6 +1492,7 @@ const PdfPageView = memo(function PdfPageView({
     pageRenderQueue,
     activePageRef,
     onReportMetric,
+    pageRetryNonce,
   ]);
 
   // Exact per-match cross-span search highlighting (CSS Custom Highlight API + graceful fallback)
@@ -1749,6 +1772,36 @@ const PdfPageView = memo(function PdfPageView({
       {inWindow ? (
         <>
           <canvas ref={canvasRef} className="pdf-base-canvas" />
+          {pageRenderError && (
+            <div
+              className="pdf-page-render-error"
+              style={{
+                position: 'absolute',
+                inset: 0,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 8,
+                background: 'rgba(248, 250, 252, 0.92)',
+                color: '#334155',
+                zIndex: 8,
+                padding: 16,
+                textAlign: 'center',
+              }}
+            >
+              <AlertTriangle size={22} color="#DC2626" />
+              <div style={{ fontSize: 13, fontWeight: 600 }}>第 {pageNumber} 页渲染异常</div>
+              <div style={{ fontSize: 12, color: '#64748B', maxWidth: 280 }}>{pageRenderError}</div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setPageRetryNonce((n) => n + 1)}
+              >
+                重试渲染本页
+              </button>
+            </div>
+          )}
 
           {/* Native PDF.js transparent TextLayer (pdfjs-dist@6.5.438 contract) */}
           <div
@@ -2198,6 +2251,7 @@ function PdfAnnotatorPaneImpl({
   onOpenPrintPreview,
   onOpenAiSelection,
   onNotify,
+  isActiveView = true,
 }: PdfAnnotatorPaneProps) {
   const pdfModel = useMemo(() => new PdfYjsModel(ydoc), [ydoc]);
   const openAiSelection = !IS_DEMO_MODE && canAnnotate ? onOpenAiSelection : undefined;
@@ -2227,7 +2281,9 @@ function PdfAnnotatorPaneImpl({
   const [viewMode, setViewMode] = useState<'continuous' | 'single'>('continuous');
   const [invertReading, setInvertReading] = useState(false);
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(
+    () => (typeof window !== 'undefined' ? window.innerWidth >= 1360 : true),
+  );
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>('thumbs');
   const [outline, setOutline] = useState<PdfOutlineItem[]>([]);
   const [basePageSize, setBasePageSize] = useState<PageIntrinsicMetric>({
@@ -2291,6 +2347,7 @@ function PdfAnnotatorPaneImpl({
   const thumbObserverCallbacksRef = useRef<Map<Element, (inView: boolean) => void>>(new Map());
 
   const zoomCommitTimerRef = useRef<number | null>(null);
+  const printCleanupsRef = useRef<Set<() => void>>(new Set());
   const pendingZoomAnchorRef = useRef<{
     contentX: number;
     contentY: number;
@@ -2325,11 +2382,17 @@ function PdfAnnotatorPaneImpl({
     return () => window.removeEventListener('mousedown', onPointerDown);
   }, [exportMenuOpen]);
 
-  // Dispose LRU ImageBitmap cache & CSS Highlights on unmount
+  // Dispose LRU ImageBitmap cache, print iframes & CSS Highlights on unmount
   useEffect(() => {
     return () => {
       bitmapCacheRef.current.clear();
       if (zoomCommitTimerRef.current !== null) window.clearTimeout(zoomCommitTimerRef.current);
+      for (const fn of printCleanupsRef.current) {
+        try {
+          fn();
+        } catch {}
+      }
+      printCleanupsRef.current.clear();
       const hl = getCssHighlights();
       hl?.delete('pdf-search');
       hl?.delete('pdf-search-active');
@@ -2405,7 +2468,10 @@ function PdfAnnotatorPaneImpl({
     };
   }, []);
 
-  // Report per-page true intrinsic metric only when different from stored value
+  // Report per-page true intrinsic metric only when different from stored value, compensating scrollTop for mixed-aspect pages
+  const rotationRef = useRef(rotation);
+  rotationRef.current = rotation;
+
   const handleReportMetric = useCallback((pNum: number, metric: PageIntrinsicMetric) => {
     setPageMetrics((prev) => {
       const existing = prev.get(pNum);
@@ -2425,6 +2491,22 @@ function PdfAnnotatorPaneImpl({
         metric.rotate === def.rotate
       ) {
         return prev;
+      }
+      // If a page above the current scroll position changes height, compensate scrollTop so view stays anchored
+      const stage = stageRef.current;
+      if (stage && pNum < pageNumberRef.current) {
+        const prevM = existing ?? def;
+        const rot90 = rotationRef.current % 180 !== 0;
+        const oldH = Math.floor((rot90 ? prevM.width : prevM.height) * visualScaleRef.current);
+        const newH = Math.floor((rot90 ? metric.width : metric.height) * visualScaleRef.current);
+        const deltaH = newH - oldH;
+        if (Math.abs(deltaH) >= 2 && stage.scrollTop > 0) {
+          requestAnimationFrame(() => {
+            if (stageRef.current) {
+              stageRef.current.scrollTop = Math.max(0, stageRef.current.scrollTop + deltaH);
+            }
+          });
+        }
       }
       const next = new Map(prev);
       next.set(pNum, metric);
@@ -2480,7 +2562,13 @@ function PdfAnnotatorPaneImpl({
 
   const effectivePdfUrl = pdfUrlOverride || (baseAssetId ? `/api/assets/${baseAssetId}` : null);
 
-  // Load PDF with true progressive 206 Range streaming + offline CJK CMaps/StandardFonts/WASM
+  // Reset cached unlock password when switching to a different PDF asset/URL
+  useEffect(() => {
+    setPdfPassword(undefined);
+    setPasswordInput('');
+  }, [baseAssetId, pdfUrlOverride]);
+
+  // Load PDF with true progressive 206 Range streaming + offline CJK CMaps/StandardFonts/WASM/ICCs
   useEffect(() => {
     if (!effectivePdfUrl && !baseAssetId) {
       setLoadState('error');
@@ -2501,12 +2589,18 @@ function PdfAnnotatorPaneImpl({
     setLoadProgress(0);
     setLoadError(null);
 
-    const assetBase = `${import.meta.env.BASE_URL.replace(/\/?$/, '/')}pdfjs-assets/`;
+    const assetBase = new URL(
+      'pdfjs-assets/',
+      new URL(import.meta.env.BASE_URL || '/', window.location.href),
+    ).toString();
     const commonPdfOpts = {
       cMapUrl: `${assetBase}cmaps/`,
       cMapPacked: true,
       standardFontDataUrl: `${assetBase}standard_fonts/`,
       wasmUrl: `${assetBase}wasm/`,
+      iccUrl: `${assetBase}iccs/`,
+      useSystemFonts: true,
+      canvasMaxAreaInBytes: MAX_CANVAS_PIXELS * 4,
       enableHWA: true,
       password: pdfPassword,
     };
@@ -2551,6 +2645,12 @@ function PdfAnnotatorPaneImpl({
       const doc = await activeTask.promise;
       loadedDoc = doc;
       if (cancelled) return;
+      if (!doc.numPages || doc.numPages < 1) {
+        setLoadState('error');
+        setLoadProgress(null);
+        setLoadError('该 PDF 文档不包含任何可渲染页面（0 页），请确认原文件完整无损。');
+        return;
+      }
       setPdfProxy(doc);
       setLoadState('ready');
       setLoadProgress(null);
@@ -2570,7 +2670,7 @@ function PdfAnnotatorPaneImpl({
           setBasePageSize(metric1);
           const stageW = stageRef.current?.clientWidth ?? 0;
           if (stageW > 120 && metric1.width > 0) {
-            const fitted = clampScale(Math.max(0.65, Math.min(1.2, (stageW - 64) / metric1.width)));
+            const fitted = clampScale(Math.max(MIN_SCALE, Math.min(1.2, (stageW - 64) / metric1.width)));
             setVisualScale(fitted);
             setCommittedScale(fitted);
           }
@@ -2979,8 +3079,14 @@ function PdfAnnotatorPaneImpl({
     return () => stage.removeEventListener('wheel', onWheel);
   }, []);
 
-  // Space + Drag Hand Pan handlers
+  // Space + Drag Hand Pan handlers (strictly gated on isActiveView!)
   useEffect(() => {
+    if (!isActiveView) {
+      setIsSpacePanning(false);
+      setIsDraggingPan(false);
+      panDragRef.current = null;
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Space' && !e.repeat && !isTyping(e.target)) {
         if (e.target instanceof Element && e.target.closest('button, a, [role="button"]')) return;
@@ -3009,7 +3115,7 @@ function PdfAnnotatorPaneImpl({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, []);
+  }, [isActiveView]);
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isSpacePanning || !stageRef.current) return;
@@ -3189,7 +3295,18 @@ function PdfAnnotatorPaneImpl({
       ]);
 
       const baseBytes = await getPdfBytesForExport();
-      const outDoc = await PDFDocument.load(baseBytes, { ignoreEncryption: true });
+      let outDoc: Awaited<ReturnType<typeof PDFDocument.load>>;
+      try {
+        outDoc = await PDFDocument.load(baseBytes);
+      } catch (loadErr: any) {
+        const msg = String(loadErr?.message ?? '');
+        if (/encrypt/i.test(msg)) {
+          throw new Error(
+            '该 PDF 受密码或安全权限加密保护，暂不支持写入批注或展平导出；请选择「无批注原始 PDF」下载原件。',
+          );
+        }
+        throw loadErr;
+      }
       const pages = outDoc.getPages();
       const allAnns = pdfModel.listAnnotations();
 
@@ -3213,7 +3330,7 @@ function PdfAnnotatorPaneImpl({
             const pdfRects = ann.rects.map((r) =>
               normalizedRectToPdfPointsWithBox(r, cropBox, intrinsicRot),
             );
-            const merged = mergeMarkupRectsToQuadPoints(pdfRects);
+            const merged = mergeMarkupRectsToQuadPoints(pdfRects, intrinsicRot);
             if (!merged) continue;
             appendNativePdfAnnotation(pg, {
               kind: ann.type,
@@ -3302,14 +3419,18 @@ function PdfAnnotatorPaneImpl({
               });
             }
           } else if (ann.type === 'underline' || ann.type === 'strikeout') {
-            const ratioFromBottom = ann.type === 'strikeout' ? 0.48 : 0.08;
+            // Compute start/end in upright normalized space so /Rotate 90/180/270 draws along the text baseline
+            const yNormRatio = ann.type === 'strikeout' ? 0.52 : 0.92;
             for (const r of ann.rects) {
+              const yNorm = r.y + r.h * yNormRatio;
+              const p1 = normalizedPointToPdfPointWithBox([r.x, yNorm], cropBox, intrinsicRot);
+              const p2 = normalizedPointToPdfPointWithBox([r.x + r.w, yNorm], cropBox, intrinsicRot);
               const pt = normalizedRectToPdfPointsWithBox(r, cropBox, intrinsicRot);
-              const lineY = pt.y + pt.height * ratioFromBottom;
+              const visualH = intrinsicRot % 180 === 0 ? pt.height : pt.width;
               pg.drawLine({
-                start: { x: pt.x, y: lineY },
-                end: { x: pt.x + pt.width, y: lineY },
-                thickness: Math.max(1, Math.min(2.4, pt.height * 0.1)),
+                start: { x: p1[0], y: p1[1] },
+                end: { x: p2[0], y: p2[1] },
+                thickness: Math.max(1, Math.min(2.4, visualH * 0.1)),
                 color: pdfColor,
                 opacity: ann.style.opacity,
               });
@@ -3351,16 +3472,32 @@ function PdfAnnotatorPaneImpl({
             );
             if (png) {
               const img = await outDoc.embedPng(png.bytes);
-              const drawW = ann.type === 'stamp' ? Math.max(pt.width, png.widthPt) : png.widthPt;
-              const drawH = ann.type === 'stamp' ? Math.max(pt.height, png.heightPt) : png.heightPt;
-              const topY = pt.y + pt.height;
-              const drawX = Math.max(cropBox.x + 4, Math.min(cropBox.x + cropBox.width - drawW - 4, pt.x));
-              const drawY = Math.max(cropBox.y + 4, topY - drawH);
+              const visualW = intrinsicRot % 180 === 0 ? pt.width : pt.height;
+              const visualH = intrinsicRot % 180 === 0 ? pt.height : pt.width;
+              const drawW = ann.type === 'stamp' ? Math.max(visualW, png.widthPt) : png.widthPt;
+              const drawH = ann.type === 'stamp' ? Math.max(visualH, png.heightPt) : png.heightPt;
+              let drawX: number;
+              let drawY: number;
+              if (intrinsicRot === 90) {
+                drawX = Math.max(cropBox.x + drawH + 4, Math.min(cropBox.x + cropBox.width - 4, pt.x + drawH));
+                drawY = Math.max(cropBox.y + 4, Math.min(cropBox.y + cropBox.height - drawW - 4, pt.y));
+              } else if (intrinsicRot === 180) {
+                drawX = Math.max(cropBox.x + drawW + 4, Math.min(cropBox.x + cropBox.width - 4, pt.x + pt.width));
+                drawY = Math.max(cropBox.y + drawH + 4, Math.min(cropBox.y + cropBox.height - 4, pt.y + drawH));
+              } else if (intrinsicRot === 270) {
+                drawX = Math.max(cropBox.x + 4, Math.min(cropBox.x + cropBox.width - drawH - 4, pt.x + pt.width - drawH));
+                drawY = Math.max(cropBox.y + drawW + 4, Math.min(cropBox.y + cropBox.height - 4, pt.y + pt.height));
+              } else {
+                const topY = pt.y + pt.height;
+                drawX = Math.max(cropBox.x + 4, Math.min(cropBox.x + cropBox.width - drawW - 4, pt.x));
+                drawY = Math.max(cropBox.y + 4, topY - drawH);
+              }
               pg.drawImage(img, {
                 x: drawX,
                 y: drawY,
                 width: drawW,
                 height: drawH,
+                rotate: intrinsicRot ? degrees(intrinsicRot) : undefined,
                 opacity: ann.style.opacity,
               });
             }
@@ -3371,7 +3508,7 @@ function PdfAnnotatorPaneImpl({
       if (rotation !== 0) {
         for (const pg of pages) {
           const currentAngle = pg.getRotation().angle || 0;
-          pg.setRotation(degrees((currentAngle + rotation) % 360));
+          pg.setRotation(degrees(normalizePdfRotation(currentAngle + rotation)));
         }
       }
 
@@ -3480,10 +3617,15 @@ function PdfAnnotatorPaneImpl({
       iframe.style.border = '0';
       iframe.style.visibility = 'hidden';
 
+      let timerId: number | null = null;
       const cleanup = () => {
+        if (timerId !== null) window.clearTimeout(timerId);
+        timerId = null;
+        printCleanupsRef.current.delete(cleanup);
         if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
         URL.revokeObjectURL(blobUrl);
       };
+      printCleanupsRef.current.add(cleanup);
 
       iframe.onload = () => {
         try {
@@ -3492,7 +3634,7 @@ function PdfAnnotatorPaneImpl({
         } catch {
           window.print();
         }
-        window.setTimeout(cleanup, 60_000);
+        timerId = window.setTimeout(cleanup, 60_000);
       };
       iframe.src = blobUrl;
       document.body.appendChild(iframe);
@@ -3514,8 +3656,9 @@ function PdfAnnotatorPaneImpl({
     onNotify,
   ]);
 
-  // Desktop PDF reader keyboard shortcuts
+  // Desktop PDF reader keyboard shortcuts (strictly gated on isActiveView!)
   useEffect(() => {
+    if (!isActiveView) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (document.querySelector('.modal-backdrop')) return;
       const mod = e.ctrlKey || e.metaKey;
@@ -3603,6 +3746,7 @@ function PdfAnnotatorPaneImpl({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    isActiveView,
     numPages,
     pageNumber,
     viewMode,
@@ -3630,6 +3774,11 @@ function PdfAnnotatorPaneImpl({
   );
 
   const handleUploadLocalPdf = async (file: File) => {
+    const check = validateUploadFile(file, 'pdf');
+    if (!check.ok) {
+      onNotify?.(check.error, 'warning');
+      return;
+    }
     setUploading(true);
     try {
       const b64 = await fileToBase64(file);
@@ -4309,6 +4458,7 @@ function PdfAnnotatorPaneImpl({
                   }}
                 >
                   <input
+                    autoFocus
                     type="password"
                     className="text-input"
                     placeholder="请输入 PDF 打开密码"

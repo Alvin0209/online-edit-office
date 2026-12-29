@@ -26,7 +26,11 @@ import {
   sha256Hex,
 } from '@online-office/shared-schema/node';
 import { config } from './config.js';
-import { populateYDocFromUploadedFile } from './file-importer.js';
+import {
+  guessMimeTypeForFileName,
+  populateYDocFromUploadedFile,
+  stripBase64DataUrlPrefix,
+} from './file-importer.js';
 
 export const DEFAULT_WORKSPACE_ID = '00000000-0000-4000-8000-000000000001';
 
@@ -850,6 +854,7 @@ export async function createDocumentWithInitialSnapshot(params: {
   pdfBase64?: string;
   fileName?: string;
   fileBase64?: string;
+  fileBuffer?: Buffer;
   templateId?: string;
   parentFolderId?: string | null;
   folderAclEntries?: Array<{ userId: string; role: DocRole }>;
@@ -869,42 +874,16 @@ export async function createDocumentWithInitialSnapshot(params: {
   let baseAssetByteSize = 0;
 
   const rawBase64 = params.fileBase64 ?? (params.docType === 'pdf' ? params.pdfBase64 : undefined);
-  const uploadedBuffer = rawBase64 ? Buffer.from(rawBase64, 'base64') : null;
+  const uploadedBuffer = params.fileBuffer
+    ? params.fileBuffer
+    : rawBase64 !== undefined
+      ? Buffer.from(stripBase64DataUrlPrefix(rawBase64), 'base64')
+      : null;
 
-  if (params.docType === 'pdf') {
-    let pdfBuf: Buffer;
-    if (uploadedBuffer) {
-      const head = uploadedBuffer.subarray(0, 1024).toString('latin1');
-      if (!head.includes('%PDF-')) {
-        throw Object.assign(new Error('上传的文件不是有效的 PDF 文档'), { statusCode: 400 });
-      }
-      pdfBuf = uploadedBuffer;
-    } else {
-      pdfBuf = await generateStarterPdfBuffer();
-    }
-    const stored = await storeAssetBlob({
-      buffer: pdfBuf,
-      mimeType: 'application/pdf',
-      creatorId: params.creatorId,
-    });
-    baseAssetId = stored.id;
-    baseAssetSha256 = stored.sha256;
-    baseAssetByteSize = stored.byteSize;
-  } else if (uploadedBuffer && (params.docType === 'slide' || params.docType === 'doc' || params.docType === 'sheet')) {
-    const mimeByType: Record<string, string> = {
-      slide: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-      doc: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      sheet: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    };
-    const stored = await storeAssetBlob({
-      buffer: uploadedBuffer,
-      mimeType: mimeByType[params.docType] ?? 'application/octet-stream',
-      creatorId: params.creatorId,
-    });
-    baseAssetId = stored.id;
-    baseAssetSha256 = stored.sha256;
-    baseAssetByteSize = stored.byteSize;
-  }
+  const resolvedFileName =
+    params.fileName ||
+    `${params.title}.${params.docType === 'doc' ? 'docx' : params.docType === 'sheet' ? 'xlsx' : params.docType === 'slide' ? 'pptx' : 'pdf'}`;
+  const sourceMimeType = guessMimeTypeForFileName(resolvedFileName, params.docType);
 
   const ydoc = new Y.Doc();
   let importSummary: string | undefined;
@@ -912,15 +891,14 @@ export async function createDocumentWithInitialSnapshot(params: {
   let initialLabel = '初始版本';
   try {
     if (uploadedBuffer) {
+      // Validate & parse into Y.Doc BEFORE uploading source blob to S3 so bad files never leak orphan assets!
       const stats = await populateYDocFromUploadedFile({
         ydoc,
         docId,
         docType: params.docType,
         title: params.title,
-        fileName: params.fileName || `${params.title}.${params.docType === 'doc' ? 'docx' : params.docType === 'sheet' ? 'xlsx' : params.docType === 'slide' ? 'pptx' : 'pdf'}`,
+        fileName: resolvedFileName,
         fileBuffer: uploadedBuffer,
-        baseAssetId,
-        baseAssetSha256,
         storeMediaAsset: async ({ buffer, mimeType }) => {
           const saved = await storeAssetBlob({
             buffer,
@@ -933,6 +911,42 @@ export async function createDocumentWithInitialSnapshot(params: {
       importSummary = stats.summary;
       importWarnings = stats.warnings;
       if (params.fileName) initialLabel = `本地导入：${params.fileName}`;
+
+      const stored = await storeAssetBlob({
+        buffer: uploadedBuffer,
+        mimeType: sourceMimeType,
+        creatorId: params.creatorId,
+        meta: { fileName: resolvedFileName },
+      });
+      baseAssetId = stored.id;
+      baseAssetSha256 = stored.sha256;
+      baseAssetByteSize = stored.byteSize;
+      if (params.docType === 'pdf') {
+        ydoc.transact(() => {
+          const meta = ydoc.getMap<unknown>(YDOC_ROOTS.META);
+          meta.set('baseAssetId', baseAssetId);
+          meta.set('baseAssetSha256', baseAssetSha256);
+        }, 'system-init');
+      }
+    } else if (params.docType === 'pdf') {
+      const pdfBuf = await generateStarterPdfBuffer();
+      const stored = await storeAssetBlob({
+        buffer: pdfBuf,
+        mimeType: 'application/pdf',
+        creatorId: params.creatorId,
+        meta: { fileName: `${params.title}.pdf` },
+      });
+      baseAssetId = stored.id;
+      baseAssetSha256 = stored.sha256;
+      baseAssetByteSize = stored.byteSize;
+      initializeUnifiedYDoc(ydoc, {
+        docId,
+        docType: 'pdf',
+        title: params.title,
+        docEpoch: 1,
+        baseAssetId,
+        baseAssetSha256,
+      });
     } else if (params.docType === 'sheet' && params.templateId) {
       const tpl = populateYDocFromExcelTemplate({
         ydoc,
@@ -963,14 +977,7 @@ export async function createDocumentWithInitialSnapshot(params: {
         ydoc.getMap(YDOC_ROOTS.ASSETS).set(baseAssetId!, {
           assetId: baseAssetId,
           sha256: baseAssetSha256,
-          mimeType:
-            params.docType === 'pdf'
-              ? 'application/pdf'
-              : params.docType === 'slide'
-                ? 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
-                : params.docType === 'doc'
-                  ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-                  : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          mimeType: sourceMimeType,
           byteSize: baseAssetByteSize,
           refType: params.docType === 'pdf' ? 'pdf_base' : `${params.docType}_source`,
         });
@@ -1226,14 +1233,8 @@ async function replaceOfficeDocumentFromFile(params: {
     throw Object.assign(new Error(`未找到对应的 ${params.typeLabel} 文档`), { statusCode: 404 });
   }
 
-  // Upload source blob & parse OOXML BEFORE opening the DB transaction or freezing the room
-  const storedSource = await storeAssetBlob({
-    buffer: params.fileBuffer,
-    mimeType: params.mimeType,
-    creatorId: params.actorId,
-    meta: { fileName: params.fileName },
-  });
-
+  // Parse & validate OOXML BEFORE storing source blob or opening the DB transaction so bad files never leak S3 objects
+  const actualMimeType = guessMimeTypeForFileName(params.fileName, params.expectedDocType);
   const nextTitlePreview = params.title?.trim() || preCheck.rows[0].title;
   const ydoc = new Y.Doc({ gc: true });
   let importSummary = '';
@@ -1257,6 +1258,13 @@ async function replaceOfficeDocumentFromFile(params: {
     });
     importSummary = stats.summary;
     importWarnings = stats.warnings;
+
+    const storedSource = await storeAssetBlob({
+      buffer: params.fileBuffer,
+      mimeType: actualMimeType,
+      creatorId: params.actorId,
+      meta: { fileName: params.fileName },
+    });
 
     await callCollabInternal(`/internal/docs/${params.docId}/flush`, {
       freeze: true,
@@ -1296,7 +1304,7 @@ async function replaceOfficeDocumentFromFile(params: {
         ydoc.getMap(YDOC_ROOTS.ASSETS).set(storedSource.id, {
           assetId: storedSource.id,
           sha256: storedSource.sha256,
-          mimeType: params.mimeType,
+          mimeType: actualMimeType,
           byteSize: storedSource.byteSize,
           refType: params.refType,
         });

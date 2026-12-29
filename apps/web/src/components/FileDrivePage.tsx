@@ -7,7 +7,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import type { DocType, OrgNodeDto } from '@online-office/shared-schema';
+import type { DocType, ImportWarning, OrgNodeDto } from '@online-office/shared-schema';
 import {
   AlertCircle,
   AlertTriangle,
@@ -57,11 +57,9 @@ import {
 import { type DocListItem, api } from '../api';
 import {
   ALL_SUPPORTED_ACCEPT,
-  MAX_UPLOAD_BYTES,
-  detectClientFileType,
-  fileToBase64,
   formatFileSize,
   stripExtension,
+  validateUploadFile,
 } from '../fileUploadUtils';
 import { ROLE_LABELS, formatRelativeTime } from '../i18n';
 import { ContextMenu, type ContextMenuItem } from './ContextMenu';
@@ -86,14 +84,16 @@ export type DriveFilterTab = 'all' | 'starred' | DocType;
 
 interface DriveUploadTask {
   id: string;
-  file: File;
+  file: File | null;
   fileName: string;
   fileSize: number;
   docType: DocType | null;
   targetFolderId: string | null;
   targetFolderName: string;
   status: 'queued' | 'uploading' | 'success' | 'error';
+  progressPct?: number;
   message?: string;
+  warnings?: ImportWarning[];
   createdDocId?: string;
   createdTitle?: string;
 }
@@ -552,6 +552,13 @@ export const FileDrivePage = forwardRef<FileDrivePageHandle, FileDrivePageProps>
     // Non-Blocking 3-Way Concurrent Upload Queue Scheduler
     // ============================================================================
     const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const bgBatchToastRef = useRef<{
+      count: number;
+      lastTitle: string;
+      folderName: string;
+      timer: ReturnType<typeof setTimeout> | null;
+    }>({ count: 0, lastTitle: '', folderName: '', timer: null });
+
     const scheduleRefreshAfterUpload = useCallback(() => {
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
       refreshTimerRef.current = setTimeout(() => {
@@ -564,42 +571,87 @@ export const FileDrivePage = forwardRef<FileDrivePageHandle, FileDrivePageProps>
       return () => {
         if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
         if (rejectedTimerRef.current) clearTimeout(rejectedTimerRef.current);
+        if (bgBatchToastRef.current.timer) clearTimeout(bgBatchToastRef.current.timer);
       };
     }, []);
+
+    const notifyBackgroundUploadSuccess = useCallback(
+      (title: string, folderName: string) => {
+        const acc = bgBatchToastRef.current;
+        acc.count += 1;
+        acc.lastTitle = title;
+        acc.folderName = folderName;
+        if (acc.timer) clearTimeout(acc.timer);
+        acc.timer = setTimeout(() => {
+          const total = acc.count;
+          const last = acc.lastTitle;
+          const folder = acc.folderName;
+          acc.count = 0;
+          acc.timer = null;
+          if (total === 1) {
+            onNotify(`后台导入完成：「${last}」已保存至「${folder}」`, 'success');
+          } else if (total > 1) {
+            onNotify(`后台批量导入完成：共 ${total} 份文档已保存至「${folder}」等目录`, 'success');
+          }
+        }, 650);
+      },
+      [onNotify],
+    );
 
     const pumpUploadQueue = useCallback(() => {
       while (activeUploadWorkersRef.current < UPLOAD_CONCURRENCY) {
         const nextTask = uploadTasksRef.current.find(
-          (t) => t.status === 'queued' && !inFlightTaskIdsRef.current.has(t.id),
+          (t) => t.status === 'queued' && t.file && !inFlightTaskIdsRef.current.has(t.id),
         );
-        if (!nextTask) break;
+        if (!nextTask || !nextTask.file) break;
 
+        const fileToUpload = nextTask.file;
         inFlightTaskIdsRef.current.add(nextTask.id);
         activeUploadWorkersRef.current += 1;
 
         setUploadTasks((prev) =>
           prev.map((t) =>
-            t.id === nextTask.id ? { ...t, status: 'uploading', message: '正在解析导入...' } : t,
+            t.id === nextTask.id
+              ? { ...t, status: 'uploading', progressPct: 2, message: '正在上传...' }
+              : t,
           ),
         );
 
         void (async () => {
           try {
-            const base64 = await fileToBase64(nextTask.file);
-            const res = await api.importFile(currentUserIdRef.current, {
-              fileName: nextTask.fileName,
-              fileBase64: base64,
-              title: stripExtension(nextTask.fileName),
-              docType: nextTask.docType ?? undefined,
-              parentFolderId: nextTask.targetFolderId,
-            });
+            const res = await api.importDocumentFile(
+              currentUserIdRef.current,
+              fileToUpload,
+              {
+                title: stripExtension(nextTask.fileName),
+                docType: nextTask.docType ?? undefined,
+                parentFolderId: nextTask.targetFolderId,
+              },
+              (pct, phase) => {
+                setUploadTasks((prev) =>
+                  prev.map((t) =>
+                    t.id === nextTask.id && t.status === 'uploading'
+                      ? {
+                          ...t,
+                          progressPct: pct,
+                          message: phase === 'uploading' ? `上传中 ${pct}%` : '服务端解析中...',
+                        }
+                      : t,
+                  ),
+                );
+              },
+            );
             setUploadTasks((prev) =>
               prev.map((t) =>
                 t.id === nextTask.id
                   ? {
                       ...t,
+                      // Release File reference after successful upload so memory stays bounded
+                      file: null,
                       status: 'success',
+                      progressPct: 100,
                       message: res.importSummary || '导入成功',
+                      warnings: res.importWarnings,
                       createdDocId: res.id,
                       createdTitle: res.title,
                     }
@@ -607,14 +659,19 @@ export const FileDrivePage = forwardRef<FileDrivePageHandle, FileDrivePageProps>
               ),
             );
             if (!isActiveViewRef.current) {
-              onNotify(`后台导入完成：「${res.title}」已保存至「${nextTask.targetFolderName}」`, 'success');
+              notifyBackgroundUploadSuccess(res.title, nextTask.targetFolderName);
             }
             scheduleRefreshAfterUpload();
           } catch (err) {
             setUploadTasks((prev) =>
               prev.map((t) =>
                 t.id === nextTask.id
-                  ? { ...t, status: 'error', message: (err as Error).message || '导入失败' }
+                  ? {
+                      ...t,
+                      status: 'error',
+                      progressPct: undefined,
+                      message: (err as Error).message || '导入失败',
+                    }
                   : t,
               ),
             );
@@ -625,7 +682,7 @@ export const FileDrivePage = forwardRef<FileDrivePageHandle, FileDrivePageProps>
           }
         })();
       }
-    }, [scheduleRefreshAfterUpload, onNotify]);
+    }, [scheduleRefreshAfterUpload, notifyBackgroundUploadSuccess]);
 
     const enqueueFilesForUpload = useCallback(
       (files: FileList | File[], targetFolderId: string | null, targetFolderName: string) => {
@@ -640,31 +697,18 @@ export const FileDrivePage = forwardRef<FileDrivePageHandle, FileDrivePageProps>
 
         const newTasks: DriveUploadTask[] = list.map((file, idx) => {
           const id = `upl_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
-          if (file.size > MAX_UPLOAD_BYTES) {
+          const checked = validateUploadFile(file);
+          if (!checked.ok) {
             return {
               id,
-              file,
+              file: null,
               fileName: file.name,
               fileSize: file.size,
               docType: null,
               targetFolderId,
               targetFolderName,
               status: 'error',
-              message: `超出单文件上限（最大 ${formatFileSize(MAX_UPLOAD_BYTES)}）`,
-            };
-          }
-          const detected = detectClientFileType(file.name);
-          if (!detected.ok) {
-            return {
-              id,
-              file,
-              fileName: file.name,
-              fileSize: file.size,
-              docType: null,
-              targetFolderId,
-              targetFolderName,
-              status: 'error',
-              message: detected.error,
+              message: checked.error,
             };
           }
           return {
@@ -672,7 +716,7 @@ export const FileDrivePage = forwardRef<FileDrivePageHandle, FileDrivePageProps>
             file,
             fileName: file.name,
             fileSize: file.size,
-            docType: detected.docType,
+            docType: checked.docType,
             targetFolderId,
             targetFolderName,
             status: 'queued',
@@ -682,7 +726,12 @@ export const FileDrivePage = forwardRef<FileDrivePageHandle, FileDrivePageProps>
 
         setUploadTrayCollapsed(false);
         setUploadTasks((prev) => {
-          const merged = [...newTasks, ...prev].slice(0, 40);
+          const combined = [...newTasks, ...prev];
+          // Never drop queued/uploading tasks! Only trim completed/failed history beyond 40 total entries.
+          const active = combined.filter((t) => t.status === 'queued' || t.status === 'uploading');
+          const done = combined.filter((t) => t.status !== 'queued' && t.status !== 'uploading');
+          const maxDone = Math.max(0, 40 - active.length);
+          const merged = [...active, ...done.slice(0, maxDone)];
           uploadTasksRef.current = merged;
           return merged;
         });
@@ -699,8 +748,8 @@ export const FileDrivePage = forwardRef<FileDrivePageHandle, FileDrivePageProps>
     const handleRetryUploadTask = (taskId: string) => {
       setUploadTasks((prev) => {
         const next = prev.map((t) =>
-          t.id === taskId && t.docType
-            ? { ...t, status: 'queued' as const, message: '重新排队导入...' }
+          t.id === taskId && t.docType && t.file
+            ? { ...t, status: 'queued' as const, progressPct: undefined, message: '重新排队导入...' }
             : t,
         );
         uploadTasksRef.current = next;
@@ -712,8 +761,8 @@ export const FileDrivePage = forwardRef<FileDrivePageHandle, FileDrivePageProps>
     const handleRetryAllFailed = () => {
       setUploadTasks((prev) => {
         const next = prev.map((t) =>
-          t.status === 'error' && t.docType
-            ? { ...t, status: 'queued' as const, message: '重新排队导入...' }
+          t.status === 'error' && t.docType && t.file
+            ? { ...t, status: 'queued' as const, progressPct: undefined, message: '重新排队导入...' }
             : t,
         );
         uploadTasksRef.current = next;
@@ -3070,21 +3119,36 @@ export const FileDrivePage = forwardRef<FileDrivePageHandle, FileDrivePageProps>
                       )}
                       {task.status === 'uploading' && (
                         <span className="drive-upload-pill uploading">
-                          <Loader2 size={11} className="spin-icon" /> 导入中
+                          <Loader2 size={11} className="spin-icon" />{' '}
+                          {typeof task.progressPct === 'number' ? `${task.progressPct}%` : '导入中'}
                         </span>
                       )}
                       {task.status === 'success' && task.createdDocId && (
-                        <button
-                          type="button"
-                          className="drive-upload-open-pill"
-                          onClick={() => onOpenDoc(task.createdDocId!)}
-                        >
-                          <ExternalLink size={11} /> 立即打开
-                        </button>
+                        <>
+                          {task.warnings && task.warnings.length > 0 && (
+                            <span
+                              className="drive-upload-pill"
+                              style={{
+                                background: 'rgba(245, 158, 11, 0.14)',
+                                color: '#b45309',
+                              }}
+                              title={task.warnings.map((w) => w.message).join('；')}
+                            >
+                              <AlertTriangle size={11} /> {task.warnings.length} 条提示
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            className="drive-upload-open-pill"
+                            onClick={() => onOpenDoc(task.createdDocId!)}
+                          >
+                            <ExternalLink size={11} /> 立即打开
+                          </button>
+                        </>
                       )}
                       {task.status === 'error' && (
                         <>
-                          {task.docType ? (
+                          {task.docType && task.file ? (
                             <button
                               type="button"
                               className="drive-upload-retry-pill"

@@ -55,7 +55,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { prepareXlsxSnapshot, readUnformattedCell } from '../exporters/xlsxCells';
-import { fileToBase64, stripExtension } from '../fileUploadUtils';
+import { UPLOAD_CONFIG_BY_TYPE, fileToBase64, stripExtension, validateUploadFile } from '../fileUploadUtils';
 import type { PrintDocumentSource } from '../print/printEngine';
 import {
   type LiveCellReader,
@@ -94,6 +94,7 @@ interface UniverSheetPaneProps {
   onRegisterPrintProvider?: (fn: (() => PrintDocumentSource | null) | null) => void;
   onOpenPrintPreview?: (source: PrintDocumentSource) => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
+  isActiveView?: boolean;
 }
 
 const EMPTY_WORKBOOK_STUB: WorkbookSnapshotView = {
@@ -129,6 +130,8 @@ function colIndexToLetters(col: number): string {
 
 const TRACKED_MUTATIONS = new Set([
   'sheet.mutation.set-range-values',
+  'sheet.mutation.set.numfmt',
+  'sheet.mutation.remove.numfmt',
   'sheet.mutation.insert-row',
   'sheet.mutation.remove-rows',
   'sheet.mutation.remove-row',
@@ -250,12 +253,19 @@ function escapeHtml(raw: string): string {
 function formatCellDisplayWithNumfmt(
   rawVal: unknown,
   style: Record<string, any> | undefined,
+  dateSystem?: string,
+  cellType?: number,
 ): string {
   if (rawVal === null || rawVal === undefined) return '';
+  if (cellType === 3) {
+    return rawVal === 1 || rawVal === true || String(rawVal).toUpperCase() === 'TRUE' ? 'TRUE' : 'FALSE';
+  }
   const pattern = typeof style?.n?.pattern === 'string' ? style.n.pattern : '';
   if (typeof rawVal === 'number' && Number.isFinite(rawVal) && pattern && pattern !== 'General' && pattern !== '@') {
     try {
-      return numfmt.format(pattern, rawVal, { locale: 'zh-CN', skipChar: ' ', fillChar: false });
+      const opts: Record<string, unknown> = { locale: 'zh-CN', skipChar: ' ', fillChar: false };
+      if (dateSystem === 'date1904') opts.dateSystem = 'date1904';
+      return numfmt.format(pattern, rawVal, opts as any);
     } catch {
       return String(rawVal);
     }
@@ -301,6 +311,7 @@ function UniverSheetPaneImpl({
   onRegisterPrintProvider,
   onOpenPrintPreview,
   onNotify,
+  isActiveView = true,
 }: UniverSheetPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const undoManagerRef = useRef<Y.UndoManager | null>(null);
@@ -313,6 +324,9 @@ function UniverSheetPaneImpl({
   const canEditRef = useRef(canEdit);
   const docTitleRef = useRef(docTitle);
   const chartModalOpenRef = useRef(false);
+  const activeSheetIdRef = useRef<string>('sheet_01');
+  const isActiveViewRef = useRef<boolean>(isActiveView);
+  isActiveViewRef.current = isActiveView;
   const selectionCoordsRef = useRef<{ row: number; col: number }>({ row: 0, col: 0 });
   const mountedFloatDomsRef = useRef<
     Map<string, { sheetId: string; anchorSig: string; dispose: () => void }>
@@ -439,11 +453,19 @@ function UniverSheetPaneImpl({
 
   useEffect(() => {
     if (!bootUnlocked) return;
-    const container = containerRef.current;
-    if (!container) return;
+    const hostEl = containerRef.current;
+    if (!hostEl) return;
+
+    // Mount each Univer instance in a dedicated isolated child <div> so deferred dispose()
+    // never collides with a freshly created instance during fast sheet switching or worker reloads.
+    const container = document.createElement('div');
+    container.style.width = '100%';
+    container.style.height = '100%';
+    hostEl.appendChild(container);
 
     let disposed = false;
     setWorkerError(null);
+    setFormulaErrors([]);
     const model = new UniverYjsModel(ydoc);
     const workbookRoot = ydoc.getMap(YDOC_ROOTS.WORKBOOK);
     const undoManager = new Y.UndoManager(workbookRoot, {
@@ -1434,7 +1456,7 @@ function UniverSheetPaneImpl({
           return;
         }
 
-        const sheetId: string = params.subUnitId ?? params.sheetId ?? activeSheetId ?? 'sheet_01';
+        const sheetId: string = params.subUnitId ?? params.sheetId ?? activeSheetIdRef.current ?? 'sheet_01';
 
         if (cmdId === 'sheet.mutation.set-range-values' && params.cellValue) {
           if (!model.hasSheet(sheetId)) return;
@@ -1476,6 +1498,51 @@ function UniverSheetPaneImpl({
             }
           }
 
+          if (sheetQueue.size > 0 || pendingStyles.size > 0) {
+            scheduleOutboundFlush();
+          }
+        } else if (
+          cmdId === 'sheet.mutation.set.numfmt' ||
+          cmdId === 'sheet.mutation.remove.numfmt'
+        ) {
+          // Persist toolbar number-format mutations (¥, %, dates, decimals, @) which bypass set-range-values!
+          if (!model.hasSheet(sheetId)) return;
+          const rawWs = getCoreWorksheet(sheetId);
+          const wbCore = getCoreWorkbook();
+          const numfmtRanges: MergeRegion[] = [];
+          if (Array.isArray(params.ranges)) {
+            numfmtRanges.push(...(params.ranges as MergeRegion[]));
+          }
+          if (params.values && typeof params.values === 'object') {
+            for (const entry of Object.values(params.values as Record<string, { ranges?: MergeRegion[] }>)) {
+              if (Array.isArray(entry?.ranges)) numfmtRanges.push(...entry.ranges);
+            }
+          }
+          let sheetQueue = pendingCellQueue.get(sheetId);
+          if (!sheetQueue) {
+            sheetQueue = new Map();
+            pendingCellQueue.set(sheetId, sheetQueue);
+          }
+          const sheetCache = getSheetAppliedMap(sheetId);
+          let count = 0;
+          for (const rg of numfmtRanges) {
+            const maxR = Math.min(rg.endRow, rg.startRow + 2000);
+            const maxC = Math.min(rg.endColumn, rg.startColumn + 200);
+            for (let row = rg.startRow; row <= maxR; row++) {
+              for (let col = rg.startColumn; col <= maxC; col++) {
+                if (++count > 20_000) break;
+                const rawCell = rawWs?.getCellRaw?.(row, col);
+                const canonical = extractCanonicalCell(rawWs, wbCore, row, col, rawCell);
+                if (!canonical) continue;
+                const coordKey = `${row}:${col}`;
+                const sig = cellSignature(canonical);
+                if (sheetCache.get(coordKey) !== sig) {
+                  sheetCache.set(coordKey, sig);
+                  sheetQueue.set(coordKey, { row, col, cell: canonical });
+                }
+              }
+            }
+          }
           if (sheetQueue.size > 0 || pendingStyles.size > 0) {
             scheduleOutboundFlush();
           }
@@ -1545,24 +1612,32 @@ function UniverSheetPaneImpl({
         ) {
           const rawWs = getCoreWorksheet(sheetId);
           const colMgr = rawWs?.getColumnManager?.();
+          const colIndices = new Set<number>();
           const ranges: MergeRegion[] = Array.isArray(params.ranges)
             ? params.ranges
             : params.range
               ? [params.range]
               : [];
-          const updates: Array<{ col: number; data: SheetColumnData }> = [];
           for (const r of ranges) {
-            for (let c = r.startColumn; c <= r.endColumn; c++) {
-              const info = colMgr?.getColumn?.(c);
-              if (info) {
-                updates.push({
-                  col: c,
-                  data: {
-                    ...(info.w !== undefined ? { w: info.w } : {}),
-                    ...(info.hd !== undefined ? { hd: info.hd } : {}),
-                  },
-                });
-              }
+            for (let c = r.startColumn; c <= r.endColumn; c++) colIndices.add(c);
+          }
+          if (params.columnData && typeof params.columnData === 'object') {
+            for (const k of Object.keys(params.columnData)) {
+              const n = Number(k);
+              if (Number.isInteger(n) && n >= 0) colIndices.add(n);
+            }
+          }
+          const updates: Array<{ col: number; data: SheetColumnData }> = [];
+          for (const c of colIndices) {
+            const info = colMgr?.getColumn?.(c);
+            if (info) {
+              updates.push({
+                col: c,
+                data: {
+                  ...(info.w !== undefined ? { w: info.w } : {}),
+                  ...(info.hd !== undefined ? { hd: info.hd } : {}),
+                },
+              });
             }
           }
           if (updates.length > 0 && model.hasSheet(sheetId)) {
@@ -1578,26 +1653,39 @@ function UniverSheetPaneImpl({
         ) {
           const rawWs = getCoreWorksheet(sheetId);
           const rowMgr = rawWs?.getRowManager?.();
+          const rowIndices = new Set<number>();
           const ranges: MergeRegion[] = Array.isArray(params.ranges)
             ? params.ranges
             : params.range
               ? [params.range]
               : [];
-          const updates: Array<{ row: number; data: SheetRowData }> = [];
           for (const r of ranges) {
-            for (let rowIdx = r.startRow; rowIdx <= r.endRow; rowIdx++) {
-              const info = rowMgr?.getRow?.(rowIdx);
-              if (info) {
-                updates.push({
-                  row: rowIdx,
-                  data: {
-                    ...(info.h !== undefined ? { h: info.h } : {}),
-                    ...(info.ah !== undefined ? { ah: info.ah } : {}),
-                    ...(info.ia !== undefined ? { ia: info.ia } : {}),
-                    ...(info.hd !== undefined ? { hd: info.hd } : {}),
-                  },
-                });
-              }
+            for (let rowIdx = r.startRow; rowIdx <= r.endRow; rowIdx++) rowIndices.add(rowIdx);
+          }
+          if (Array.isArray(params.rowsAutoHeightInfo)) {
+            for (const item of params.rowsAutoHeightInfo) {
+              if (Number.isInteger(item?.row) && item.row >= 0) rowIndices.add(item.row);
+            }
+          }
+          if (params.rowData && typeof params.rowData === 'object') {
+            for (const k of Object.keys(params.rowData)) {
+              const n = Number(k);
+              if (Number.isInteger(n) && n >= 0) rowIndices.add(n);
+            }
+          }
+          const updates: Array<{ row: number; data: SheetRowData }> = [];
+          for (const rowIdx of rowIndices) {
+            const info = rowMgr?.getRow?.(rowIdx);
+            if (info) {
+              updates.push({
+                row: rowIdx,
+                data: {
+                  ...(info.h !== undefined ? { h: info.h } : {}),
+                  ...(info.ah !== undefined ? { ah: info.ah } : {}),
+                  ...(info.ia !== undefined ? { ia: info.ia } : {}),
+                  ...(info.hd !== undefined ? { hd: info.hd } : {}),
+                },
+              });
             }
           }
           if (updates.length > 0 && model.hasSheet(sheetId)) {
@@ -1868,7 +1956,7 @@ function UniverSheetPaneImpl({
         if (!fSheet) continue;
 
         if (filterRes) {
-          const nextFilterSig = JSON.stringify(filterRes[sid]?.ref ?? null);
+          const nextFilterSig = JSON.stringify(filterRes[sid] ?? null);
           if (appliedFilterSignatures.get(sid) !== nextFilterSig) {
             appliedFilterSignatures.set(sid, nextFilterSig);
             try {
@@ -1878,7 +1966,17 @@ function UniverSheetPaneImpl({
               if (ref && typeof fSheet.getRange === 'function') {
                 const rCount = Math.max(1, Number(ref.endRow) - Number(ref.startRow) + 1);
                 const cCount = Math.max(1, Number(ref.endColumn) - Number(ref.startColumn) + 1);
-                fSheet.getRange(Number(ref.startRow), Number(ref.startColumn), rCount, cCount)?.createFilter?.();
+                const createdFilter = fSheet
+                  .getRange(Number(ref.startRow), Number(ref.startColumn), rCount, cCount)
+                  ?.createFilter?.();
+                const cols = filterRes[sid]?.filterColumns;
+                if (createdFilter && Array.isArray(cols) && typeof createdFilter.setColumnFilterCriteria === 'function') {
+                  for (const fc of cols) {
+                    if (typeof fc?.colId === 'number') {
+                      createdFilter.setColumnFilterCriteria(fc.colId, fc);
+                    }
+                  }
+                }
               }
             } catch {
               // ignore filter replay race
@@ -2235,15 +2333,23 @@ function UniverSheetPaneImpl({
             }
           }
 
-          // 4. Sync column widths and row heights
+          // 4. Sync column widths, row heights, and hidden rows/columns
           if (sheetView.columnData) {
             const colWidthMap: Record<number, number> = {};
             const colRanges: Array<{ startRow: number; endRow: number; startColumn: number; endColumn: number }> = [];
+            const hideColRanges: Array<{ startRow: number; endRow: number; startColumn: number; endColumn: number }> = [];
+            const showColRanges: Array<{ startRow: number; endRow: number; startColumn: number; endColumn: number }> = [];
             for (const [cStr, cMeta] of Object.entries(sheetView.columnData)) {
               const cIdx = Number(cStr);
-              if (Number.isInteger(cIdx) && typeof cMeta?.w === 'number' && cMeta.w > 0) {
+              if (!Number.isInteger(cIdx)) continue;
+              if (typeof cMeta?.w === 'number' && cMeta.w > 0) {
                 colWidthMap[cIdx] = cMeta.w;
                 colRanges.push({ startRow: 0, endRow: 0, startColumn: cIdx, endColumn: cIdx });
+              }
+              if (cMeta?.hd === 1) {
+                hideColRanges.push({ startRow: 0, endRow: 0, startColumn: cIdx, endColumn: cIdx });
+              } else if (cMeta?.hd === 0) {
+                showColRanges.push({ startRow: 0, endRow: 0, startColumn: cIdx, endColumn: cIdx });
               }
             }
             if (colRanges.length > 0) {
@@ -2258,15 +2364,45 @@ function UniverSheetPaneImpl({
                 // ignore
               }
             }
+            if (hideColRanges.length > 0) {
+              try {
+                await univerAPI.executeCommand('sheet.mutation.set-col-hidden', {
+                  unitId,
+                  subUnitId: sid,
+                  ranges: hideColRanges,
+                });
+              } catch {
+                // ignore
+              }
+            }
+            if (showColRanges.length > 0) {
+              try {
+                await univerAPI.executeCommand('sheet.mutation.set-col-visible', {
+                  unitId,
+                  subUnitId: sid,
+                  ranges: showColRanges,
+                });
+              } catch {
+                // ignore
+              }
+            }
           }
           if (sheetView.rowData) {
             const rowHeightMap: Record<number, number> = {};
             const rowRanges: Array<{ startRow: number; endRow: number; startColumn: number; endColumn: number }> = [];
+            const hideRowRanges: Array<{ startRow: number; endRow: number; startColumn: number; endColumn: number }> = [];
+            const showRowRanges: Array<{ startRow: number; endRow: number; startColumn: number; endColumn: number }> = [];
             for (const [rStr, rMeta] of Object.entries(sheetView.rowData)) {
               const rIdx = Number(rStr);
-              if (Number.isInteger(rIdx) && typeof rMeta?.h === 'number' && rMeta.h > 0) {
+              if (!Number.isInteger(rIdx)) continue;
+              if (typeof rMeta?.h === 'number' && rMeta.h > 0) {
                 rowHeightMap[rIdx] = rMeta.h;
                 rowRanges.push({ startRow: rIdx, endRow: rIdx, startColumn: 0, endColumn: 0 });
+              }
+              if (rMeta?.hd === 1) {
+                hideRowRanges.push({ startRow: rIdx, endRow: rIdx, startColumn: 0, endColumn: 0 });
+              } else if (rMeta?.hd === 0) {
+                showRowRanges.push({ startRow: rIdx, endRow: rIdx, startColumn: 0, endColumn: 0 });
               }
             }
             if (rowRanges.length > 0) {
@@ -2276,6 +2412,28 @@ function UniverSheetPaneImpl({
                   subUnitId: sid,
                   ranges: rowRanges,
                   rowHeight: rowHeightMap,
+                });
+              } catch {
+                // ignore
+              }
+            }
+            if (hideRowRanges.length > 0) {
+              try {
+                await univerAPI.executeCommand('sheet.mutation.set-row-hidden', {
+                  unitId,
+                  subUnitId: sid,
+                  ranges: hideRowRanges,
+                });
+              } catch {
+                // ignore
+              }
+            }
+            if (showRowRanges.length > 0) {
+              try {
+                await univerAPI.executeCommand('sheet.mutation.set-row-visible', {
+                  unitId,
+                  subUnitId: sid,
+                  ranges: showRowRanges,
                 });
               } catch {
                 // ignore
@@ -2576,6 +2734,13 @@ function UniverSheetPaneImpl({
       undoManager.destroy();
       const workerToStop = formulaWorker;
       const univerToDispose = univer;
+      const mountedContainer = container;
+      if (mountedContainer.parentNode) {
+        mountedContainer.parentNode.removeChild(mountedContainer);
+      }
+      if (typeof document !== 'undefined') {
+        document.documentElement.classList.remove('univer-dark');
+      }
       window.setTimeout(() => {
         try {
           univerToDispose.dispose();
@@ -2595,6 +2760,11 @@ function UniverSheetPaneImpl({
       setReady(false);
     };
   }, [ydoc, bootUnlocked, mountNonce]);
+
+  // Keep activeSheetIdRef synced for command listeners inside main effect
+  useEffect(() => {
+    activeSheetIdRef.current = activeSheetId;
+  }, [activeSheetId]);
 
   // O(1) active sheet resolution & lightweight toolbar chrome state (zero toWorkbookSnapshot!)
   const effectiveActiveSheetId = useMemo(() => {
@@ -2874,8 +3044,8 @@ function UniverSheetPaneImpl({
         const liveVal = cell.f ? (readUnformattedCell(rawWs, r, c)?.v ?? cell.v) : cell.v;
         const style = typeof cell.s === 'string' ? stylesDict?.[cell.s] : undefined;
         const formatted =
-          liveVal !== undefined && liveVal !== null && typeof liveVal === 'number'
-            ? formatCellDisplayWithNumfmt(liveVal, style)
+          liveVal !== undefined && liveVal !== null && (typeof liveVal === 'number' || cell.t === 3)
+            ? formatCellDisplayWithNumfmt(liveVal, style, snap.dateSystem, cell.t)
             : undefined;
         if (formatted !== undefined && formatted !== String(liveVal)) {
           rowOut[c] = { ...cell, v: formatted };
@@ -3071,7 +3241,7 @@ function UniverSheetPaneImpl({
           if (cell?.p && typeof (cell.p as any)?.body?.dataStream === 'string') {
             text = String((cell.p as any).body.dataStream).replace(/\r\n?$/, '').replace(/\r/g, '\n');
           } else if (cell?.v !== undefined && cell?.v !== null) {
-            text = formatCellDisplayWithNumfmt(cell.v, st);
+            text = formatCellDisplayWithNumfmt(cell.v, st, snap.dateSystem, cell.t);
           }
           const css: string[] = [];
           if (st?.bg && (st.bg as any).rgb) css.push(`background:${escapeHtml(String((st.bg as any).rgb))}`);
@@ -3198,6 +3368,11 @@ function UniverSheetPaneImpl({
 
   const handleReplaceSheetFile = async (file: File) => {
     if (!canEdit || !docId || !userId) return;
+    const check = validateUploadFile(file, 'sheet');
+    if (!check.ok) {
+      onNotify?.(check.error || '文件校验未通过', 'warning');
+      return;
+    }
     setImportingSheet(true);
     try {
       const fileBase64 = await fileToBase64(file);
@@ -3206,7 +3381,13 @@ function UniverSheetPaneImpl({
         fileBase64,
         title: stripExtension(file.name),
       });
-      onSheetReplaced?.(`已高保真重新导入 Excel（${res.importSummary}），已升级至第 ${res.versionNo} 版`);
+      const warnSuffix =
+        res.importWarnings && res.importWarnings.length > 0
+          ? `（含 ${res.importWarnings.length} 项格式兼容提示）`
+          : '';
+      onSheetReplaced?.(
+        `已高保真重新导入 Excel（${res.importSummary}）${warnSuffix}，已升级至第 ${res.versionNo} 版`,
+      );
     } catch (err) {
       onNotify?.(`重新导入 Excel 失败：${(err as Error).message}`, 'error');
     } finally {
@@ -3277,6 +3458,7 @@ function UniverSheetPaneImpl({
   // Route Ctrl+Z / Ctrl+Y to Y.UndoManager (so multi-user undo never undoes a peer's edits) + Ctrl+Shift+E export
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!isActiveViewRef.current) return;
       if (document.querySelector('.modal-backdrop')) return;
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) return;
@@ -3290,6 +3472,18 @@ function UniverSheetPaneImpl({
       }
 
       if (!canEditRef.current || isTypingOutsideSheet(e.target)) return;
+
+      // Do not hijack Ctrl+Z/Ctrl+Y while user is actively typing inside Univer's Canvas cell/formula editor
+      const host = containerRef.current;
+      if (host?.querySelector('[data-u-comp="cell-editor"]:not([style*="display: none"]), .univer-editor-visible')) {
+        return;
+      }
+      try {
+        const activeWb = univerApiRef.current?.getActiveWorkbook?.();
+        if (activeWb?.isCellEditing?.() === true) return;
+      } catch {
+        // ignore if helper unavailable
+      }
 
       if (key === 'z' && !e.shiftKey) {
         e.preventDefault();
@@ -3322,7 +3516,8 @@ function UniverSheetPaneImpl({
     }
     const rect = freezeBtnRef.current?.getBoundingClientRect();
     if (rect) {
-      setFreezeMenuPos({ left: Math.max(8, rect.left), top: rect.bottom + 4 });
+      const clampedLeft = Math.max(8, Math.min(rect.left, window.innerWidth - 208));
+      setFreezeMenuPos({ left: clampedLeft, top: rect.bottom + 4 });
     }
   };
 
@@ -3460,7 +3655,7 @@ function UniverSheetPaneImpl({
               <input
                 ref={sheetFileInputRef}
                 type="file"
-                accept=".xlsx,.xlsm,.csv,.tsv"
+                accept={UPLOAD_CONFIG_BY_TYPE.sheet.accept}
                 style={{ display: 'none' }}
                 onChange={(e) => {
                   const f = e.target.files?.[0];

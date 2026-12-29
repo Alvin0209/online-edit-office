@@ -1,7 +1,8 @@
 import { useMemo, useRef, useState } from 'react';
-import type { DocType, OrgNodeDto } from '@online-office/shared-schema';
+import type { DocType, ImportWarning, OrgNodeDto } from '@online-office/shared-schema';
 import {
   AlertCircle,
+  AlertTriangle,
   Building2,
   CheckCircle2,
   ExternalLink,
@@ -19,11 +20,9 @@ import { ModalShell } from './ModalShell';
 import { buildOrgPathOptions } from './OrgTreePanel';
 import {
   ALL_SUPPORTED_ACCEPT,
-  MAX_UPLOAD_BYTES,
-  detectClientFileType,
-  fileToBase64,
   formatFileSize,
   stripExtension,
+  validateUploadFile,
 } from '../fileUploadUtils';
 import { DOC_TYPE_SHORT_LABELS } from '../i18n';
 
@@ -40,7 +39,9 @@ interface QueueItem {
   title: string;
   docType: DocType | null;
   status: 'pending' | 'invalid' | 'uploading' | 'success' | 'error';
+  progressPct?: number;
   message?: string;
+  warnings?: ImportWarning[];
   created?: BatchCreatedDoc;
 }
 
@@ -82,27 +83,15 @@ export function BatchUploadModal({
         if (existingKeys.has(key)) continue;
         existingKeys.add(key);
 
-        if (file.size > MAX_UPLOAD_BYTES) {
+        const checked = validateUploadFile(file);
+        if (!checked.ok) {
           next.push({
             key,
             file,
             title: stripExtension(file.name),
             docType: null,
             status: 'invalid',
-            message: `超出单文件大小上限（最大 ${formatFileSize(MAX_UPLOAD_BYTES)}）`,
-          });
-          continue;
-        }
-
-        const detected = detectClientFileType(file.name);
-        if (!detected.ok) {
-          next.push({
-            key,
-            file,
-            title: stripExtension(file.name),
-            docType: null,
-            status: 'invalid',
-            message: detected.error,
+            message: checked.error,
           });
           continue;
         }
@@ -111,7 +100,7 @@ export function BatchUploadModal({
           key,
           file,
           title: stripExtension(file.name),
-          docType: detected.docType,
+          docType: checked.docType,
           status: 'pending',
         });
       }
@@ -158,18 +147,34 @@ export function BatchUploadModal({
         if (!item || !item.docType) continue;
 
         setItems((prev) =>
-          prev.map((p) => (p.key === key ? { ...p, status: 'uploading', message: '正在解析导入...' } : p)),
+          prev.map((p) =>
+            p.key === key ? { ...p, status: 'uploading', progressPct: 2, message: '正在上传...' } : p,
+          ),
         );
 
         try {
-          const base64 = await fileToBase64(item.file);
-          const res = await api.importFile(userId, {
-            fileName: item.file.name,
-            fileBase64: base64,
-            title: item.title.trim() || stripExtension(item.file.name),
-            docType: item.docType,
-            parentFolderId: targetOrgNodeId || null,
-          });
+          const res = await api.importDocumentFile(
+            userId,
+            item.file,
+            {
+              title: item.title.trim() || stripExtension(item.file.name),
+              docType: item.docType,
+              parentFolderId: targetOrgNodeId || null,
+            },
+            (pct, phase) => {
+              setItems((prev) =>
+                prev.map((p) =>
+                  p.key === key && p.status === 'uploading'
+                    ? {
+                        ...p,
+                        progressPct: pct,
+                        message: phase === 'uploading' ? `上传中 ${pct}%...` : '服务端高保真解析中...',
+                      }
+                    : p,
+                ),
+              );
+            },
+          );
           const created: BatchCreatedDoc = {
             id: res.id,
             docType: res.docType,
@@ -183,7 +188,9 @@ export function BatchUploadModal({
                 ? {
                     ...p,
                     status: 'success',
+                    progressPct: 100,
                     message: res.importSummary || '导入成功',
+                    warnings: res.importWarnings,
                     created,
                   }
                 : p,
@@ -193,7 +200,7 @@ export function BatchUploadModal({
           setItems((prev) =>
             prev.map((p) =>
               p.key === key
-                ? { ...p, status: 'error', message: (err as Error).message }
+                ? { ...p, status: 'error', progressPct: undefined, message: (err as Error).message }
                 : p,
             ),
           );
@@ -398,11 +405,20 @@ export function BatchUploadModal({
                       )}
                       {item.status === 'uploading' && (
                         <span className="batch-state-pill state-uploading">
-                          <Loader2 size={12} className="spin-icon" /> 导入中
+                          <Loader2 size={12} className="spin-icon" />{' '}
+                          {typeof item.progressPct === 'number' ? `${item.progressPct}%` : '导入中'}
                         </span>
                       )}
                       {item.status === 'success' && item.created && (
                         <>
+                          {item.warnings && item.warnings.length > 0 && (
+                            <span
+                              className="batch-state-pill state-warning"
+                              title={item.warnings.map((w) => w.message).join('；')}
+                            >
+                              <AlertTriangle size={12} /> {item.warnings.length} 条兼容提示
+                            </span>
+                          )}
                           <span className="batch-state-pill state-success">
                             <CheckCircle2 size={12} /> 已完成
                           </span>

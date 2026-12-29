@@ -48,8 +48,14 @@ const IMAGE_EXT_MIME: Record<string, string> = {
 const MIME_TO_EXT: Record<string, string> = {
   'application/pdf': '.pdf',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.ms-word.document.macroenabled.12': '.docm',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.template': '.dotx',
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/vnd.ms-excel.sheet.macroenabled.12': '.xlsm',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.template': '.xltx',
   'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+  'application/vnd.ms-powerpoint.presentation.macroenabled.12': '.pptm',
+  'application/vnd.openxmlformats-officedocument.presentationml.template': '.potx',
   'text/csv': '.csv',
   'text/tab-separated-values': '.tsv',
   'text/markdown': '.md',
@@ -500,7 +506,13 @@ const MAX_TICKETS = 2048;
         let ext = getFileExtension(fileName);
 
         const rawMime = (res.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
-        if (!ext || (!IMAGE_EXT_MIME[ext] && !TEXT_FALLBACK_EXTS.has(ext) && !['.docx', '.xlsx', '.xlsm', '.pptx', '.pdf', '.csv', '.tsv', '.md', '.markdown', '.txt', '.html', '.htm'].includes(ext))) {
+        const knownOfficeExts = [
+          '.docx', '.docm', '.dotx', '.dotm',
+          '.xlsx', '.xlsm', '.xltx', '.xltm',
+          '.pptx', '.pptm', '.potx', '.potm',
+          '.pdf', '.csv', '.tsv', '.md', '.markdown', '.txt', '.html', '.htm',
+        ];
+        if (!ext || (!IMAGE_EXT_MIME[ext] && !TEXT_FALLBACK_EXTS.has(ext) && !knownOfficeExts.includes(ext))) {
           const sniffed = await sniffExtensionFromBuffer(rawBuffer);
           if (sniffed) {
             ext = sniffed;
@@ -509,6 +521,12 @@ const MAX_TICKETS = 2048;
           }
           if (ext && !fileName.toLowerCase().endsWith(ext)) {
             fileName = `${fileName}${ext}`;
+          }
+        } else if (ext === '.pdf' || ext === '.docx' || ext === '.xlsx' || ext === '.pptx') {
+          // Verify actual buffer magic bytes when remote servers mislabel URLs (e.g. HTML error page saved as .pdf)
+          const sniffed = await sniffExtensionFromBuffer(rawBuffer);
+          if (sniffed && IMAGE_EXT_MIME[sniffed]) {
+            ext = sniffed;
           }
         }
 

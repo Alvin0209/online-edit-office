@@ -231,6 +231,16 @@
   cursor: not-allowed;
 }
 
+.slide-surface-logical {
+  color: #0f172a;
+  color-scheme: light;
+}
+
+.slide-native-table {
+  min-height: 100%;
+  height: auto;
+}
+
 .slide-native-table td.is-cell-editing {
   outline: 1.5px solid #2563eb;
   outline-offset: -1px;

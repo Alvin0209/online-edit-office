@@ -497,37 +497,49 @@ class CdpClient {
     ws.addEventListener('error', handleClose);
   }
 
-  static connect(wsUrl: string, timeoutMs = 8_000): Promise<CdpClient> {
-    return new Promise((resolve, reject) => {
-      const ws = new WebSocket(wsUrl);
-      let settled = false;
+  static async connect(wsUrl: string, timeoutMs = 8_000): Promise<CdpClient> {
+    const maxAttempts = 3;
+    let lastError: Error | null = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await new Promise<CdpClient>((resolve, reject) => {
+          const ws = new WebSocket(wsUrl);
+          let settled = false;
 
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        try {
-          ws.close();
-        } catch {
-          // ignore
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try {
+              ws.close();
+            } catch {
+              // ignore
+            }
+            reject(new Error('Timed out connecting to headless browser DevTools WebSocket'));
+          }, timeoutMs);
+          timer.unref();
+
+          ws.addEventListener('open', () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(new CdpClient(ws));
+          });
+
+          ws.addEventListener('error', () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(new Error('Failed to connect to headless browser DevTools WebSocket'));
+          });
+        });
+      } catch (err) {
+        lastError = err as Error;
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 80 * attempt));
         }
-        reject(new Error('Timed out connecting to headless browser DevTools WebSocket'));
-      }, timeoutMs);
-      timer.unref();
-
-      ws.addEventListener('open', () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(new CdpClient(ws));
-      });
-
-      ws.addEventListener('error', () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(new Error('Failed to connect to headless browser DevTools WebSocket'));
-      });
-    });
+      }
+    }
+    throw lastError ?? new Error('Failed to connect to headless browser DevTools WebSocket');
   }
 
   get isOpen(): boolean {
@@ -859,7 +871,17 @@ async function getWarmBrowser(): Promise<WarmBrowserHandle> {
   }
 
   const startEpoch = shutdownEpoch;
-  const launching = launchWarmBrowser()
+  const launchWithRetry = async (): Promise<WarmBrowserHandle> => {
+    try {
+      return await launchWarmBrowser();
+    } catch (firstErr) {
+      if (shutdownEpoch !== startEpoch) throw firstErr;
+      await new Promise((r) => setTimeout(r, 180));
+      if (shutdownEpoch !== startEpoch) throw firstErr;
+      return launchWarmBrowser();
+    }
+  };
+  const launching = launchWithRetry()
     .then(async (handle) => {
       if (shutdownEpoch !== startEpoch) {
         await terminateBrowserHandle(handle);

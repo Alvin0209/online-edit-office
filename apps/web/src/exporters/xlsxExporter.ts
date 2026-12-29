@@ -31,7 +31,8 @@ function univerStyleToExcel(style: Record<string, any> | undefined): Record<stri
     if (style.it !== undefined) font.italic = Boolean(style.it);
     if (style.st !== undefined) font.strike = Boolean(style.st?.s ?? style.st);
     if (style.ul !== undefined) {
-      const underline = Number(style.ul?.t ?? 1) === 2 ? 'double' : 'single';
+      const ulType = Number(style.ul?.t ?? 1);
+      const underline = ulType === 10 || ulType === 19 || ulType === 2 ? 'double' : 'single';
       font.underline = style.ul?.s === 0 ? false : underline;
     }
     if (style.va === 2) font.vertAlign = 'subscript';

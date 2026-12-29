@@ -15,12 +15,11 @@ import {
 import { ModalShell } from './ModalShell';
 import { buildOrgPathOptions } from './OrgTreePanel';
 import {
-  MAX_UPLOAD_BYTES,
   UPLOAD_CONFIG_BY_TYPE,
   detectClientFileType,
-  fileToBase64,
   formatFileSize,
   stripExtension,
+  validateUploadFile,
 } from '../fileUploadUtils';
 import { DOC_TYPE_DESCRIPTIONS, DOC_TYPE_LABELS } from '../i18n';
 
@@ -34,6 +33,7 @@ interface CreateDocModalProps {
   onCreate: (payload: {
     title: string;
     docType: DocType;
+    file?: File;
     fileName?: string;
     fileBase64?: string;
     templateId?: string;
@@ -68,7 +68,6 @@ export function CreateDocModal({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
-  const [readingFile, setReadingFile] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const orgOptions = useMemo(() => buildOrgPathOptions(orgNodes), [orgNodes]);
 
@@ -76,18 +75,14 @@ export function CreateDocModal({
 
   const handlePickFile = (file: File) => {
     setFileError(null);
-    if (file.size > MAX_UPLOAD_BYTES) {
-      setFileError(`文件超过大小上限（最大 ${formatFileSize(MAX_UPLOAD_BYTES)}）`);
-      return;
-    }
-    const detected = detectClientFileType(file.name);
-    if (!detected.ok) {
-      setFileError(detected.error);
+    const checked = validateUploadFile(file);
+    if (!checked.ok) {
+      setFileError(checked.error);
       return;
     }
     // Auto-switch the suite card if the dropped/selected file belongs to another Office type
-    if (detected.docType !== selectedType) {
-      setSelectedType(detected.docType);
+    if (checked.docType !== selectedType) {
+      setSelectedType(checked.docType);
     }
     setSelectedFile(file);
     if (!title.trim()) {
@@ -126,27 +121,12 @@ export function CreateDocModal({
         ? chosenTpl.name
         : `新建${DOC_TYPE_LABELS[selectedType]}`;
 
-    let fileBase64: string | undefined;
-    let fileName: string | undefined;
-    if (selectedFile) {
-      setReadingFile(true);
-      try {
-        fileBase64 = await fileToBase64(selectedFile);
-        fileName = selectedFile.name;
-      } catch (err) {
-        setFileError((err as Error).message);
-        setReadingFile(false);
-        return;
-      }
-      setReadingFile(false);
-    }
-
     try {
       await onCreate({
         title: title.trim() || fallbackTitle,
         docType: selectedType,
-        fileName,
-        fileBase64,
+        file: selectedFile ?? undefined,
+        fileName: selectedFile?.name,
         templateId: chosenTpl?.id,
         parentFolderId: targetOrgNodeId || null,
       });
@@ -155,7 +135,7 @@ export function CreateDocModal({
     }
   };
 
-  const busy = creating || readingFile;
+  const busy = creating;
 
   return (
     <ModalShell

@@ -11,6 +11,7 @@ import {
   type SlideElementData,
   type SlideEmbeddedFont,
   type SlideImageCrop,
+  type SlidePageData,
   type SlideParagraph,
   type SlideShapeKind,
   type SlideTableBorderSide,
@@ -125,9 +126,15 @@ function findAllDesc(node: XmlNode | undefined, localName: string, out: XmlNode[
 }
 
 function resolveZipPath(baseDir: string, target: string): string {
-  const cleanTarget = target.replace(/^\/+/, '');
-  if (target.startsWith('/')) return cleanTarget;
-  const parts = (baseDir ? `${baseDir}/${cleanTarget}` : cleanTarget).split('/');
+  let normalized = target.replace(/\\/g, '/');
+  try {
+    normalized = decodeURIComponent(normalized);
+  } catch {
+    // keep raw if malformed percent-encoding
+  }
+  const cleanTarget = normalized.replace(/^\/+/, '');
+  if (normalized.startsWith('/')) return cleanTarget;
+  const parts = (baseDir ? `${baseDir.replace(/\\/g, '/')}/${cleanTarget}` : cleanTarget).split('/');
   const resolved: string[] = [];
   for (const part of parts) {
     if (!part || part === '.') continue;
@@ -135,6 +142,68 @@ function resolveZipPath(baseDir: string, target: string): string {
     else resolved.push(part);
   }
   return resolved.join('/');
+}
+
+function getZipFileCaseInsensitive(
+  zip: JSZip,
+  zipIndex: Map<string, JSZip.JSZipObject>,
+  p: string,
+): JSZip.JSZipObject | null {
+  const clean = p.replace(/\\/g, '/').replace(/^\/+/, '');
+  return zip.file(clean) ?? zipIndex.get(clean.toLowerCase()) ?? null;
+}
+
+function isHiddenShapeNode(node: XmlNode | undefined, nvTag?: string): boolean {
+  const nv = nvTag ? findChild(node, nvTag) : node;
+  const cNvPr = findChild(nv, 'cNvPr');
+  const hidden = cNvPr?.attrs.hidden;
+  return hidden === '1' || hidden === 'true';
+}
+
+function isDarkGradientCss(grad: string | undefined): boolean {
+  if (!grad) return false;
+  const hexes = grad.match(/#[0-9a-fA-F]{6}\b/g);
+  if (!hexes || hexes.length === 0) return false;
+  let lumSum = 0;
+  for (const h of hexes) {
+    const r = parseInt(h.slice(1, 3), 16);
+    const g = parseInt(h.slice(3, 5), 16);
+    const b = parseInt(h.slice(5, 7), 16);
+    lumSum += (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  }
+  return lumSum / hexes.length < 0.48;
+}
+
+const WINGDINGS_BULLET_MAP: Record<string, string> = {
+  '\uF0B7': '•',
+  '\uF0A7': '▪',
+  '\uF0A8': '▫',
+  '\uF076': '❖',
+  '\uF0D8': '➢',
+  '\uF0FC': '✓',
+  '\uF06E': '▪',
+  '\uF071': '❑',
+  '\uF075': '◆',
+  '\uF077': '◆',
+  '\uF0A1': '○',
+  '\uF06C': '●',
+  '\uF0E0': '➜',
+  '\uF0B0': '○',
+  '\uF02D': '–',
+};
+
+function normalizeBulletGlyph(rawChar: string, bulletFont?: string): string {
+  if (WINGDINGS_BULLET_MAP[rawChar]) return WINGDINGS_BULLET_MAP[rawChar];
+  const lf = (bulletFont ?? '').toLowerCase();
+  if (lf.includes('wingdings') || lf.includes('webdings') || lf.includes('symbol')) {
+    if (rawChar === 'l' || rawChar === 'n') return '•';
+    if (rawChar === 'q' || rawChar === 'o') return '▪';
+    if (rawChar === 'v' || rawChar === 'u') return '❖';
+    if (rawChar === 'ü' || rawChar === 'þ') return '✓';
+    if (rawChar === 'Ø' || rawChar === 'à') return '➢';
+    if (rawChar.charCodeAt(0) >= 0xf000) return '•';
+  }
+  return rawChar;
 }
 
 function getDirName(zipPath: string): string {
@@ -154,12 +223,16 @@ interface RelEntry {
   external: boolean;
 }
 
-async function readRelsMap(zip: JSZip, partPath: string): Promise<Map<string, RelEntry>> {
+async function readRelsMap(
+  zip: JSZip,
+  partPath: string,
+  zipIndex?: Map<string, JSZip.JSZipObject>,
+): Promise<Map<string, RelEntry>> {
   const map = new Map<string, RelEntry>();
   const dir = getDirName(partPath);
   const base = getBaseName(partPath);
   const relsPath = dir ? `${dir}/_rels/${base}.rels` : `_rels/${base}.rels`;
-  const relsFile = zip.file(relsPath);
+  const relsFile = zipIndex ? getZipFileCaseInsensitive(zip, zipIndex, relsPath) : zip.file(relsPath);
   if (!relsFile) return map;
   const tree = parseXmlTree(await relsFile.async('string'));
   for (const rel of findChildren(tree, 'Relationship')) {
@@ -209,6 +282,9 @@ interface ThemeContext {
   majorEaFont: string;
   minorLatinFont: string;
   minorEaFont: string;
+  fillStyleLst?: XmlNode[];
+  bgFillStyleLst?: XmlNode[];
+  lnStyleLst?: XmlNode[];
 }
 
 const DEFAULT_THEME_COLORS: Record<string, string> = {
@@ -418,14 +494,18 @@ function resolveColorNode(
   return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
 }
 
-function parseGradientFill(gradNode: XmlNode | undefined, theme: ThemeContext): string | undefined {
+function parseGradientFill(
+  gradNode: XmlNode | undefined,
+  theme: ThemeContext,
+  phColorOverride?: string,
+): string | undefined {
   if (!gradNode) return undefined;
   const gsLst = findChild(gradNode, 'gsLst');
   if (!gsLst) return undefined;
   const stops = findChildren(gsLst, 'gs')
     .map((gs) => {
       const pos = Math.max(0, Math.min(100, Math.round(Number(gs.attrs.pos ?? 0) / 1000)));
-      const color = resolveColorNode(gs, theme);
+      const color = resolveColorNode(gs, theme, phColorOverride);
       return color ? { pos, color } : null;
     })
     .filter((s): s is { pos: number; color: string } => Boolean(s))
@@ -564,7 +644,11 @@ function parsePatternFill(pattNode: XmlNode | undefined, theme: ThemeContext): s
   return bg;
 }
 
-async function parseThemeFromZip(zip: JSZip, themePath: string): Promise<ThemeContext> {
+async function parseThemeFromZip(
+  zip: JSZip,
+  themePath: string,
+  zipIndex?: Map<string, JSZip.JSZipObject>,
+): Promise<ThemeContext> {
   const ctx: ThemeContext = {
     colors: { ...DEFAULT_THEME_COLORS },
     clrMap: { ...DEFAULT_CLR_MAP },
@@ -575,7 +659,7 @@ async function parseThemeFromZip(zip: JSZip, themePath: string): Promise<ThemeCo
     minorLatinFont: 'Calibri',
     minorEaFont: 'Microsoft YaHei',
   };
-  const file = zip.file(themePath);
+  const file = zipIndex ? getZipFileCaseInsensitive(zip, zipIndex, themePath) : zip.file(themePath);
   if (!file) return ctx;
   const tree = parseXmlTree(await file.async('string'));
   const clrScheme = findFirstDesc(tree, 'clrScheme');
@@ -594,8 +678,10 @@ async function parseThemeFromZip(zip: JSZip, themePath: string): Promise<ThemeCo
     const readGroup = (grp: XmlNode | undefined) => {
       const lt = findChild(grp, 'latin')?.attrs.typeface?.trim();
       const ea = findChild(grp, 'ea')?.attrs.typeface?.trim();
-      const hans = findChildren(grp, 'font').find((f) => f.attrs.script === 'Hans')?.attrs.typeface?.trim();
-      return { lt, ea: ea || hans };
+      const cjk = findChildren(grp, 'font').find((f) =>
+        ['Hans', 'Hant', 'Jpan', 'Hang'].includes(f.attrs.script ?? ''),
+      )?.attrs.typeface?.trim();
+      return { lt, ea: ea || cjk };
     };
     const mj = readGroup(findChild(fontScheme, 'majorFont'));
     const mn = readGroup(findChild(fontScheme, 'minorFont'));
@@ -605,6 +691,15 @@ async function parseThemeFromZip(zip: JSZip, themePath: string): Promise<ThemeCo
     if (mn.ea) ctx.minorEaFont = mn.ea;
     ctx.majorFont = mj.ea || mj.lt || ctx.majorFont;
     ctx.minorFont = mn.ea || mn.lt || ctx.minorFont;
+  }
+  const fmtScheme = findFirstDesc(tree, 'fmtScheme');
+  if (fmtScheme) {
+    const fillStyleLst = findChild(fmtScheme, 'fillStyleLst');
+    if (fillStyleLst) ctx.fillStyleLst = fillStyleLst.children;
+    const bgFillStyleLst = findChild(fmtScheme, 'bgFillStyleLst');
+    if (bgFillStyleLst) ctx.bgFillStyleLst = bgFillStyleLst.children;
+    const lnStyleLst = findChild(fmtScheme, 'lnStyleLst');
+    if (lnStyleLst) ctx.lnStyleLst = lnStyleLst.children;
   }
   return ctx;
 }
@@ -771,10 +866,16 @@ function mapPresetGeometry(prst: string | undefined): SlideShapeKind {
     case 'trapezoid':
       return 'parallelogram';
     case 'line':
+    case 'lineInv':
     case 'straightConnector1':
     case 'bentConnector2':
     case 'bentConnector3':
+    case 'bentConnector4':
+    case 'bentConnector5':
+    case 'curvedConnector2':
     case 'curvedConnector3':
+    case 'curvedConnector4':
+    case 'curvedConnector5':
       return 'line';
     default:
       return 'rect';
@@ -1504,7 +1605,7 @@ function extractRichTextBody(params: {
   let firstFontFamily: string | undefined;
   let firstAlign: 'left' | 'center' | 'right' | 'justify' | undefined;
   let firstTextShadow: string | undefined;
-  let autoNumCounter = 0;
+  const autoNumCounters = new Map<number, number>();
 
   for (const p of findChildren(txBody, 'p')) {
     const pPr = findChild(p, 'pPr');
@@ -1514,35 +1615,41 @@ function extractRichTextBody(params: {
     const align = parseAlign(pPr?.attrs.algn) ?? lvlDef?.align ?? phDefault?.align ?? 'left';
     if (!firstAlign) firstAlign = align;
 
-    // Bullets / numbering (inherit from merged lvlDefaults unless suppressed by buNone)
+    // Bullets / numbering (per-level counters + startAt + Wingdings/Symbol PUA glyph normalization)
     let bullet: string | undefined;
     const bulletColor: string | undefined =
       resolveColorNode(findChild(pPr, 'buClr'), theme) ?? lvlDef?.bulletColor;
+    const buFontRaw = findChild(pPr, 'buFont')?.attrs.typeface ?? lvlDef?.bulletFontFamily;
     const hasBuNone = Boolean(findChild(pPr, 'buNone'));
     if (!hasBuNone) {
       const buChar = findChild(pPr, 'buChar')?.attrs.char;
       const buAutoNum = findChild(pPr, 'buAutoNum');
       if (buChar) {
-        bullet = buChar;
-        autoNumCounter = 0;
+        bullet = normalizeBulletGlyph(buChar, buFontRaw);
+        autoNumCounters.delete(level);
       } else if (buAutoNum) {
-        autoNumCounter++;
-        bullet = formatAutoNum(buAutoNum.attrs.type, autoNumCounter);
+        const startAt = buAutoNum.attrs.startAt ? Number(buAutoNum.attrs.startAt) : 1;
+        const nextNum = autoNumCounters.has(level)
+          ? autoNumCounters.get(level)! + 1
+          : (Number.isFinite(startAt) && startAt >= 1 ? startAt : 1);
+        autoNumCounters.set(level, nextNum);
+        bullet = formatAutoNum(buAutoNum.attrs.type, nextNum);
       } else if (!lvlDef?.buNone) {
         if (lvlDef?.bullet) {
-          bullet = lvlDef.bullet;
-          autoNumCounter = 0;
+          bullet = normalizeBulletGlyph(lvlDef.bullet, buFontRaw);
+          autoNumCounters.delete(level);
         } else if (lvlDef?.buAutoNum) {
-          autoNumCounter++;
-          bullet = formatAutoNum(lvlDef.buAutoNum, autoNumCounter);
+          const nextNum = (autoNumCounters.get(level) ?? 0) + 1;
+          autoNumCounters.set(level, nextNum);
+          bullet = formatAutoNum(lvlDef.buAutoNum, nextNum);
         } else {
-          autoNumCounter = 0;
+          autoNumCounters.delete(level);
         }
       } else {
-        autoNumCounter = 0;
+        autoNumCounters.delete(level);
       }
     } else {
-      autoNumCounter = 0;
+      autoNumCounters.delete(level);
     }
 
     // Paragraph spacing, margins & line height (supports BOTH spcPts AND spcPct + inherits from lvlDefaults!)
@@ -2151,20 +2258,19 @@ function resolvePlaceholderFromBundle(
       ? bundle.masterTxStyles.body
       : bundle.masterTxStyles.other;
 
-  const masterLayer =
-    rawIdx && bundle.masterByIdx.has(rawIdx)
-      ? bundle.masterByIdx.get(rawIdx)
-      : (bundle.masterByType.get(effectiveType) ??
-          (effectiveType === 'obj' ? bundle.masterByType.get('body') : undefined));
-  const layoutLayer =
-    rawIdx && bundle.layoutByIdx.has(rawIdx)
-      ? bundle.layoutByIdx.get(rawIdx)
-      : bundle.layoutByType.get(effectiveType);
+  const masterTypeLayer =
+    bundle.masterByType.get(effectiveType) ??
+    (effectiveType === 'obj' ? bundle.masterByType.get('body') : undefined);
+  const masterIdxLayer = rawIdx ? bundle.masterByIdx.get(rawIdx) : undefined;
+  const layoutTypeLayer = bundle.layoutByType.get(effectiveType);
+  const layoutIdxLayer = rawIdx ? bundle.layoutByIdx.get(rawIdx) : undefined;
   const layers: Array<PlaceholderDefault | undefined> = [
     levelsToPlaceholder(bundle.presDefaultLevels),
     levelsToPlaceholder(txBucket),
-    masterLayer,
-    layoutLayer,
+    masterTypeLayer,
+    masterIdxLayer,
+    layoutTypeLayer,
+    layoutIdxLayer,
   ];
   let acc: PlaceholderDefault = {};
   for (const layer of layers) {
@@ -2263,6 +2369,13 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
     );
   }
 
+  // Case-insensitive ZIP index so WPS / Keynote / LibreOffice archives with mixed-case paths never drop assets
+  const zipIndex = new Map<string, JSZip.JSZipObject>();
+  for (const [k, obj] of Object.entries(zip.files)) {
+    zipIndex.set(k.replace(/\\/g, '/').toLowerCase(), obj);
+  }
+  const getZipEntry = (p: string) => getZipFileCaseInsensitive(zip, zipIndex, p);
+
   // 1. Read presentation.xml for exact slide aspect ratio & slide order
   let slideCx = 12_192_000; // Default 16:9 widescreen (13.333 in)
   let slideCy = 6_858_000;  // 7.5 in
@@ -2271,7 +2384,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
   let presDefaultTextStyleNode: XmlNode | undefined;
   let presTree: XmlNode | undefined;
   let presRels: Map<string, RelEntry> | undefined;
-  const presEntry = zip.file('ppt/presentation.xml');
+  const presEntry = getZipEntry('ppt/presentation.xml');
   if (presEntry) {
     presTree = parseXmlTree(await presEntry.async('string'));
     presDefaultTextStyleNode = findFirstDesc(presTree, 'defaultTextStyle');
@@ -2284,12 +2397,12 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         slideCy = cy;
       }
     }
-    presRels = await readRelsMap(zip, 'ppt/presentation.xml');
+    presRels = await readRelsMap(zip, 'ppt/presentation.xml', zipIndex);
     const sldIdLst = findFirstDesc(presTree, 'sldIdLst');
     for (const sldId of findChildren(sldIdLst, 'sldId')) {
       const rid = sldId.attrs['r:id'] ?? sldId.attrs.id;
       const target = rid ? presRels.get(rid)?.target : undefined;
-      if (target && zip.file(target)) {
+      if (target && getZipEntry(target)) {
         slidePaths.push(target);
       }
     }
@@ -2328,33 +2441,38 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
   const xmlCache = new Map<string, XmlNode>();
   const relsCache = new Map<string, Map<string, RelEntry>>();
   const themeCache = new Map<string, ThemeContext>();
+  const tableStylesCache = new Map<string, Map<string, ParsedTableStyle>>();
+  const placeholderTreeCache = new Map<string, ReturnType<typeof extractPlaceholdersFromTree>>();
   const mediaAssetCache = new Map<string, StoredMediaAsset | null>();
   const slidePathToIndex = new Map<string, number>();
   slidePaths.forEach((sp, i) => slidePathToIndex.set(sp, i));
-  const tableStylesEntry = zip.file('ppt/tableStyles.xml');
+  const tableStylesEntry = getZipEntry('ppt/tableStyles.xml');
   const tableStylesTree = tableStylesEntry ? parseXmlTree(await tableStylesEntry.async('string')) : undefined;
 
   const loadXmlCached = async (p: string): Promise<XmlNode | undefined> => {
-    if (xmlCache.has(p)) return xmlCache.get(p);
-    const f = zip.file(p);
+    const key = p.replace(/\\/g, '/').toLowerCase();
+    if (xmlCache.has(key)) return xmlCache.get(key);
+    const f = getZipEntry(p);
     if (!f) return undefined;
     const parsed = parseXmlTree(await f.async('string'));
-    xmlCache.set(p, parsed);
+    xmlCache.set(key, parsed);
     return parsed;
   };
 
   const loadRelsCached = async (p: string) => {
-    if (relsCache.has(p)) return relsCache.get(p)!;
-    const m = await readRelsMap(zip, p);
-    relsCache.set(p, m);
+    const key = p.replace(/\\/g, '/').toLowerCase();
+    if (relsCache.has(key)) return relsCache.get(key)!;
+    const m = await readRelsMap(zip, p, zipIndex);
+    relsCache.set(key, m);
     return m;
   };
 
   const loadThemeCached = async (themePath: string, clrMapNode?: XmlNode): Promise<ThemeContext> => {
-    let base = themeCache.get(themePath);
+    const key = themePath.replace(/\\/g, '/').toLowerCase();
+    let base = themeCache.get(key);
     if (!base) {
-      base = await parseThemeFromZip(zip, themePath);
-      themeCache.set(themePath, base);
+      base = await parseThemeFromZip(zip, themePath, zipIndex);
+      themeCache.set(key, base);
     }
     if (!clrMapNode) return base;
     const clrMap = { ...base.clrMap };
@@ -2372,11 +2490,12 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
     const rels = await loadRelsCached(partPath);
     const rel = rels.get(rId);
     if (!rel?.target) return null;
-    if (mediaAssetCache.has(rel.target)) return mediaAssetCache.get(rel.target)!;
+    const cacheKey = rel.target.toLowerCase();
+    if (mediaAssetCache.has(cacheKey)) return mediaAssetCache.get(cacheKey)!;
 
-    const entry = zip.file(rel.target);
+    const entry = getZipEntry(rel.target);
     if (!entry) {
-      mediaAssetCache.set(rel.target, null);
+      mediaAssetCache.set(cacheKey, null);
       return null;
     }
     try {
@@ -2384,11 +2503,11 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
       const mimeType = detectImageMimeFromBytes(buf, rel.target);
       // Skip non-browser EMF/WMF metafiles cleanly
       if (mimeType === 'application/octet-stream') {
-        mediaAssetCache.set(rel.target, null);
+        mediaAssetCache.set(cacheKey, null);
         return null;
       }
       const stored = await storeMediaAsset({ buffer: buf, mimeType });
-      mediaAssetCache.set(rel.target, stored);
+      mediaAssetCache.set(cacheKey, stored);
       ydoc.transact(() => {
         ydoc.getMap(YDOC_ROOTS.ASSETS).set(stored.id, {
           assetId: stored.id,
@@ -2401,7 +2520,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
       }, 'system-import');
       return stored;
     } catch {
-      mediaAssetCache.set(rel.target, null);
+      mediaAssetCache.set(cacheKey, null);
       return null;
     }
   };
@@ -2468,7 +2587,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         if (!rid) continue;
         const target = presRels.get(rid)?.target;
         if (!target) continue;
-        const entry = zip.file(target);
+        const entry = getZipEntry(target);
         if (!entry) continue;
         try {
           const raw = await entry.async('nodebuffer');
@@ -2517,15 +2636,41 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
     const bgRef = findChild(bg, 'bgRef');
     if (bgRef) {
       const refCol = resolveColorNode(bgRef, theme);
+      const refIdx = Number(bgRef.attrs.idx ?? 0);
+      // ECMA-376: bgRef idx >= 1001 references fmtScheme/bgFillStyleLst[idx - 1001] with phClr = refCol
+      if (refIdx >= 1001 && theme.bgFillStyleLst && theme.bgFillStyleLst[refIdx - 1001]) {
+        const styleFill = theme.bgFillStyleLst[refIdx - 1001];
+        if (styleFill.local === 'solidFill') {
+          const c = resolveColorNode(styleFill, theme, refCol);
+          if (c) return { color: c };
+        } else if (styleFill.local === 'gradFill') {
+          const g = parseGradientFill(styleFill, theme, refCol);
+          if (g) return { gradient: g, color: refCol };
+        }
+      }
       if (refCol) return { color: refCol };
     }
     return {};
+  };
+
+  const resolveBlipMediaAssetWithFallback = async (
+    partPath: string,
+    blip: XmlNode | undefined,
+    fallbackPartPath?: string,
+  ): Promise<StoredMediaAsset | null> => {
+    const primary = await resolveBlipMediaAsset(partPath, blip);
+    if (primary) return primary;
+    if (fallbackPartPath && fallbackPartPath !== partPath) {
+      return resolveBlipMediaAsset(fallbackPartPath, blip);
+    }
+    return null;
   };
 
   // Recursive parser for spTree / grpSp in exact document Z-order
   const parseContainerNodes = async (opts: {
     container: XmlNode;
     partPath: string;
+    fallbackPartPath?: string;
     theme: ThemeContext;
     transform: AffineTransform;
     slideIndex: number;
@@ -2534,11 +2679,13 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
     tableStyles: Map<string, ParsedTableStyle>;
     groupFill?: { bgColor?: string; bgGradient?: string };
     isMasterOrLayout: boolean;
+    usedDiagramDrawings?: Set<string>;
     out: SlideElementData[];
   }): Promise<void> => {
     const {
       container,
       partPath,
+      fallbackPartPath,
       theme,
       transform,
       slideIndex,
@@ -2547,6 +2694,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
       tableStyles,
       groupFill,
       isMasterOrLayout,
+      usedDiagramDrawings,
       out,
     } = opts;
 
@@ -2570,6 +2718,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
 
       // 1. Nested Group Shape (<p:grpSp>) with accurate affine coordinate remapping
       if (child.local === 'grpSp') {
+        if (isHiddenShapeNode(findChild(child, 'nvGrpSpPr'))) continue;
         const grpSpPr = findChild(child, 'grpSpPr');
         const xfrm = findChild(grpSpPr, 'xfrm');
         const off = findChild(xfrm, 'off');
@@ -2654,27 +2803,42 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         continue;
       }
 
-      // 2. Embedded Picture (<p:pic>) with OOXML srcRect crop + click hyperlinks
+      // 2. Embedded Picture (<p:pic>) with OOXML srcRect crop + placeholder geometry + click hyperlinks
       if (child.local === 'pic') {
+        const nvPicPr = findChild(child, 'nvPicPr');
+        if (isHiddenShapeNode(nvPicPr)) continue;
+        const picPh = findFirstDesc(nvPicPr, 'ph');
+        if (isMasterOrLayout && picPh) continue;
+        const picPhDefault = picPh
+          ? resolvePlaceholderFromBundle(placeholders, picPh.attrs.type ?? 'pic', picPh.attrs.idx ?? '')
+          : undefined;
+
         const spPr = findChild(child, 'spPr');
         const xfrm = findChild(spPr, 'xfrm');
         const off = findChild(xfrm, 'off');
         const ext = findChild(xfrm, 'ext');
-        if (!off || !ext) continue;
+
+        const rawPicX =
+          off?.attrs.x !== undefined ? transform.originX + finiteNumber(off.attrs.x) * transform.scaleX : picPhDefault?.x;
+        const rawPicY =
+          off?.attrs.y !== undefined ? transform.originY + finiteNumber(off.attrs.y) * transform.scaleY : picPhDefault?.y;
+        const rawPicW = ext?.attrs.cx !== undefined ? finiteNumber(ext.attrs.cx) * transform.scaleX : picPhDefault?.w;
+        const rawPicH = ext?.attrs.cy !== undefined ? finiteNumber(ext.attrs.cy) * transform.scaleY : picPhDefault?.h;
+        if (rawPicX === undefined || rawPicY === undefined || rawPicW === undefined || rawPicH === undefined) continue;
 
         const blipFill = findChild(child, 'blipFill');
         const blip = findChild(blipFill, 'blip');
-        const asset = await resolveBlipMediaAsset(partPath, blip);
+        const asset = await resolveBlipMediaAssetWithFallback(partPath, blip, fallbackPartPath);
         if (!asset) continue;
 
-        const picCNvPr = findChild(findChild(child, 'nvPicPr'), 'cNvPr');
+        const picCNvPr = findChild(nvPicPr, 'cNvPr');
         const picLink = resolveHyperlink(findChild(picCNvPr, 'hlinkClick'), partRels, slidePathToIndex);
 
         const rawPicBox: MappedBox = {
-          x: Math.round((transform.originX + finiteNumber(off.attrs.x) * transform.scaleX) * 10) / 10,
-          y: Math.round((transform.originY + finiteNumber(off.attrs.y) * transform.scaleY) * 10) / 10,
-          w: Math.max(4, Math.round(finiteNumber(ext.attrs.cx) * transform.scaleX * 10) / 10),
-          h: Math.max(4, Math.round(finiteNumber(ext.attrs.cy) * transform.scaleY * 10) / 10),
+          x: Math.round(rawPicX * 10) / 10,
+          y: Math.round(rawPicY * 10) / 10,
+          w: Math.max(4, Math.round(rawPicW * 10) / 10),
+          h: Math.max(4, Math.round(rawPicH * 10) / 10),
           rotation: xfrm?.attrs.rot ? Math.round((Number(xfrm.attrs.rot) / 60000) * 10) / 10 : undefined,
           flipH: xfrm?.attrs.flipH === '1' || undefined,
           flipV: xfrm?.attrs.flipV === '1' || undefined,
@@ -2688,8 +2852,9 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         const ln = findChild(spPr, 'ln');
         const hasNoLine = Boolean(findChild(ln, 'noFill'));
         const borderColor = !hasNoLine ? resolveColorNode(findChild(ln, 'solidFill'), theme) : undefined;
+        // Absolute EMU styling props ALWAYS use baseTransform.scaleX (never group chExt ratio!)
         const borderWidth = borderColor
-          ? Math.max(0.5, Math.round(finiteNumber(ln?.attrs.w, 12700) * transform.scaleX * 10) / 10)
+          ? Math.max(0.5, Math.round(finiteNumber(ln?.attrs.w, 12700) * baseTransform.scaleX * 10) / 10)
           : undefined;
         const imageCrop = parseImageCrop(blipFill);
         const picBgColor = resolveColorNode(findChild(spPr, 'solidFill'), theme);
@@ -2710,7 +2875,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
           borderRadius: shapeKind === 'roundRect' ? Math.round(Math.min(w, h) * 0.12) : undefined,
           borderColor,
           borderWidth,
-          shadow: parseOuterShadow(findChild(spPr, 'effectLst'), theme, transform.scaleX),
+          shadow: parseOuterShadow(findChild(spPr, 'effectLst'), theme, baseTransform.scaleX),
           opacity: picOpacity,
           rotation,
           flipH,
@@ -2728,6 +2893,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
 
       // 3. Connectors & Arrows (<p:cxnSp>)
       if (child.local === 'cxnSp') {
+        if (isHiddenShapeNode(findChild(child, 'nvCxnSpPr'))) continue;
         const spPr = findChild(child, 'spPr');
         const styleNode = findChild(child, 'style');
         const xfrm = findChild(spPr, 'xfrm');
@@ -2737,12 +2903,15 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
 
         const ln = findChild(spPr, 'ln');
         const hasNoLine = Boolean(findChild(ln, 'noFill'));
+        const lnRef = findChild(styleNode, 'lnRef');
+        const lnRefIdx = lnRef ? Number(lnRef.attrs.idx ?? 0) : 0;
+        const themeLnStyle = lnRefIdx >= 1 ? theme.lnStyleLst?.[lnRefIdx - 1] : undefined;
         let borderColor = !hasNoLine ? resolveColorNode(findChild(ln, 'solidFill'), theme) : undefined;
-        if (!borderColor && !hasNoLine) {
-          const lnRef = findChild(styleNode, 'lnRef');
-          if (lnRef && lnRef.attrs.idx !== '0') {
-            borderColor = resolveColorNode(lnRef, theme);
-          }
+        if (!borderColor && !hasNoLine && lnRef && lnRefIdx > 0) {
+          const refCol = resolveColorNode(lnRef, theme);
+          borderColor = themeLnStyle
+            ? (resolveColorNode(findChild(themeLnStyle, 'solidFill'), theme, refCol) ?? refCol)
+            : refCol;
         }
         if (!borderColor) borderColor = '#94A3B8';
 
@@ -2757,8 +2926,11 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         };
         const cxnBox = transform.mapBox ? transform.mapBox(rawCxnBox) : rawCxnBox;
         const { x, y, w, h, rotation, flipH, flipV } = cxnBox;
-        const borderWidth = Math.max(0.5, Math.round(finiteNumber(ln?.attrs.w, 12700) * transform.scaleX * 10) / 10);
-        const borderDash = parseBorderDash(findChild(ln, 'prstDash')?.attrs.val);
+        const rawLnW = ln?.attrs.w ?? themeLnStyle?.attrs.w;
+        const borderWidth = Math.max(0.5, Math.round(finiteNumber(rawLnW, 12700) * baseTransform.scaleX * 10) / 10);
+        const borderDash = parseBorderDash(
+          findChild(ln, 'prstDash')?.attrs.val ?? findChild(themeLnStyle, 'prstDash')?.attrs.val,
+        );
         const headType = findChild(ln, 'headEnd')?.attrs.type;
         const tailType = findChild(ln, 'tailEnd')?.attrs.type;
         const lineStartArrow = Boolean(headType && headType !== 'none');
@@ -2791,15 +2963,42 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         continue;
       }
 
-      // 4. Graphic Frames: Native PowerPoint Charts (<c:chart>) & Tables (<a:tbl>)
+      // 4. Graphic Frames: Native PowerPoint Charts (<c:chart>), SmartArt (<dgm:relIds>) & Tables (<a:tbl>)
       if (child.local === 'graphicFrame') {
+        const nvGfPr = findChild(child, 'nvGraphicFramePr');
+        if (isHiddenShapeNode(nvGfPr)) continue;
+        const gfPh = findFirstDesc(nvGfPr, 'ph');
+        if (isMasterOrLayout && gfPh) continue;
+        const gfPhDefault = gfPh
+          ? resolvePlaceholderFromBundle(placeholders, gfPh.attrs.type ?? 'obj', gfPh.attrs.idx ?? '')
+          : undefined;
+
         const xfrm = findChild(child, 'xfrm');
         const off = findChild(xfrm, 'off');
         const ext = findChild(xfrm, 'ext');
-        const x = off?.attrs.x !== undefined ? Math.round((transform.originX + finiteNumber(off.attrs.x) * transform.scaleX) * 10) / 10 : 48;
-        const y = off?.attrs.y !== undefined ? Math.round((transform.originY + finiteNumber(off.attrs.y) * transform.scaleY) * 10) / 10 : 110;
-        const w = ext?.attrs.cx !== undefined ? Math.max(1, Math.round(finiteNumber(ext.attrs.cx) * transform.scaleX * 10) / 10) : 864;
-        const h = ext?.attrs.cy !== undefined ? Math.max(1, Math.round(finiteNumber(ext.attrs.cy) * transform.scaleY * 10) / 10) : 260;
+        const rawFrameBox: MappedBox = {
+          x:
+            off?.attrs.x !== undefined
+              ? Math.round((transform.originX + finiteNumber(off.attrs.x) * transform.scaleX) * 10) / 10
+              : (gfPhDefault?.x !== undefined ? Math.round(gfPhDefault.x * 10) / 10 : 48),
+          y:
+            off?.attrs.y !== undefined
+              ? Math.round((transform.originY + finiteNumber(off.attrs.y) * transform.scaleY) * 10) / 10
+              : (gfPhDefault?.y !== undefined ? Math.round(gfPhDefault.y * 10) / 10 : 110),
+          w:
+            ext?.attrs.cx !== undefined
+              ? Math.max(1, Math.round(finiteNumber(ext.attrs.cx) * transform.scaleX * 10) / 10)
+              : (gfPhDefault?.w !== undefined ? Math.max(1, Math.round(gfPhDefault.w * 10) / 10) : 864),
+          h:
+            ext?.attrs.cy !== undefined
+              ? Math.max(1, Math.round(finiteNumber(ext.attrs.cy) * transform.scaleY * 10) / 10)
+              : (gfPhDefault?.h !== undefined ? Math.max(1, Math.round(gfPhDefault.h * 10) / 10) : 260),
+          rotation: xfrm?.attrs.rot ? Math.round((Number(xfrm.attrs.rot) / 60000) * 10) / 10 : undefined,
+          flipH: xfrm?.attrs.flipH === '1' || undefined,
+          flipV: xfrm?.attrs.flipV === '1' || undefined,
+        };
+        const frameBox = transform.mapBox ? transform.mapBox(rawFrameBox) : rawFrameBox;
+        const { x, y, w, h } = frameBox;
 
         // 4A. DrawingML Chart (<c:chart r:id="..."/>)
         const chartRef = findFirstDesc(child, 'chart');
@@ -2848,16 +3047,24 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
             const numMatch = dataTarget.match(/data(\d+)\.xml$/i);
             if (numMatch) {
               const sibling = `ppt/diagrams/drawing${numMatch[1]}.xml`;
-              if (zip.file(sibling)) drawingTarget = sibling;
+              if (getZipEntry(sibling)) drawingTarget = sibling;
             }
           }
           if (!drawingTarget) {
             for (const rel of partRels.values()) {
-              if (rel.type.toLowerCase().includes('diagramdrawing') && zip.file(rel.target)) {
+              const normTarget = rel.target.replace(/\\/g, '/').toLowerCase();
+              if (
+                rel.type.toLowerCase().includes('diagramdrawing') &&
+                getZipEntry(rel.target) &&
+                !usedDiagramDrawings?.has(normTarget)
+              ) {
                 drawingTarget = rel.target;
                 break;
               }
             }
+          }
+          if (drawingTarget) {
+            usedDiagramDrawings?.add(drawingTarget.replace(/\\/g, '/').toLowerCase());
           }
 
           const drawingTree = drawingTarget ? await loadXmlCached(drawingTarget) : undefined;
@@ -2870,6 +3077,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
               originY: transform.originY + frameOffY * transform.scaleY,
               scaleX: transform.scaleX,
               scaleY: transform.scaleY,
+              mapBox: transform.mapBox,
             };
             const dgmGrpSpPr = findChild(drawingSpTree, 'grpSpPr');
             const dgmXfrm = findChild(dgmGrpSpPr, 'xfrm');
@@ -2883,19 +3091,29 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
               const cw = finiteNumber(dChExt.attrs.cx);
               const ch = finiteNumber(dChExt.attrs.cy);
               if (gw > 0 && gh > 0 && cw > 0 && ch > 0) {
+                const dOffX = finiteNumber(dOff.attrs.x);
+                const dOffY = finiteNumber(dOff.attrs.y);
+                // Some PowerPoint exports store slide-absolute frameOff inside dOff as well as graphicFrame/xfrm/off; avoid double-offsetting!
+                const dOffDuplicatesFrame =
+                  (frameOffX !== 0 || frameOffY !== 0) &&
+                  Math.abs(dOffX - frameOffX) <= 10 &&
+                  Math.abs(dOffY - frameOffY) <= 10;
+                const baseOriginX = dOffDuplicatesFrame ? transform.originX : diagramTransform.originX;
+                const baseOriginY = dOffDuplicatesFrame ? transform.originY : diagramTransform.originY;
                 const nsx = diagramTransform.scaleX * (gw / cw);
                 const nsy = diagramTransform.scaleY * (gh / ch);
                 diagramTransform = {
                   originX:
-                    diagramTransform.originX +
-                    finiteNumber(dOff.attrs.x) * diagramTransform.scaleX -
+                    baseOriginX +
+                    dOffX * diagramTransform.scaleX -
                     finiteNumber(dChOff.attrs.x) * nsx,
                   originY:
-                    diagramTransform.originY +
-                    finiteNumber(dOff.attrs.y) * diagramTransform.scaleY -
+                    baseOriginY +
+                    dOffY * diagramTransform.scaleY -
                     finiteNumber(dChOff.attrs.y) * nsy,
                   scaleX: nsx,
                   scaleY: nsy,
+                  mapBox: transform.mapBox,
                 };
               }
             }
@@ -2904,6 +3122,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
               ...opts,
               container: drawingSpTree,
               partPath: drawingTarget,
+              fallbackPartPath: dataTarget ?? partPath,
               transform: diagramTransform,
             });
             continue;
@@ -2924,8 +3143,8 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
                 txBody: txNode,
                 theme,
                 ptToPx,
-                scaleEmuX: transform.scaleX,
-                scaleEmuY: transform.scaleY,
+                scaleEmuX: baseTransform.scaleX,
+                scaleEmuY: baseTransform.scaleY,
                 slideIndex,
                 defaultTextColor: '#FFFFFF',
               });
@@ -3010,9 +3229,9 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
             const tcPr = findChild(tc, 'tcPr');
 
             const isFirstRow = firstRowAccent && rIdx === 0;
-            const isLastRow = lastRowAccent && rIdx === rowNodes.length - 1;
+            const isLastRow = lastRowAccent && rIdx + (rowSpan && rowSpan > 1 ? rowSpan : 1) >= rowNodes.length;
             const isFirstCol = firstColAccent && cIdx === 0;
-            const isLastCol = lastColAccent && cIdx === tcNodes.length - 1;
+            const isLastCol = lastColAccent && cIdx + (colSpan && colSpan > 1 ? colSpan : 1) >= tcNodes.length;
             const bodyRowIdx = firstRowAccent ? rIdx - 1 : rIdx;
             const bodyColIdx = firstColAccent ? cIdx - 1 : cIdx;
             const styleLayers: Array<TableStylePart | undefined> = tblStyle
@@ -3056,29 +3275,30 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
                 ]
               : [];
             const pickBorder = (edge: 'top' | 'bottom' | 'left' | 'right'): SlideTableBorderSide | undefined => {
-              let out: SlideTableBorderSide | undefined;
+              let outBorder: SlideTableBorderSide | undefined;
+              const atBottomEdge = rIdx + (rowSpan && rowSpan > 1 ? rowSpan : 1) >= rowNodes.length;
+              const atRightEdge = cIdx + (colSpan && colSpan > 1 ? colSpan : 1) >= tcNodes.length;
               for (const { part, scope } of regionEntries) {
                 if (!part) continue;
                 let v: SlideTableBorderSide | undefined;
-                const atBottomEdge = rIdx === rowNodes.length - 1;
-                const atRightEdge = cIdx === tcNodes.length - 1;
                 if (edge === 'top') v = scope === 'row' || rIdx === 0 ? part.borderTop : part.insideH;
                 else if (edge === 'bottom') v = scope === 'row' || atBottomEdge ? part.borderBottom : part.insideH;
                 else if (edge === 'left') v = scope === 'col' || cIdx === 0 ? part.borderLeft : part.insideV;
                 else v = scope === 'col' || atRightEdge ? part.borderRight : part.insideV;
-                if (v !== undefined) out = v;
+                if (v !== undefined) outBorder = v;
               }
-              return out;
+              return outBorder;
             };
             const styleTop = pickBorder('top');
             const styleBottom = pickBorder('bottom');
             const styleLeft = pickBorder('left');
             const styleRight = pickBorder('right');
 
-            const borderTop = parseTableBorderSide(findChild(tcPr, 'lnT'), theme, transform.scaleY) ?? styleTop;
-            const borderRight = parseTableBorderSide(findChild(tcPr, 'lnR'), theme, transform.scaleX) ?? styleRight;
-            const borderBottom = parseTableBorderSide(findChild(tcPr, 'lnB'), theme, transform.scaleY) ?? styleBottom;
-            const borderLeft = parseTableBorderSide(findChild(tcPr, 'lnL'), theme, transform.scaleX) ?? styleLeft;
+            // Table borders, padding & text insets are absolute EMUs -> baseTransform!
+            const borderTop = parseTableBorderSide(findChild(tcPr, 'lnT'), theme, baseTransform.scaleY) ?? styleTop;
+            const borderRight = parseTableBorderSide(findChild(tcPr, 'lnR'), theme, baseTransform.scaleX) ?? styleRight;
+            const borderBottom = parseTableBorderSide(findChild(tcPr, 'lnB'), theme, baseTransform.scaleY) ?? styleBottom;
+            const borderLeft = parseTableBorderSide(findChild(tcPr, 'lnL'), theme, baseTransform.scaleX) ?? styleLeft;
 
             const cellBorder =
               borderBottom?.color ??
@@ -3092,10 +3312,10 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
             const marT = tcPr?.attrs.marT !== undefined ? finiteNumber(tcPr.attrs.marT, 45720) : 45720;
             const marB = tcPr?.attrs.marB !== undefined ? finiteNumber(tcPr.attrs.marB, 45720) : 45720;
             const cellPadding: [number, number, number, number] = [
-              Math.max(0, Math.round(marT * transform.scaleY * 10) / 10),
-              Math.max(0, Math.round(marR * transform.scaleX * 10) / 10),
-              Math.max(0, Math.round(marB * transform.scaleY * 10) / 10),
-              Math.max(0, Math.round(marL * transform.scaleX * 10) / 10),
+              Math.max(0, Math.round(marT * baseTransform.scaleY * 10) / 10),
+              Math.max(0, Math.round(marR * baseTransform.scaleX * 10) / 10),
+              Math.max(0, Math.round(marB * baseTransform.scaleY * 10) / 10),
+              Math.max(0, Math.round(marL * baseTransform.scaleX * 10) / 10),
             ];
 
             const cellDark = isDarkColor(cellBg);
@@ -3106,8 +3326,8 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
                   txBody,
                   theme,
                   ptToPx,
-                  scaleEmuX: transform.scaleX,
-                  scaleEmuY: transform.scaleY,
+                  scaleEmuX: baseTransform.scaleX,
+                  scaleEmuY: baseTransform.scaleY,
                   slideIndex,
                   phDefault: styleBold !== undefined ? { bold: styleBold } : undefined,
                   defaultTextColor: pickStyle('textColor') ?? (cellDark ? '#FFFFFF' : '#0F172A'),
@@ -3134,16 +3354,25 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
           });
         });
 
-        // Infer missing rowSpan when vertical merges only specify vMerge on continuation cells
+        // Infer missing rowSpan / colSpan when merges only specify vMerge / hMerge on continuation cells
         for (let r = 0; r < rows.length; r++) {
           for (let c = 0; c < rows[r].length; c++) {
             const cell = rows[r][c];
-            if (cell.hidden || cell.rowSpan) continue;
-            let span = 1;
-            while (r + span < rows.length && rawCellsMeta[r + span]?.[c]?.vMerge) {
-              span++;
+            if (cell.hidden) continue;
+            if (!cell.rowSpan) {
+              let rSpan = 1;
+              while (r + rSpan < rows.length && rawCellsMeta[r + rSpan]?.[c]?.vMerge) {
+                rSpan++;
+              }
+              if (rSpan > 1) cell.rowSpan = rSpan;
             }
-            if (span > 1) cell.rowSpan = span;
+            if (!cell.colSpan) {
+              let cSpan = 1;
+              while (c + cSpan < rows[r].length && rawCellsMeta[r]?.[c + cSpan]?.hMerge) {
+                cSpan++;
+              }
+              if (cSpan > 1) cell.colSpan = cSpan;
+            }
           }
         }
 
@@ -3172,6 +3401,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
       // 5. Standard Shape / Text Box (<p:sp>)
       if (child.local === 'sp') {
         const nvSpPr = findChild(child, 'nvSpPr');
+        if (isHiddenShapeNode(nvSpPr)) continue;
         const cNvPr = findChild(nvSpPr, 'cNvPr');
         const shapeLink = resolveHyperlink(findChild(cNvPr, 'hlinkClick'), partRels, slidePathToIndex);
         const ph = findFirstDesc(nvSpPr, 'ph');
@@ -3232,36 +3462,62 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
           : undefined;
         let imageAsset: StoredMediaAsset | null = null;
         let shapeOpacity: number | undefined;
+        let shapeImageCrop: SlideElementData['imageCrop'];
         if (!hasNoFill && !bgColor && !bgGradient) {
           const blipFill = findChild(spPr, 'blipFill');
           const shapeBlip = findChild(blipFill, 'blip');
-          imageAsset = await resolveBlipMediaAsset(partPath, shapeBlip);
-          if (imageAsset) shapeOpacity = parseBlipOpacity(shapeBlip);
+          imageAsset = await resolveBlipMediaAssetWithFallback(partPath, shapeBlip, fallbackPartPath);
+          if (imageAsset) {
+            shapeOpacity = parseBlipOpacity(shapeBlip);
+            shapeImageCrop = parseImageCrop(blipFill);
+          }
         }
         if (!hasNoFill && !bgColor && !bgGradient && !imageAsset) {
           const fillRef = findChild(styleNode, 'fillRef');
-          if (fillRef && fillRef.attrs.idx && fillRef.attrs.idx !== '0') {
-            bgColor = resolveColorNode(fillRef, theme);
+          const fillIdx = fillRef ? Number(fillRef.attrs.idx ?? 0) : 0;
+          if (fillRef && fillIdx > 0) {
+            const refCol = resolveColorNode(fillRef, theme);
+            const styleFill =
+              fillIdx >= 1001
+                ? theme.bgFillStyleLst?.[fillIdx - 1001]
+                : theme.fillStyleLst?.[fillIdx - 1];
+            if (styleFill?.local === 'gradFill') {
+              bgGradient = parseGradientFill(styleFill, theme, refCol);
+              bgColor = refCol;
+            } else if (styleFill?.local === 'solidFill') {
+              bgColor = resolveColorNode(styleFill, theme, refCol) ?? refCol;
+            } else if (styleFill?.local === 'noFill') {
+              // explicit theme noFill
+            } else {
+              bgColor = refCol;
+            }
           } else if (phDefault) {
             bgColor = phDefault.bgColor;
             bgGradient = phDefault.bgGradient;
           }
         }
 
-        // Border / stroke resolution: explicit <a:ln> -> style/lnRef
+        // Border / stroke resolution: explicit <a:ln> -> style/lnRef (+ fmtScheme lnStyleLst)
         const ln = findChild(spPr, 'ln');
         const hasNoLine = Boolean(findChild(ln, 'noFill')) || ln?.attrs.w === '0';
+        const lnRef = findChild(styleNode, 'lnRef');
+        const lnRefIdx = lnRef ? Number(lnRef.attrs.idx ?? 0) : 0;
+        const themeLnStyle = lnRefIdx >= 1 ? theme.lnStyleLst?.[lnRefIdx - 1] : undefined;
         let borderColor = !hasNoLine ? resolveColorNode(findChild(ln, 'solidFill'), theme) : undefined;
-        if (!borderColor && !hasNoLine) {
-          const lnRef = findChild(styleNode, 'lnRef');
-          if (lnRef && lnRef.attrs.idx && lnRef.attrs.idx !== '0') {
-            borderColor = resolveColorNode(lnRef, theme);
-          }
+        if (!borderColor && !hasNoLine && lnRef && lnRefIdx > 0) {
+          const refCol = resolveColorNode(lnRef, theme);
+          borderColor = themeLnStyle
+            ? (resolveColorNode(findChild(themeLnStyle, 'solidFill'), theme, refCol) ?? refCol)
+            : refCol;
         }
+        // Absolute EMU styling props ALWAYS use baseTransform.scaleX (never group chExt ratio!)
+        const rawLnW = ln?.attrs.w ?? themeLnStyle?.attrs.w;
         const borderWidth = borderColor
-          ? Math.max(0.5, Math.round(finiteNumber(ln?.attrs.w, 12700) * transform.scaleX * 10) / 10)
+          ? Math.max(0.5, Math.round(finiteNumber(rawLnW, 12700) * baseTransform.scaleX * 10) / 10)
           : undefined;
-        const borderDash = borderColor ? parseBorderDash(findChild(ln, 'prstDash')?.attrs.val) : undefined;
+        const borderDash = borderColor
+          ? parseBorderDash(findChild(ln, 'prstDash')?.attrs.val ?? findChild(themeLnStyle, 'prstDash')?.attrs.val)
+          : undefined;
 
         // Exact rounded corner radius from <a:avLst><a:gd name="adj" fmla="val ..."/>
         // Note: ellipses use CSS `border-radius: 50%` via `shapeKind === 'ellipse'` (never 9999px stadium/pill!)
@@ -3275,7 +3531,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
           borderRadius = Math.round(Math.min(w, h) * adjRatio * 10) / 10;
         }
 
-        const shadow = parseOuterShadow(findChild(spPr, 'effectLst'), theme, transform.scaleX);
+        const shadow = parseOuterShadow(findChild(spPr, 'effectLst'), theme, baseTransform.scaleX);
 
         // Handle line-like <p:sp prst="line">
         if (shapeKind === 'line') {
@@ -3306,9 +3562,13 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
           continue;
         }
 
-        // Rich text extraction
+        // Rich text extraction (absolute EMU insets & margins use baseTransform!)
         const fontRefColor = resolveColorNode(findChild(styleNode, 'fontRef'), theme);
-        const containerDark = bgColor ? isDarkColor(bgColor) : darkSlideBg;
+        const containerDark = bgColor
+          ? isDarkColor(bgColor)
+          : bgGradient
+            ? isDarkGradientCss(bgGradient)
+            : darkSlideBg;
         const defaultTextColor = fontRefColor ?? (containerDark ? '#F8FAFC' : '#0F172A');
 
         const txBody = findChild(child, 'txBody');
@@ -3317,8 +3577,8 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
               txBody,
               theme,
               ptToPx,
-              scaleEmuX: transform.scaleX,
-              scaleEmuY: transform.scaleY,
+              scaleEmuX: baseTransform.scaleX,
+              scaleEmuY: baseTransform.scaleY,
               slideIndex,
               phDefault,
               defaultTextColor,
@@ -3381,6 +3641,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
           customSvgViewBox: customGeom?.viewBox,
           imageAssetId: imageAsset?.id,
           imageUrl: imageAsset ? imageAsset.url ?? `/api/assets/${imageAsset.id}` : undefined,
+          imageCrop: shapeImageCrop,
           href: shapeLink.href,
           slideJumpIndex: shapeLink.slideJumpIndex,
           fromMaster: isMasterOrLayout || undefined,
@@ -3392,6 +3653,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
   // 2. Process every slide in presentation order
   const model = new SlidesYjsModel(ydoc);
   let totalElements = 0;
+  const importedSlidesPayload: Array<{ page: Omit<SlidePageData, 'id'>; order: number }> = [];
 
   for (let idx = 0; idx < slidePaths.length; idx++) {
     const sPath = slidePaths[idx];
@@ -3438,7 +3700,17 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
     };
     const layoutTheme = applyClrMapOvr(baseTheme, layoutTree);
     const theme = applyClrMapOvr(layoutTheme, slideTree);
-    const tableStyles = parseTableStylesXml(tableStylesTree, theme, baseTransform.scaleX, baseTransform.scaleY);
+
+    // Memoize tableStyles & placeholder trees by resolved theme color-map signature
+    const themeSig = `${themePath.toLowerCase()}|${Object.keys(theme.clrMap)
+      .sort()
+      .map((k) => `${k}:${theme.clrMap[k]}`)
+      .join(',')}`;
+    let tableStyles = tableStylesCache.get(themeSig);
+    if (!tableStyles) {
+      tableStyles = parseTableStylesXml(tableStylesTree, theme, baseTransform.scaleX, baseTransform.scaleY);
+      tableStylesCache.set(themeSig, tableStyles);
+    }
 
     // Background inheritance: Slide -> Layout -> Master -> #FFFFFF
     const slideBg = await extractBackground(slideTree, sPath, theme);
@@ -3460,17 +3732,29 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
     const finalBgColor = slideBg.color ?? layoutBg.color ?? masterBg.color ?? '#FFFFFF';
     const finalBgGradient = slideBg.gradient ?? layoutBg.gradient ?? masterBg.gradient;
     const finalBgImageUrl = slideBg.imageUrl ?? layoutBg.imageUrl ?? masterBg.imageUrl;
-    const darkSlideBg = isDarkColor(finalBgColor);
+    const darkSlideBg = finalBgGradient
+      ? isDarkGradientCss(finalBgGradient)
+      : isDarkColor(finalBgColor);
 
-    // Full ECMA-376 placeholder geometry & 9-level style inheritance bundle
+    // Full ECMA-376 placeholder geometry & 9-level style inheritance bundle (using final slide `theme` so clrMapOvr applies!)
     const presDefaultLevels = extractLevelStylesFromContainer(
       presDefaultTextStyleNode,
       theme,
       ptToPx,
       baseTransform.scaleX,
     );
-    const masterPh = extractPlaceholdersFromTree(masterTree, baseTheme, baseTransform, ptToPx);
-    const layoutPh = extractPlaceholdersFromTree(layoutTree, layoutTheme, baseTransform, ptToPx);
+    const getPlaceholdersCached = (tree: XmlNode | undefined, partPathKey: string | undefined) => {
+      if (!tree) return extractPlaceholdersFromTree(undefined, theme, baseTransform, ptToPx);
+      const cacheKey = `${(partPathKey ?? '').toLowerCase()}|${themeSig}`;
+      let hit = placeholderTreeCache.get(cacheKey);
+      if (!hit) {
+        hit = extractPlaceholdersFromTree(tree, theme, baseTransform, ptToPx);
+        placeholderTreeCache.set(cacheKey, hit);
+      }
+      return hit;
+    };
+    const masterPh = getPlaceholdersCached(masterTree, masterPath);
+    const layoutPh = getPlaceholdersCached(layoutTree, layoutPath);
     const placeholders: PlaceholderBundle = {
       presDefaultLevels: presDefaultLevels.size > 0 ? presDefaultLevels : undefined,
       masterTxStyles: masterPh.txStyles,
@@ -3482,6 +3766,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
 
     // Collect elements in exact painter's Z-order: Master decor -> Layout decor -> Slide content
     const elements: SlideElementData[] = [];
+    const usedDiagramDrawings = new Set<string>();
     const slideShowMaster = slideTree.attrs.showMasterSp !== '0';
     const layoutShowMaster = layoutTree?.attrs.showMasterSp !== '0';
 
@@ -3498,6 +3783,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
           placeholders,
           tableStyles,
           isMasterOrLayout: true,
+          usedDiagramDrawings,
           out: elements,
         });
       }
@@ -3516,6 +3802,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
           placeholders,
           tableStyles,
           isMasterOrLayout: true,
+          usedDiagramDrawings,
           out: elements,
         });
       }
@@ -3533,6 +3820,7 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
         placeholders,
         tableStyles,
         isMasterOrLayout: false,
+        usedDiagramDrawings,
         out: elements,
       });
     }
@@ -3578,33 +3866,36 @@ export async function populateSlideYDocFromPptxHighFidelity(params: {
     }
 
     const importedPage = {
-        title: slideTitle || `第 ${idx + 1} 页`,
-        background: finalBgColor,
-        backgroundGradient: finalBgGradient,
-        backgroundImageUrl: finalBgImageUrl,
-        slideWidth: STAGE_W,
-        slideHeight: STAGE_H,
-        notes,
-        elements,
-        sourcePartPath: sPath,
-        sourceOrder: idx,
-      };
-    model.addSlide(
-      {
+      title: slideTitle || `第 ${idx + 1} 页`,
+      background: finalBgColor,
+      backgroundGradient: finalBgGradient,
+      backgroundImageUrl: finalBgImageUrl,
+      slideWidth: STAGE_W,
+      slideHeight: STAGE_H,
+      notes,
+      elements,
+      sourcePartPath: sPath,
+      sourceOrder: idx,
+    };
+    importedSlidesPayload.push({
+      page: {
         ...importedPage,
         sourceFingerprint: fingerprintSlidePage({
           id: `source-${idx}`,
           ...importedPage,
         }),
       },
-      idx,
-      'system-import',
-    );
+      order: idx,
+    });
     totalElements += elements.length;
   }
 
-  const importedSlides = model.listSlides();
+  // Batch all slide writes + metadata in a single atomic Yjs transaction for 10x faster large-deck imports
   ydoc.transact(() => {
+    for (const item of importedSlidesPayload) {
+      model.addSlide(item.page, item.order, 'system-import');
+    }
+    const importedSlides = model.listSlides();
     const meta = ydoc.getMap<unknown>(YDOC_ROOTS.META);
     meta.set('pptxSource', {
       version: 1,

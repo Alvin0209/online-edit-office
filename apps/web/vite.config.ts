@@ -6,13 +6,14 @@ import { defineConfig, type Plugin } from 'vite';
 
 const require = createRequire(import.meta.url);
 const PDFJS_ROOT_DIR = path.dirname(require.resolve('pdfjs-dist/package.json'));
-const PDFJS_ASSET_SUBDIRS = ['cmaps', 'standard_fonts', 'wasm'] as const;
+const PDFJS_ASSET_SUBDIRS = ['cmaps', 'standard_fonts', 'wasm', 'iccs'] as const;
 
 function guessPdfAssetMime(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
   if (ext === '.wasm') return 'application/wasm';
   if (ext === '.js' || ext === '.mjs') return 'application/javascript; charset=utf-8';
   if (ext === '.pfb' || ext === '.ttf' || ext === '.otf') return 'font/opentype';
+  if (ext === '.icc') return 'application/vnd.iccprofile';
   if (ext === '.bcmap') return 'application/octet-stream';
   return 'application/octet-stream';
 }
@@ -149,37 +150,48 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (!id.includes('node_modules')) return undefined;
-          if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/scheduler/')) {
+          const norm = id.replace(/\\/g, '/');
+          if (!norm.includes('/node_modules/')) return undefined;
+          if (norm.includes('/node_modules/@univerjs/')) {
+            return 'vendor-univer';
+          }
+          if (
+            norm.includes('/node_modules/react/') ||
+            norm.includes('/node_modules/react-dom/') ||
+            norm.includes('/node_modules/scheduler/')
+          ) {
             return 'vendor-react';
           }
           if (
-            id.includes('/yjs/') ||
-            id.includes('/lib0/') ||
-            id.includes('/y-protocols/') ||
-            id.includes('/y-indexeddb/') ||
-            id.includes('/@hocuspocus/')
+            norm.includes('/node_modules/yjs/') ||
+            norm.includes('/node_modules/lib0/') ||
+            norm.includes('/node_modules/y-protocols/') ||
+            norm.includes('/node_modules/y-indexeddb/') ||
+            norm.includes('/node_modules/@hocuspocus/')
           ) {
             return 'vendor-yjs';
           }
           if (
-            id.includes('/@tiptap/') ||
-            id.includes('/prosemirror-') ||
-            id.includes('/y-prosemirror/') ||
-            id.includes('/linkifyjs/')
+            norm.includes('/node_modules/@tiptap/') ||
+            norm.includes('/node_modules/prosemirror-') ||
+            norm.includes('/node_modules/y-prosemirror/') ||
+            norm.includes('/node_modules/linkifyjs/')
           ) {
             return 'vendor-tiptap';
           }
-          if (id.includes('/lucide-react/')) {
+          if (norm.includes('/node_modules/lucide-react/')) {
             return 'vendor-icons';
           }
-          if (id.includes('/exceljs/')) {
+          if (norm.includes('/node_modules/exceljs/')) {
             return 'vendor-exceljs';
           }
-          if (id.includes('/pdfjs-dist/')) {
+          if (norm.includes('/node_modules/pdfjs-dist/')) {
             return 'vendor-pdfjs';
           }
-          if (id.includes('/pptxgenjs/')) {
+          if (norm.includes('/node_modules/pdf-lib/')) {
+            return 'vendor-pdf-lib';
+          }
+          if (norm.includes('/node_modules/pptxgenjs/')) {
             return 'vendor-pptxgen';
           }
           return undefined;
